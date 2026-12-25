@@ -5,6 +5,8 @@
 - Guessing ahead (speculative decoding from earlier text): when the last 3 or 4 tokens appeared before, what followed them is guessed and checked in the same step. Greedy output is identical; sampling keeps its distribution. The engine times steps by size and guesses only as many tokens as pay off, and it learns how often guesses would be kept even while not guessing. On Granite in memory: 17% faster on a rewrite, 21% faster on JSON extraction, unchanged on free text
 - `--draft` and `--draft-min-ngram` for `tubali run`, `bench` and `serve`; `draft` and `draft_min_ngram` in the `[engine]` config
 - `bench/guess.sh` measures guessing ahead on and off
+- Weights are prefetched in software, 4 KiB ahead, when one or two tokens are computed at a time (generation). The hardware prefetcher stops at every 4 KiB page, so the kernels used to wait on memory for much of each row. Granite on 2 vCPUs now generates 68 to 70 tokens/s with everything in memory, up from 35 to 40 (llama.cpp on the same machine: 33 to 35). `TUBALI_PREFETCH_BYTES` sets the distance (0 turns it off)
+- `examples/gemvbench.rs` times one-row products on weights streamed from memory
 
 ## 0.1.0 (25 December 2026)
 

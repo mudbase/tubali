@@ -365,7 +365,11 @@ pub fn gemm_rows(
     let mut t0 = a0;
     while t0 < a1 {
         let t1 = (t0 + TT).min(a1);
+        // With few activations the rows stream from memory faster than the hardware
+        // prefetcher fetches them (it stops at every 4 KiB page): ask for them ahead.
+        let mut ahead = Prefetch::new(base, r0 * rb, r1 * rb);
         for r in r0..r1 {
+            ahead.up_to((r + 1) * rb);
             // SAFETY: r < rows (checked by callers), data holds rows*rb bytes.
             let wr = unsafe { base.add(r * rb) };
             for t in t0..t1 {
@@ -374,6 +378,40 @@ pub fn gemm_rows(
             }
         }
         t0 = t1;
+    }
+}
+
+/// Bytes of weights requested ahead of the row being computed.
+fn prefetch_distance() -> usize {
+    static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("TUBALI_PREFETCH_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
+}
+
+/// Software prefetch of a byte range read front to back, a fixed distance ahead.
+struct Prefetch {
+    base: *const u8,
+    next: usize,
+    end: usize,
+    dist: usize,
+}
+
+impl Prefetch {
+    fn new(base: *const u8, start: usize, end: usize) -> Prefetch {
+        Prefetch { base, next: start & !63, end, dist: prefetch_distance() }
+    }
+    /// Make sure everything up to `pos + distance` has been asked for.
+    #[inline(always)]
+    fn up_to(&mut self, pos: usize) {
+        let want = (pos + self.dist).min(self.end);
+        while self.next < want {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: prefetching never faults; the address is inside the weights anyway.
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch::<_MM_HINT_T0>(self.base.wrapping_add(self.next) as *const i8);
+            }
+            self.next += 64;
+        }
     }
 }
 
