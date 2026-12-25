@@ -2,10 +2,12 @@
 
 ## Unreleased
 
-- Guessing ahead (speculative decoding from earlier text): when the last 3 or 4 tokens appeared before, what followed them is guessed and checked in the same step. Greedy output is identical; sampling keeps its distribution. The engine times steps by size and guesses only as many tokens as pay off, and it learns how often guesses would be kept even while not guessing. On Granite in memory: 17% faster on a rewrite, 21% faster on JSON extraction, unchanged on free text
+- Guessing ahead (speculative decoding from earlier text): when the last 3 or 4 tokens appeared before, what followed them is guessed and checked in the same step. Greedy output is identical; sampling keeps its distribution. The engine times steps by size and guesses only as many tokens as pay off, and it learns how often guesses would be kept even while not guessing. On Granite in memory: 3 to 5% faster on a rewrite or JSON extraction, unchanged on free text. Each guessed token brings its own experts on a mixture-of-experts model; before the prefetching below made each step faster, the same guesses gave 17% and 21%
 - `--draft` and `--draft-min-ngram` for `tubali run`, `bench` and `serve`; `draft` and `draft_min_ngram` in the `[engine]` config
 - `bench/guess.sh` measures guessing ahead on and off
-- Weights are prefetched in software, 4 KiB ahead, when one or two tokens are computed at a time (generation). The hardware prefetcher stops at every 4 KiB page, so the kernels used to wait on memory for much of each row. Granite on 2 vCPUs now generates 68 to 70 tokens/s with everything in memory, up from 35 to 40 (llama.cpp on the same machine: 33 to 35). `TUBALI_PREFETCH_BYTES` sets the distance (0 turns it off)
+- Weights are prefetched in software, 4 KiB ahead, when one or two tokens are computed at a time (generation). The hardware prefetcher stops at every 4 KiB page, so the kernels used to wait on memory for much of each row. Granite on 2 vCPUs now generates 68 to 73 tokens/s with everything in memory, up from 37 (llama.cpp on the same machine: 38 to 44); 56 instead of 34.5 in 600 MiB; 15.4 instead of 12.4 in 200 MiB. `TUBALI_PREFETCH_BYTES` sets the distance (0 turns it off)
+- The batch kernels prefetch too: Granite serves 4 requests at once at 89 tokens/s instead of 79, and 16 at 120 instead of 111
+- `bench/limit.sh`: `ENGINES=tubali` skips llama.cpp
 - `examples/gemvbench.rs` times one-row products on weights streamed from memory
 
 ## 0.1.0 (25 December 2026)

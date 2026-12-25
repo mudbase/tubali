@@ -93,10 +93,13 @@ print(f"  {label:<28} prompt {pp:7.1f} tok/s  generate {tg:6.2f} tok/s  peak {m[
 EOF
 }
 
+ENGINES=${ENGINES:-llama,tubali}   # ENGINES=tubali skips llama.cpp
 echo "model=$(basename $MODEL) limit=${LIMIT_MB}MiB threads=$THREADS prompt=$PROMPT gen=$GEN"
+if [[ $ENGINES == *llama* ]]; then
 setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (mmap)"
 setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode mmap --repack 0 ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (mmap, no repack)"
 setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode none ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (no mmap)"
+fi
 BUDGET=$((LIMIT_MB - 16))
 setup; run_in_cg $TUBALI bench $MODEL -t $THREADS --prompt-len $PROMPT --gen $GEN --runs 1 --json \
   --budget ${BUDGET}M --ctx $((PROMPT + GEN + 64)) ${TUBALI_ARGS:-}; report "tubali"

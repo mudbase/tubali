@@ -1,10 +1,10 @@
 # Benchmarks
 
-All numbers below were measured on 25 December 2026, on one VM, after it restarted at 15:13 UTC+1; every table compares engines run back to back in the same window.
+All numbers below were measured on 25 December 2026 on one VM, and every table compares engines run back to back in the same window. The 30B-class and database tables come from version 0.1.0, measured after the VM restarted at 15:13 (UTC+1). The Granite tables and guessing ahead come from the current code, which prefetches weights in software (see the changelog), measured after another restart at 21:20.
 
 **Machine:** a cloud VM with 2 vCPUs (Intel Xeon @ 2.1 GHz, AVX-512 with VNNI), 8 GB of RAM and a virtual disk. Its two cores share hardware with other tenants, so numbers move a few percent between runs.
 
-**Disk:** how fast a file reads on this VM depends on when it was written. Files written after its restart read at about 3 GB/s with 8 random 300 KB direct reads in flight, like a local NVMe drive. Files written before it read at about 0.8 GB/s however many reads are in flight, like a cloud network disk or a budget VPS. `tools/dread.c` measures this. The Granite tests run twice, on a fresh copy of the file ("fast disk") and on the original ("slow disk"); the 30B files are fresh. Both engines read the same file in each comparison.
+**Disk:** how fast a file reads on this VM depends on when it was written. Files written after its restart read at 3 to 3.7 GB/s with 8 random 300 KB direct reads in flight, like a local NVMe drive. Files written before it read at about 0.8 GB/s however many reads are in flight, like a cloud network disk or a budget VPS. `tools/dread.c` measures this. The Granite tests run twice, on a fresh copy of the file ("fast disk") and on the original ("slow disk"); the 30B files are fresh. Both engines read the same file in each comparison.
 
 **llama.cpp:** built from source the same day with native CPU flags. "mmap" is its default; "no repack" turns off its rearranged weight copies (`--repack 0`); "no mmap" reads the whole model into memory (`--load-mode none`).
 
@@ -40,31 +40,31 @@ Reading ahead works better on one of these files than it would on a real model. 
 
 ## A small model inside a memory limit
 
-IBM Granite 3.1 1B-A400M Instruct, Q4_K_M: a 784 MiB file, of which 85 MiB is used for every token and 698 MiB are experts (32 per layer, 8 used per token). `bench/limit.sh MODEL LIMIT 2 64 64`: a 64-token prompt, 64 generated tokens; Tubali gets the limit minus 16 MiB as its budget. Generation speed, tokens per second:
+IBM Granite 3.1 1B-A400M Instruct, Q4_K_M: a 784 MiB file, of which 85 MiB is used for every token and 698 MiB are experts (32 per layer, 8 used per token). `bench/limit.sh MODEL LIMIT 2 64 64`: a 64-token prompt, 64 generated tokens; Tubali gets the limit minus 16 MiB as its budget. Generation speed, tokens per second; Tubali's are medians of 3 runs, llama.cpp's one run each:
 
 **Fast disk (3 GB/s)**
 
 | Limit | llama.cpp (mmap) | llama.cpp (no repack) | llama.cpp (no mmap) | Tubali | Tubali cache hits |
 |---|---|---|---|---|---|
-| 1200 MiB | 34.1 | 38.2 | 44.0 | 37.6 (all in RAM) | |
-| 600 MiB | killed | 18.6 | killed | **34.5** | 91% |
-| 400 MiB | killed | 6.3 | killed | **23.5** | 72% |
-| 300 MiB | killed | 3.6 | killed | **12.8** | 36% |
-| 200 MiB | killed | 2.8 | killed | **12.4** | 3% |
+| 1200 MiB | 43.8 | 38.3 | 43.9 | **73.1** (all in RAM) | |
+| 600 MiB | killed | 20.1 | killed | **56.2** | 91% |
+| 400 MiB | killed | 6.1 | killed | **28.8** | 72% |
+| 300 MiB | killed | 3.7 | killed | **14.4** | 36% |
+| 200 MiB | killed | 3.1 | killed | **15.4** | 3% |
 
 **Slow disk (0.8 GB/s)**
 
 | Limit | llama.cpp (mmap) | llama.cpp (no repack) | llama.cpp (no mmap) | Tubali | Tubali cache hits |
 |---|---|---|---|---|---|
-| 1200 MiB | 43.3 | 37.7 | 43.5 | 36.6 (all in RAM) | |
-| 600 MiB | killed | 10.9 | killed | **20.0** | 91% |
-| 400 MiB | killed | 2.4 | killed | **7.5** | 72% |
-| 300 MiB | killed | 1.2 | killed | **3.7** | 35% |
-| 200 MiB | killed | 1.1 | killed | **3.7** | 3% |
+| 1200 MiB | 44.3 | 38.6 | 44.0 | **68.3** (all in RAM) | |
+| 600 MiB | killed | 12.1 | killed | **27.3** | 90% |
+| 400 MiB | killed | 3.2 | killed | **8.0** | 72% |
+| 300 MiB | killed | 1.3 | killed | **3.8** | 35% |
+| 200 MiB | killed | 1.2 | killed | **3.9** | 3% |
 
-"Killed" means the kernel's out-of-memory killer stopped it. Cache hits count experts already in memory or being read ahead when needed. Prompt speed under a limit: Tubali 119 to 131 tokens/s against llama.cpp's 105 to 117 on the fast disk, 57 to 62 against 42 to 45 on the slow one. At 200 MiB llama.cpp reads about 30 GiB from disk and Tubali 12 GiB.
+"Killed" means the kernel's out-of-memory killer stopped it. Cache hits count experts already in memory or being read ahead when needed. Prompt speed under a limit: Tubali 131 to 154 tokens/s against llama.cpp's 109 to 134 on the fast disk, 60 to 67 against 45 to 65 on the slow one. At 200 MiB llama.cpp reads about 30 GiB from disk and Tubali 12 GiB.
 
-With everything in memory (the 1200 MiB rows), the engines are close: Tubali reads prompts at 159 to 180 tokens/s, against llama.cpp's 153 to 164 by default and 251 to 257 with repacking off, and generates at 37 against 34 to 44. The two runs of each llama.cpp mode differ by up to 9 tokens/s on this shared VM.
+With everything in memory (the 1200 MiB rows), Tubali generates at 68 to 73 tokens/s against llama.cpp's 38 to 44, and reads prompts at 185 to 191 tokens/s against llama.cpp's 154 to 164 by default and 248 to 257 with repacking off. Generation on a CPU mostly waits for memory: Tubali requests each matrix's weights 4 KiB ahead of the row it is computing, because the hardware prefetcher stops at every 4 KiB page. Version 0.1.0, without that, generated at 37.
 
 ## Next to a database
 
@@ -92,18 +92,18 @@ The model file (784 MiB) and the database (490 MB) do not both fit in 1200 MiB. 
 
 ## Guessing ahead
 
-Granite 3.1 1B-A400M in memory, 2 threads, greedy, 160 tokens per prompt, medians of 5 runs with guessing off and on taken in turn (`bench/guess.sh`). The prompts are in `bench/guess_prompts.tsv`: fix the spelling in a paragraph, turn an invoice into JSON, add type hints to a function, and write a story.
+Granite 3.1 1B-A400M in memory, 2 threads, greedy, 160 tokens per prompt, medians of 5 runs with guessing off and on taken in turn (`bench/guess.sh`), current code. The prompts are in `bench/guess_prompts.tsv`: fix the spelling in a paragraph, turn an invoice into JSON, add type hints to a function, and write a story.
 
 | prompt | off (tokens/s) | on (tokens/s) | change | guesses kept | model steps for 160 tokens |
 |---|---|---|---|---|---|
-| rewrite | 38.7 | 45.2 | +16.9% | 66% | 106 |
-| json | 38.7 | 46.9 | +21.1% | 74% | 105 |
-| code | 38.8 | 39.4 | +1.7% | 39% | 139 |
-| story | 39.1 | 39.1 | +0.1% | no guesses | 160 |
+| rewrite | 70.8 | 73.0 | +3.2% | 70% | 114 |
+| json | 68.8 | 72.0 | +4.8% | 66% | 112 |
+| code | 70.5 | 70.8 | +0.4% | 58% | 138 |
+| story | 72.8 | 71.9 | -1.3% | no guesses | 160 |
 
-The text is identical with guessing on and off for every prompt, through `tubali run` and through the server. Through the server, with one request at a time and the time including the prompt, rewrite went from 34.2 to 37.9 tokens/s and JSON from 33.3 to 38.0.
+The text is identical with guessing on and off for every prompt, through `tubali run` and through the server. The story row is noise: with no guesses made, both runs do the same work.
 
-The gain is held back by what bigger steps cost on a mixture-of-experts model: every token in a step brings its own 8 experts, so a step of 2 tokens took 1.65 times as long as a step of 1 here, and 4 tokens 2.2 times. A dense model, where the extra tokens share every weight, gains more from the same guesses.
+The gain is small on a mixture-of-experts model because every token in a step brings its own 8 experts, so checking guesses reads more weights than generating one token. Before weights were prefetched, generation waited longer on memory and the same guesses gave +17% on the rewrite and +21% on JSON.
 
 ## Correctness
 

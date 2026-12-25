@@ -10,11 +10,13 @@ Tubali is built by [Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medi
 
 ## Results
 
-On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, both fed the same random tokens. Full tables, method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
+On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, both fed the same random tokens. The 30B-class and database results come from version 0.1.0; the rest from the current code. Full tables, method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
 
 **A 30B-class model in 2 GiB.** A file with Qwen3-30B-A3B's layout (30.5B parameters, 17.3 GiB) generates 2.1 to 2.6 tokens/s inside a 2 GiB memory limit, and 3.0 to 5.2 inside 4 GiB, depending on how evenly tokens spread across experts. llama.cpp's default mode won't load it in either; with repacking off it manages 0.6 tokens/s in 2 GiB and 1.0 to 3.5 in 4 GiB, reading 2 to 7 times as much from disk.
 
-**A small model in a fraction of its size.** IBM Granite 3.1 1B-A400M (784 MiB) generates 34.5 tokens/s in 600 MiB, close to its 37.6 in memory, and 12.4 in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 18.6 and 2.8. On a disk four times slower, Tubali still leads: 20.0 to 10.9 and 3.7 to 1.1.
+**Faster generation.** With everything in memory, Tubali generates IBM Granite 3.1 1B-A400M at 68 to 73 tokens/s on 2 vCPUs, where llama.cpp manages 38 to 44. Generation on a CPU mostly waits for memory, so Tubali asks for each matrix's weights 4 KiB ahead of the row it is computing.
+
+**A small model in a fraction of its size.** Granite (784 MiB) generates 56 tokens/s in 600 MiB and 15.4 in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 20.1 and 3.1. On a disk four times slower, Tubali still leads: 27.3 to 12.1 and 3.9 to 1.2.
 
 **Next to a database.** A 490 MB SQLite database and an engine sharing a 1200 MiB box, fast disk, medians of three runs:
 
@@ -27,15 +29,13 @@ On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, bot
 
 With llama.cpp the kernel pushes the database's data out of memory to make room for the model: the slowest lookups get 10 to 14 times slower and the database answers 18% to 37% as many. Tubali never goes past its budget and reads experts without the page cache, so the database runs as if alone, and Tubali still generates faster. On a slow disk (0.8 GB/s), next to Tubali the database keeps 90% of its throughput, and both engines generate at 15 to 18 tokens/s.
 
-**Answers that reuse the prompt.** When an answer copies from its input (a corrected paragraph, an invoice turned into JSON), Tubali guesses the next tokens from the text so far and checks them all in one step. On Granite in memory this generates 17% faster on a rewrite and 21% faster on JSON, with exactly the same output. It measures as it runs how often guesses are kept and what bigger steps cost, so on free text it doesn't guess and isn't slower.
-
 **Correctness.**
 
 - Logits match llama.cpp on 8 architectures and 8 quantization types (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
 
-**With everything in memory** the engines are close: on Granite Tubali reads prompts at 159 to 180 tokens/s (llama.cpp 153 to 164 by default, 251 to 257 with repacking off) and generates at 37 (llama.cpp 34 to 44).
+**Prompts** with everything in memory: Tubali reads 185 to 191 tokens/s on Granite, llama.cpp 154 to 164 by default and 248 to 257 with repacking off.
 
 ## Try it on your server
 
@@ -138,8 +138,9 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 - **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status`.
 - **Expert cache.** A fixed number of slots in one anonymous memory region. Experts are read with `O_DIRECT` (no page cache) by a pool of reader threads with low I/O priority, optional rate limits, and LRU, LFU or CRF eviction. Computation starts on each expert as soon as it arrives.
 - **Reading ahead.** The routers of the next 3 layers, applied to the current hidden state, guess which experts come next. The engine learns while it runs how often each guess turns out right, and reads ahead only experts likely to be needed, so wrong guesses don't waste the disk or push out experts in use. An expert's three matrices are read in parallel, and a few reader threads are kept for reads compute is waiting on.
-- **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing.
+- **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing. On a mixture-of-experts model each guessed token brings its own experts, so on Granite the gain is 3 to 5% when the answer copies from the prompt.
 - **Adaptive mode.** A governor watches available memory and the kernel's pressure-stall information. Under memory pressure it gives expert slots back; under I/O pressure it slows prefetching.
+- **Prefetching.** Weights are requested 4 KiB ahead of the row being computed, because generation mostly waits for memory and the hardware prefetcher stops at every 4 KiB page.
 - **Kernels.** AVX2 and AVX-512 versions of ggml's quantized dot products (Q4_0 to Q8_0, Q2_K to Q6_K, F16, BF16, F32), with tiled versions for batches. Scalar versions run anywhere.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.
 

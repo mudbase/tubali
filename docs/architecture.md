@@ -50,6 +50,7 @@ With `adaptive` on, a thread checks every 500 ms: available memory, the cgroup's
 - One dot product per quantization type (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K): a scalar reference, and AVX2 + FMA + F16C versions ported from ggml. Each is tested against the dequantized reference.
 - Activations are quantized per row: to 40-byte Q8 blocks (scale and scaled sum rounded through f16, as ggml does) for the 32-value formats, or to ggml's 292-byte Q8_K blocks for the K formats.
 - **Batches.** For three or more activation rows, Q4_K and Q6_K use tiled kernels: each weight block is unpacked once and used for up to 64 rows. AVX-512 versions process two 32-byte chunks per instruction and fold the integer sums back to eight lanes. They perform exactly the arithmetic of the single-row kernels, so the results are bit-identical.
+- **Prefetching.** Each task asks for its weights 4 KiB ahead of the row it is computing (`_mm_prefetch`). Generation mostly waits for memory, and the hardware prefetcher stops at every 4 KiB page, so without this the kernels stalled at the start of almost every row; with it, Granite generates at 68 to 73 tokens/s on 2 vCPUs instead of 37. `TUBALI_PREFETCH_BYTES` sets the distance.
 - **Batch invariance.** Every (weight row, token) product uses the same arithmetic whatever the batch, and attention, quantization and the expert combination are computed per token. So a request's results do not depend on what else is in its batch. `tools/check_matrix.sh` checks this on every test model.
 
 ## Guessing ahead
