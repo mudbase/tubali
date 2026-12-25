@@ -1,60 +1,71 @@
 # Benchmarks
 
-All numbers below were measured on 25 December 2026.
+All numbers below were measured on 25 December 2026, on one VM, after it restarted at 15:13 UTC+1; every table compares engines run back to back in the same window.
 
-**Machine:** a cloud VM with 2 vCPUs (Intel Xeon, AVX-512 with VNNI), 7.8 GB of RAM and a virtual NVMe disk reading about 2.3 GB/s (0.44 ms per random 1 MiB read). Its two cores share hardware with other tenants, so two-thread numbers vary from run to run; single-thread numbers are steadier.
+**Machine:** a cloud VM with 2 vCPUs (Intel Xeon @ 2.1 GHz, AVX-512 with VNNI), 8 GB of RAM and a virtual disk. Its two cores share hardware with other tenants, so numbers move a few percent between runs.
 
-**Model:** IBM Granite 3.1 1B-A400M Instruct, Q4_K_M (784 MiB file: 85 MiB always used, 698 MiB of experts; 32 experts per layer, 8 used per token).
+**Disk:** how fast a file reads depends on when it was written. Files written after the VM's restart (the 30B test files) read at about 3 GB/s with 8 random 300 KB direct reads in flight, like a local NVMe drive. The Granite file, written before the restart, reads at about 0.8 GB/s however many reads are in flight, like a cloud network disk or a budget VPS. `tools/dread.c` measures this. Both engines read the same files, so each comparison is fair, but streaming speeds depend on the disk.
 
-**llama.cpp:** built from source the same day with native CPU flags. "mmap" is its default; "no repack" turns off its repacked weight copies (`--repack 0`); "no mmap" reads the model into memory (`--load-mode none`).
+**llama.cpp:** built from source the same day with native CPU flags. "mmap" is its default; "no repack" turns off its rearranged weight copies (`--repack 0`); "no mmap" reads the whole model into memory (`--load-mode none`).
 
-## Inside a memory limit
+**Input:** both engines read a prompt of random tokens, then generate by feeding random tokens one at a time, which is what `llama-bench` does (`tubali bench --feed random`, the default). Speeds are tokens per second.
 
-`bench/limit.sh MODEL LIMIT_MB 2 64 64`: each engine alone in a cgroup memory limit, page cache emptied before each run, 64-token prompt, 64 generated tokens, 2 threads. Tubali gets the limit minus 16 MiB as its budget.
+## A 30B-class model in 2 to 4 GB
 
-| Limit | llama.cpp (mmap) | llama.cpp (no repack) | llama.cpp (no mmap) | Tubali | Tubali expert cache hits |
+`tools/make_big_model.py` writes a file with Qwen3-30B-A3B's exact layout: 48 layers, 128 experts per layer, 8 used per token, 30.5B parameters of which 3.35B are used per token, 17.3 GiB in a Q4_K_M-like mix. The weights are random (the test machine can't download models), so speed, memory and disk reads are those of the real layout, and the text it writes is nonsense.
+
+Random weights don't route tokens like a trained model, so we built two versions that bracket one:
+
+- **Concentrated:** in a deep network with random weights, the tokens' internal states converge layer by layer, so deep layers send most tokens to a few experts. Over a run, 18 of 128 experts per layer get used on average, and the busiest tenth of experts gets 95% of the choices. Easier to cache than any real model.
+- **Even** (`--routing uniform`): each token keeps its own state and is routed at random. 111 of 128 experts per layer get used, as chance predicts. The worst case for a cache.
+
+For comparison, the real Granite model below sends 31% to 43% of its choices to its busiest tenth of experts.
+
+`bench/limit.sh MODEL LIMIT 2 16 16`: a 16-token prompt and 16 generated tokens, each engine alone in a cgroup memory limit, page cache emptied before each run, 2 threads.
+
+| Memory limit | Routing | llama.cpp (mmap) | llama.cpp (no repack) | Tubali | Disk read: llama.cpp / Tubali |
 |---|---|---|---|---|---|
-| 1200 MiB | 38.6 tok/s | 36.4 | 42.0 | 32.9 (all in RAM) | |
-| 600 MiB | killed | 14.4 | killed | 15.8 | 91% |
-| 400 MiB | killed | 5.1 | killed | 11.4 | 72% |
-| 300 MiB | killed | 2.9 | killed | 10.0 | 31% |
-| 200 MiB | killed | 2.5 | killed | 9.4 | 3% |
-| 170 MiB | killed | 2.6 | killed | 10.8 | 2% |
+| 4 GiB | concentrated | won't load | 3.20 | **5.11** | 23.5 / 4.4 GiB |
+| 4 GiB | even | won't load | 0.94 | **2.28** | 49.4 / 28.2 GiB |
+| 2 GiB | concentrated | won't load | 0.61 | **1.86** | 57.1 / 23.3 GiB |
+| 2 GiB | even | won't load | 0.58 | **2.18** | 66.1 / 29.4 GiB |
 
-Generation speed in tokens per second. "Killed" means the kernel's out-of-memory killer stopped it. Disk reads at 300 MiB: llama.cpp 26.0 GiB, Tubali 12.7 GiB. Below about 300 MiB Tubali's cache holds almost nothing and its speed is set by the disk: each token needs about 175 MiB of experts, and prediction keeps the reads overlapped with computing.
+Generation speed. Prompt speed: Tubali 11.6 to 11.8 tokens/s against llama.cpp's 6.0 to 6.5 with concentrated routing, and 3.6 to 3.9 against 1.8 to 1.9 with even routing.
+
+llama.cpp's default mode doesn't load in 4 GiB: it tries to set aside 13.6 GB for a rearranged copy of the weights. Its no-mmap mode needs the whole 17.3 GiB in memory. With repacking off it runs, by letting the kernel page the file in and out.
+
+Tubali stayed inside its budget (its own peak was 1.9 GiB in the 2 GiB box). Below a few GB its speed is set by the disk: with even routing each token needs about 1.1 GB of experts, and prediction keeps the reads running while it computes. On a faster disk it goes faster.
+
+## A small model inside a memory limit
+
+IBM Granite 3.1 1B-A400M Instruct, Q4_K_M: a 784 MiB file, of which 85 MiB is used for every token and 698 MiB are experts (32 per layer, 8 used per token). `bench/limit.sh MODEL LIMIT 2 64 64`: a 64-token prompt, 64 generated tokens; Tubali gets the limit minus 16 MiB as its budget.
+
+| Limit | llama.cpp (mmap) | llama.cpp (no repack) | llama.cpp (no mmap) | Tubali | Tubali cache hits |
+|---|---|---|---|---|---|
+| 1200 MiB | 44.1 | 39.6 | 44.6 | 41.4 (all in RAM) | |
+| 600 MiB | killed | 11.0 | killed | 11.0 | 92% |
+| 400 MiB | killed | 3.2 | killed | **4.1** | 67% |
+| 300 MiB | killed | 1.2 | killed | **3.5** | 39% |
+| 200 MiB | killed | 1.2 | killed | **3.6** | 2% |
+
+Generation speed. "Killed" means the kernel's out-of-memory killer stopped it. Prompt speed under a limit: Tubali 62 to 65 tokens/s against llama.cpp's 44 to 47. Disk reads at 200 MiB: llama.cpp 30.3 GiB, Tubali 12.1 GiB.
+
+With everything in memory (the 1200 MiB row), prompt speed is 182 tokens/s for Tubali against llama.cpp's 164 (default) and 246 (no repack).
 
 ## Next to a database
 
 `bench/cotenant.sh MODEL 1200 560`: a 490 MB SQLite database (`bench/make_db.py`) answering random primary-key lookups, and an engine generating 160 tokens, in one 1200 MiB cgroup. The database runs on CPU 0 and the engine on CPU 1 with one thread, so only memory and disk are shared. SQLite's own cache is 2 MiB, so like most databases on a small server it relies on the operating system's page cache. Latencies come from per-second histograms with about 9% resolution. Medians of three runs:
 
-| Next to the database | p50 | p99 | p99.9 | Lookups/s | Database disk reads | Engine |
+| | lookup p50 | p99 | p99.9 | lookups/s | database disk reads | engine speed |
 |---|---|---|---|---|---|---|
-| Nothing | 6 µs | 14 µs | 30 µs | 131,800 | 0 MiB | |
-| llama.cpp (mmap) | 12 µs | 156 µs | 371 µs | 28,600 | 836 MiB | 15.4 tok/s |
-| llama.cpp (no repack) | 9 µs | 131 µs | 286 µs | 49,400 | 588 MiB | 14.7 tok/s |
-| Tubali (560 MiB budget) | 8 µs | 25 µs | 42 µs | 101,400 | 0 MiB | 14.9 tok/s |
+| database alone | 6 µs | 14 µs | 28 µs | 133,500 | 0 MiB | |
+| with llama.cpp (mmap) | 9 µs | 185 µs | 962 µs | 26,000 | 702 MiB | 18.2 tok/s |
+| with llama.cpp (no repack) | 7 µs | 170 µs | 623 µs | 48,100 | 532 MiB | 16.4 tok/s |
+| with Tubali (560 MiB budget) | 6 µs | 15 µs | 30 µs | 132,800 | 0 MiB | 8.9 tok/s |
 
-The three runs:
+The model file (784 MiB) and the database (490 MB) do not both fit in 1200 MiB. llama.cpp leaves the choice of what stays in memory to the kernel, which evicts the database's pages: lookups slow down 20 to 30 times at the tail and the database answers a fifth as many. Tubali keeps to its budget and reads experts with direct I/O, so the database's pages stay and it runs as if alone.
 
-| Next to the database | p99 | Lookups/s | Disk reads |
-|---|---|---|---|
-| Nothing | 15, 14, 14 µs | 131,800 / 130,900 / 133,700 | 0, 0, 0 MiB |
-| llama.cpp (mmap) | 202, 156, 156 µs | 22,700 / 31,000 / 28,600 | 764, 836, 850 MiB |
-| llama.cpp (no repack) | 131, 131, 143 µs | 49,400 / 52,500 / 48,900 | 597, 588, 567 MiB |
-| Tubali | 21, 25, 30 µs | 110,400 / 101,400 / 97,500 | 0, 0, 0 MiB |
-
-The model file (784 MiB) and the database (490 MiB) do not both fit in 1200 MiB. llama.cpp leaves the choice of what stays in memory to the kernel, which evicts the database's pages. Tubali keeps to its budget and reads experts with direct I/O, so the database's pages stay. The database still loses some throughput next to Tubali (about 23%): the engine's memory traffic and disk reads are shared.
-
-## Speed with everything in memory
-
-Granite 3.1 1B-A400M, 64-token prompt, back-to-back runs on the same machine:
-
-| | Prompt (1 thread) | Prompt (2 threads) | Generation (1 thread) | Generation (2 threads) |
-|---|---|---|---|---|
-| llama.cpp (no repack) | 124 to 132 tok/s | 150 to 158 | 20.5 | 30.8 |
-| Tubali | 85 to 94 | 118 to 136 | 19 to 20 | 28 to 29 |
-
-llama.cpp uses AVX-512 VNNI kernels for prompts on this CPU. Tubali's prompt kernels are AVX2 and AVX-512 without VNNI.
+The price is generation speed. In 560 MiB Tubali reads experts from the disk, about 25 MB per token, and on this file's 0.8 GB/s disk it generates about half as fast as llama.cpp does with the database's memory.
 
 ## Correctness
 
@@ -70,7 +81,8 @@ On the real Granite model in F32, the mean KL divergence between Tubali's and ll
 
 ```sh
 cargo build --release
-bench/limit.sh model.gguf 400           # needs root, cgroup v1, llama-bench on the PATH
+bench/limit.sh model.gguf 400                       # needs root, cgroup v1, llama-bench on the PATH
+tools/make_big_model.py --routing uniform --out big.gguf && bench/limit.sh big.gguf 4096 2 16 16
 bench/make_db.py && bench/cotenant.sh model.gguf 1200 560
-TUBALI_PROFILE=1 target/release/tubali bench model.gguf --json   # where the time goes
+TUBALI_PROFILE=1 target/release/tubali bench model.gguf --json   # where the time goes, and routing spread
 ```

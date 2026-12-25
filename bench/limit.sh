@@ -65,7 +65,14 @@ label = sys.argv[1]
 m = json.load(open('/tmp/limit_meta.json'))
 txt = open('/tmp/limit_out.txt').read()
 if m['status'] != 0:
-    why = 'killed for running out of memory' if m['status'] in (-9, 137) else txt.strip().splitlines()[-1][:120] if txt.strip() else f"exit {m['status']}"
+    lines = txt.strip().splitlines()
+    errs = [l for l in lines if 'error' in l.lower() or 'failed' in l.lower()]
+    if m['status'] in (-9, 137):
+        why = 'killed for running out of memory'
+    elif errs:
+        why = errs[0].strip()[:140]
+    else:
+        why = (lines[-1][:120] if lines else f"exit {m['status']}")
     print(f"  {label:<28} FAILED: {why} (peak {m['peak_mib']} MiB)")
     sys.exit()
 if label.startswith('llama'):
@@ -75,19 +82,21 @@ if label.startswith('llama'):
     extra = ''
 else:
     d = json.loads(txt.strip().splitlines()[-1])
-    r = d['runs'][0]
-    pp = r['prompt_tokens'] / r['prefill_seconds']
-    tg = (r['generated_tokens'] - 1) / r['decode_seconds']
+    pp = d['prefill_tps'][0]
+    tg = d['decode_tps'][0]
     c = d.get('cache')
     extra = f"mode {d['plan']['mode']}" + (f", cache hit {c['hit_rate']*100:.1f}%" if c else '')
+    rt = d.get('routing')
+    if rt:
+        extra += f", {rt['mean_experts_used']:.0f} of {rt['experts_per_layer']} experts used per layer"
 print(f"  {label:<28} prompt {pp:7.1f} tok/s  generate {tg:6.2f} tok/s  peak {m['peak_mib']:>5} MiB  read {m['read_mib']:>6} MiB  {m['wall_s']:5.0f}s  {extra}")
 EOF
 }
 
 echo "model=$(basename $MODEL) limit=${LIMIT_MB}MiB threads=$THREADS prompt=$PROMPT gen=$GEN"
-setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json; report "llama.cpp (mmap)"
-setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode mmap --repack 0; report "llama.cpp (mmap, no repack)"
-setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode none; report "llama.cpp (no mmap)"
+setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (mmap)"
+setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode mmap --repack 0 ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (mmap, no repack)"
+setup; run_in_cg $LLAMA_BENCH -m $MODEL -t $THREADS -p $PROMPT -n $GEN -r 1 -o json --load-mode none ${LLAMA_BENCH_ARGS:-}; report "llama.cpp (no mmap)"
 BUDGET=$((LIMIT_MB - 16))
 setup; run_in_cg $TUBALI bench $MODEL -t $THREADS --prompt-len $PROMPT --gen $GEN --runs 1 --json \
   --budget ${BUDGET}M --ctx $((PROMPT + GEN + 64)) ${TUBALI_ARGS:-}; report "tubali"

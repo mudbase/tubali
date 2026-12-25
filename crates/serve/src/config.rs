@@ -20,7 +20,7 @@
 //! monthly_tokens = 5000000
 //! ```
 
-use crate::tenants::TenantConfig;
+use crate::tenants::{TenantConfig, TenantDefaults};
 use serde::{Deserialize, Deserializer};
 use std::path::PathBuf;
 use tubali_core::sys::IoPriority;
@@ -62,6 +62,13 @@ pub struct ServerSection {
     pub body_limit: Option<u64>,
     /// Replace the chat template from the model file.
     pub chat_template: Option<String>,
+    /// Where tenants created through the admin API are saved (JSON).
+    pub tenants_file: Option<PathBuf>,
+    /// `sha256:` digests of keys a trusted backend uses; it names the tenant in `X-Tubali-Tenant`.
+    #[serde(default)]
+    pub service_keys: Vec<String>,
+    /// Limits for tenants a service key names before they exist (created on first use).
+    pub default_tenant: Option<TenantDefaults>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -179,6 +186,7 @@ impl ServeConfig {
         };
         fix(&mut cfg.server.model);
         fix(&mut cfg.server.usage_log);
+        fix(&mut cfg.server.tenants_file);
         Ok(cfg)
     }
 }
@@ -211,6 +219,10 @@ tokens_per_minute = 6000
 
 [[tenant]]
 id = "beta"
+
+[server.default_tenant]
+max_concurrent = 2
+tokens_per_minute = 9000
 "#;
         let c: ServeConfig = toml::from_str(t).unwrap();
         assert_eq!(c.server.body_limit, Some(2 << 20));
@@ -220,6 +232,8 @@ id = "beta"
         assert!(o.adaptive.is_some());
         assert_eq!(c.tenant.len(), 2);
         assert_eq!(c.tenant[1].max_concurrent, 4);
+        let d = c.server.default_tenant.as_ref().unwrap();
+        assert_eq!((d.max_concurrent, d.tokens_per_minute, d.weight), (2, Some(9000), 1.0));
         assert!(toml::from_str::<ServeConfig>("[server]\nlisten_typo = 1").is_err());
     }
 }

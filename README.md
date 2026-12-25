@@ -4,49 +4,36 @@ Run mixture-of-experts language models on ordinary CPU servers, next to your dat
 
 Tubali is an inference engine and multi-customer server written in Rust. It keeps the always-used part of a model (attention, router, embeddings) in memory and streams the experts from SSD into a cache of fixed size. A model runs in a fraction of its file size, and the memory it uses never grows past the budget you give it, so the database and API on the same machine keep their memory.
 
-One server process serves many customers: each gets API keys, a fair share of the model, rate limits, quotas and a usage record you can bill from.
+One server process serves many customers: each gets API keys, a fair share of the model, rate limits, quotas and a usage record you can bill from. A platform can run it behind its own backend, adding and changing customers while it runs ([gateway mode](docs/gateway.md)).
 
 Tubali is built by [Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali), and it is going into the Mudbase backend so apps get private AI on the same server as their data. Want an app with AI, without running servers? [Build it in Mudbase Studio](https://studio.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali).
 
 ## Results
 
-Machine: cloud VM with 2 vCPUs (Intel Xeon, AVX-512), 7.8 GB RAM, virtual NVMe disk (about 2.3 GB/s). Model: IBM Granite 3.1 1B-A400M Instruct, Q4_K_M, 784 MiB file. llama.cpp built from source the same day. Each engine runs alone inside a cgroup memory limit (`bench/limit.sh`), page cache emptied before each run.
+On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, both fed the same random tokens. Full tables, method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
 
-### Inside a memory limit (generation, tokens/s)
+**A 30B-class model in 2 GiB.** A file with Qwen3-30B-A3B's layout (30.5B parameters, 17.3 GiB) generates 1.9 to 2.2 tokens/s inside a 2 GiB memory limit, and 2.3 to 5.1 inside 4 GiB, depending on how evenly tokens spread across experts. llama.cpp's default mode won't load it in either; with repacking off it manages 0.6 tokens/s in 2 GiB and 0.9 to 3.2 in 4 GiB, reading the disk about twice as much.
 
-| memory limit | llama.cpp (mmap) | llama.cpp (mmap, no repack) | llama.cpp (no mmap) | Tubali |
-|---|---|---|---|---|
-| 1200 MiB | 38.6 | 36.4 | 42.0 | 32.9 (all in RAM) |
-| 600 MiB | killed | 14.4 | killed | 15.8 |
-| 400 MiB | killed | 5.1 | killed | 11.4 |
-| 300 MiB | killed | 2.9 | killed | 10.0 |
-| 200 MiB | killed | 2.5 | killed | 9.4 |
-| 170 MiB | killed | 2.6 | killed | 10.8 |
+**A small model in a fraction of its size.** IBM Granite 3.1 1B-A400M (784 MiB) keeps generating 3.5 tokens/s in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 1.2.
 
-llama.cpp's default mode copies weights into its own memory, so below the model's size the kernel kills it. With repacking off it survives on the page cache, but reads the model from disk again and again. Tubali keeps going at 22% of the model's size: it plans the memory up front, reads experts with direct I/O into a fixed cache, and predicts the next layer's experts from the current layer (on Granite it predicts 96% of the experts each layer turns out to need).
-
-### Next to a database
-
-A 490 MB SQLite database answering random lookups, plus an engine generating text, in one 1200 MiB box (`bench/cotenant.sh`). The database and the engine each get their own CPU, so only memory and disk are shared. Medians of three runs:
+**Next to a database.** A 490 MB SQLite database and an engine sharing a 1200 MiB box:
 
 | | lookup p50 | p99 | p99.9 | lookups/s | database disk reads | engine speed |
 |---|---|---|---|---|---|---|
-| database alone | 6 µs | 14 µs | 30 µs | 131,800 | 0 MiB | |
-| with llama.cpp (mmap) | 12 µs | 156 µs | 371 µs | 28,600 | 836 MiB | 15.4 tok/s |
-| with llama.cpp (mmap, no repack) | 9 µs | 131 µs | 286 µs | 49,400 | 588 MiB | 14.7 tok/s |
-| with Tubali (560 MiB budget) | 8 µs | 25 µs | 42 µs | 101,400 | 0 MiB | 14.9 tok/s |
+| database alone | 6 µs | 14 µs | 28 µs | 133,500 | 0 MiB | |
+| with llama.cpp (mmap) | 9 µs | 185 µs | 962 µs | 26,000 | 702 MiB | 18.2 tok/s |
+| with llama.cpp (no repack) | 7 µs | 170 µs | 623 µs | 48,100 | 532 MiB | 16.4 tok/s |
+| with Tubali (560 MiB budget) | 6 µs | 15 µs | 30 µs | 132,800 | 0 MiB | 8.9 tok/s |
 
-With llama.cpp the database's data is pushed out of memory and its slowest lookups get about 10 times slower. With Tubali the database keeps its memory, at the same generation speed.
+With llama.cpp the kernel pushes the database's data out of memory to make room for the model: the slowest lookups get 20 to 30 times slower and the database answers a fifth as many. Tubali never goes past its budget and reads experts without the page cache, so the database runs as if alone. The price is generation speed: on this slow disk (0.8 GB/s), Tubali generates about half as fast as llama.cpp does with the database's memory.
 
-### Correctness
+**Correctness.**
 
 - Logits match llama.cpp on 8 architectures and 8 quantization types (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
 
-### Speed with everything in memory
-
-Prompt reading on 2 threads: about 120 to 135 tokens/s against llama.cpp's 150 to 157 on this machine (llama.cpp uses AVX-512 VNNI kernels here). Generation: 29 against 31 tokens/s.
+**With everything in memory** Tubali is on par: Granite reads prompts at 182 tokens/s (llama.cpp 164 by default, 246 with repacking off) and generates at 41 (llama.cpp 40 to 45).
 
 ## Quick start
 
@@ -95,7 +82,8 @@ Endpoints:
 
 - `POST /v1/chat/completions`, `POST /v1/completions`: OpenAI format, streaming with `"stream": true`. The chat template comes from the model file (Jinja, as Hugging Face renders it).
 - `GET /v1/models`, `GET /v1/usage` (the caller's own usage and limits), `GET /health`.
-- `GET /admin/usage`, `GET /admin/status`, `GET /metrics` (Prometheus), with the admin key.
+- `GET /admin/usage`, `GET /admin/usage/log` (per-request records for billing), `GET /admin/status`, `GET /metrics` (Prometheus), with the admin key.
+- `GET/PUT/DELETE /admin/tenants/{id}` and `/admin/tenants/{id}/keys`: add, change and remove customers and their keys while the server runs; saved to `tenants_file`.
 
 Keys are stored only as SHA-256 digests. Requests over a limit get `429` with `Retry-After`; a used-up quota gets `429 insufficient_quota`. When a client disconnects, its request stops.
 
@@ -156,6 +144,7 @@ TUBALI_PROFILE=1 $T bench MODEL      # time spent in each part of the model
 
 - [Architecture](docs/architecture.md): memory plan, expert cache, prefetching, kernels, batch invariance
 - [Server](docs/server.md): configuration, endpoints, scheduling, limits and metering
+- [Running Tubali behind your backend](docs/gateway.md): service keys, tenants added at run time, billing from the usage log
 - [Benchmarks](docs/benchmarks.md): every number above, how it was measured and how to reproduce it
 - [Examples](examples/): the TypeScript SDK, the OpenAI Python client, a multi-customer config
 

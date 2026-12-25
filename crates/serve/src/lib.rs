@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tubali_engine::Engine;
 
 pub use config::{EngineSection, ServeConfig, ServerSection};
-pub use tenants::{new_key, TenantConfig};
+pub use tenants::{new_key, TenantConfig, TenantDefaults};
 
 pub struct Settings {
     pub listen: String,
@@ -32,6 +32,9 @@ pub struct Settings {
     pub body_limit: usize,
     pub chat_template: Option<String>,
     pub tenants: Vec<TenantConfig>,
+    pub tenants_file: Option<PathBuf>,
+    pub service_keys: Vec<String>,
+    pub default_tenant: Option<TenantDefaults>,
 }
 
 impl Settings {
@@ -48,6 +51,9 @@ impl Settings {
             body_limit: s.body_limit.unwrap_or(4 << 20) as usize,
             chat_template: s.chat_template.clone(),
             tenants,
+            tenants_file: s.tenants_file.clone(),
+            service_keys: s.service_keys.clone(),
+            default_tenant: s.default_tenant.clone(),
         }
     }
 }
@@ -91,7 +97,15 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
     });
     let kv_tokens = engine.opts.kv_tokens;
     let max_context = s.max_context.unwrap_or(4096).min(engine.cfg.ctx_train.max(1)).min(kv_tokens.max(1));
-    let registry = Arc::new(tenants::Registry::new(s.tenants, s.admin_key.as_deref())?);
+    let gateway = !s.service_keys.is_empty();
+    let runtime_tenants = s.tenants_file.is_some();
+    let registry = Arc::new(tenants::Registry::new(tenants::RegistryOptions {
+        tenants: s.tenants,
+        admin_key: s.admin_key.clone(),
+        service_keys: s.service_keys.clone(),
+        tenants_file: s.tenants_file.clone(),
+        default_tenant: s.default_tenant.clone(),
+    })?);
     if let Some(p) = &s.usage_log {
         registry.load_ledger(p);
     }
@@ -123,6 +137,7 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
         started: tenants::now_secs(),
         counter: AtomicU64::new(1),
         info,
+        usage_log: s.usage_log.clone(),
     });
     let app = api::router(state, s.body_limit);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -141,10 +156,13 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
                 eprintln!("warning: {listen} is reachable from other machines and no API keys are set");
             }
         } else {
+            let list = registry.list();
             eprintln!(
-                "{} tenants, {} with keys",
-                registry.tenants.len(),
-                registry.tenants.iter().filter(|t| !t.cfg.keys.is_empty()).count()
+                "{} tenants ({} with keys){}{}",
+                list.len(),
+                list.iter().filter(|t| !t.config().keys.is_empty()).count(),
+                if gateway { ", gateway mode on" } else { "" },
+                if runtime_tenants { ", admin API can add tenants" } else { "" }
             );
         }
         eprintln!("serving {model_name} on http://{listen} ({max_context} tokens per request)");

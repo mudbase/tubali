@@ -68,6 +68,59 @@ test("retries 429 using Retry-After, not quota errors", async () => {
   await assert.rejects(q.complete({ prompt: "a" }), (e) => e instanceof TubaliError && e.code === "insufficient_quota" && e.status === 429);
 });
 
+test("gateway mode sends the tenant header; admin calls build the right requests", async () => {
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push({ url, method: init.method, headers: init.headers, body: init.body });
+    if (url.endsWith("/v1/usage")) return new Response(JSON.stringify({ tenant: "proj_1", usage: {}, limits: {} }), { status: 200 });
+    if (url.includes("/admin/usage/log")) return new Response(JSON.stringify({ records: [], next: 42, reset: false }), { status: 200 });
+    if (init.method === "PUT") return new Response(JSON.stringify({ id: "proj_1", limits: { weight: 2 } }), { status: 201 });
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    return new Response(JSON.stringify({ key: "tbl_x", digest: "sha256:ab" }), { status: 201 });
+  };
+  const svc = new Tubali({ baseURL: "http://x", apiKey: "svc", fetch });
+  const u = await svc.forTenant("proj_1").usage();
+  assert.equal(u.tenant, "proj_1");
+  assert.equal(seen[0].headers["x-tubali-tenant"], "proj_1");
+  const admin = new Tubali({ baseURL: "http://x", apiKey: "adm", fetch });
+  const t = await admin.admin.tenants.put("proj 1", { weight: 2, tokens_per_minute: null });
+  assert.equal(t.limits.weight, 2);
+  assert.equal(seen[1].url, "http://x/admin/tenants/proj%201");
+  assert.deepEqual(JSON.parse(seen[1].body), { weight: 2, tokens_per_minute: null });
+  assert.equal(seen[1].headers["x-tubali-tenant"], undefined);
+  const page = await admin.admin.usageLog({ after: 10, tenant: "proj_1" });
+  assert.equal(page.next, 42);
+  assert.equal(seen[2].url, "http://x/admin/usage/log?after=10&tenant=proj_1");
+  await admin.admin.tenants.revokeKey("proj_1", "sha256:ab");
+  assert.equal(seen[3].method, "DELETE");
+  assert.equal(seen[3].url, "http://x/admin/tenants/proj_1/keys/sha256%3Aab");
+});
+
+test("live gateway", { skip: !process.env.TUBALI_GATEWAY_URL }, async () => {
+  const baseURL = process.env.TUBALI_GATEWAY_URL;
+  const admin = new Tubali({ baseURL, apiKey: process.env.TUBALI_ADMIN_KEY });
+  const svc = new Tubali({ baseURL, apiKey: process.env.TUBALI_SERVICE_KEY });
+  const id = `sdk_${Date.now()}`;
+  const created = await admin.admin.tenants.put(id, { name: "SDK test", weight: 3, monthly_tokens: 50000 });
+  assert.equal(created.id, id);
+  assert.equal(created.limits.weight, 3);
+  const before = await admin.admin.usageLog({ after: 0, limit: 10000 });
+  const r = await svc.forTenant(id).chat({ messages: [{ role: "user", content: "Say hi." }], max_tokens: 6, temperature: 0 });
+  assert.ok(r.usage.completion_tokens > 0);
+  const page = await admin.admin.usageLog({ after: before.next, tenant: id });
+  assert.equal(page.records.length, 1);
+  assert.equal(page.records[0].tenant, id);
+  const key = await admin.admin.tenants.createKey(id);
+  const direct = new Tubali({ baseURL, apiKey: key.key });
+  assert.equal((await direct.usage()).tenant, id);
+  await admin.admin.tenants.revokeKey(id, key.digest);
+  await assert.rejects(direct.usage(), (e) => e instanceof TubaliError && e.status === 401);
+  const listed = await admin.admin.tenants.list();
+  assert.ok(listed.some((t) => t.id === id));
+  await admin.admin.tenants.delete(id);
+  await assert.rejects(admin.admin.tenants.get(id), (e) => e instanceof TubaliError && e.status === 404);
+});
+
 test("live server", { skip: !process.env.TUBALI_URL }, async () => {
   const t = new Tubali({ baseURL: process.env.TUBALI_URL, apiKey: process.env.TUBALI_KEY });
   const models = await t.models();

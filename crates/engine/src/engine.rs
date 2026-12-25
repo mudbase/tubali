@@ -143,8 +143,10 @@ impl GenerationStats {
     pub fn prefill_tps(&self) -> f64 {
         self.prompt_tokens as f64 / self.prefill_seconds.max(1e-9)
     }
+    /// The decode window starts at the first generated token and covers one model step for
+    /// each generated token, so the rate is tokens over that time.
     pub fn decode_tps(&self) -> f64 {
-        self.generated_tokens.saturating_sub(1) as f64 / self.decode_seconds.max(1e-9)
+        self.generated_tokens as f64 / self.decode_seconds.max(1e-9)
     }
 }
 
@@ -254,6 +256,18 @@ impl Scratch {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RoutingSummary {
+    pub experts_per_layer: usize,
+    /// Expert choices counted (tokens times experts per token, per layer).
+    pub choices: u64,
+    pub mean_experts_used: f64,
+    pub min_experts_used: usize,
+    pub max_experts_used: usize,
+    /// Share of choices that went to the most-used 10% of a layer's experts (0.1 = even).
+    pub top_tenth_share: f64,
+}
+
 /// Time spent in each part of the forward pass (set TUBALI_PROFILE=1).
 pub const PHASES: [&str; 14] = [
     "embed",
@@ -298,6 +312,8 @@ pub struct Engine {
     pool: ThreadPool,
     s: Scratch,
     prof: Option<Box<Prof>>,
+    /// How many times each (layer, expert) was chosen.
+    routes: Vec<u64>,
     inv_freq: Vec<f32>,
     kv_used: Arc<AtomicU64>,
     kv_limit: u64,
@@ -328,6 +344,13 @@ fn silu(x: f32) -> f32 {
 }
 
 /// Indices of the `k` largest values, largest first (ties: lower index first).
+/// Experts the predictor asks for per token (experiment knob: TUBALI_PREDICT_WIDTH, as an offset from k).
+fn predict_width(k: usize) -> usize {
+    static W: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let off = *W.get_or_init(|| std::env::var("TUBALI_PREDICT_EXTRA").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+    (k as i64 + off).max(1) as usize
+}
+
 fn top_k(v: &[f32], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
@@ -554,12 +577,46 @@ impl Engine {
             pool,
             s,
             prof: std::env::var_os("TUBALI_PROFILE").map(|_| Box::new(Prof { t: Instant::now(), acc: [0.0; 14] })),
+            routes: vec![0; if cfg.is_moe() { cfg.n_layer * cfg.n_expert } else { 0 }],
             inv_freq,
             kv_used: Arc::new(AtomicU64::new(0)),
             kv_limit: kv_bytes,
             predicted: vec![Vec::new(); n_layer],
             opts,
             cfg,
+        })
+    }
+
+    /// How spread out expert choices have been: experts used per layer, and the share of
+    /// choices that went to the most-used tenth of each layer's experts. Concentrated
+    /// routing caches well; spread-out routing needs more memory or more disk reads.
+    pub fn routing_summary(&self) -> Option<RoutingSummary> {
+        let ne = self.cfg.n_expert;
+        if self.routes.is_empty() || ne == 0 {
+            return None;
+        }
+        let (mut used, mut shares) = (Vec::new(), Vec::new());
+        for layer in self.routes.chunks(ne) {
+            let total: u64 = layer.iter().sum();
+            if total == 0 {
+                continue;
+            }
+            used.push(layer.iter().filter(|&&c| c > 0).count());
+            let mut sorted = layer.to_vec();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            let top = ne.div_ceil(10);
+            shares.push(sorted[..top].iter().sum::<u64>() as f64 / total as f64);
+        }
+        if used.is_empty() {
+            return None;
+        }
+        Some(RoutingSummary {
+            experts_per_layer: ne,
+            choices: self.routes.iter().sum(),
+            mean_experts_used: used.iter().sum::<usize>() as f64 / used.len() as f64,
+            min_experts_used: *used.iter().min().unwrap(),
+            max_experts_used: *used.iter().max().unwrap(),
+            top_tenth_share: shares.iter().sum::<f64>() / shares.len() as f64,
         })
     }
 
@@ -666,7 +723,7 @@ impl Engine {
     }
 
     fn forward_inner(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
-        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, .. } = self;
+        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, routes, .. } = self;
         if let Some(p) = prof.as_mut() {
             p.t = Instant::now();
         }
@@ -862,6 +919,9 @@ impl Engine {
                     for &(e, _) in &sel {
                         count[e] += 1;
                     }
+                    if let Some(r) = routes.get_mut(l * ne..(l + 1) * ne) {
+                        r.iter_mut().zip(&count).for_each(|(a, &c)| *a += c as u64);
+                    }
                     let needed: Vec<usize> = (0..ne).filter(|&e| count[e] > 0).collect();
                     let mut start = vec![0usize; ne];
                     let mut acc = 0;
@@ -902,7 +962,7 @@ impl Engine {
                             let mut votes = vec![0f32; ne];
                             for r in 0..t {
                                 for (rank, e) in
-                                    top_k(&lg[r * ne..(r + 1) * ne], (k + 2).min(ne)).into_iter().enumerate()
+                                    top_k(&lg[r * ne..(r + 1) * ne], predict_width(k).min(ne)).into_iter().enumerate()
                                 {
                                     votes[e] += 1.0 + 1.0 / (rank as f32 + 1.0);
                                 }

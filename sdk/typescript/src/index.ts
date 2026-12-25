@@ -109,12 +109,72 @@ export interface OwnUsage {
 export interface ClientOptions {
   /** e.g. "http://127.0.0.1:8080" (with or without /v1). */
   baseURL: string;
+  /** A tenant key, a service key (with `tenant`), or the admin key. */
   apiKey?: string;
+  /**
+   * Gateway mode: with a service key, the tenant (customer or project) each request is for.
+   * Sent as X-Tubali-Tenant. Use `forTenant()` to get a client per tenant.
+   */
+  tenant?: string;
   /** Retries after 429 or 503, waiting as the server asks. Default 2. */
   maxRetries?: number;
   /** Per request, in milliseconds. Default: none. */
   timeoutMs?: number;
   fetch?: typeof fetch;
+}
+
+export interface TenantLimits {
+  weight: number;
+  max_concurrent: number;
+  max_queue: number;
+  tokens_per_minute: number | null;
+  monthly_tokens: number | null;
+  max_tokens: number | null;
+}
+
+export interface TenantInfo {
+  id: string;
+  name: string | null;
+  /** "config" tenants come from the server's config file and can't be changed here. */
+  source: "config" | "api";
+  /** sha256: digests of the tenant's keys. */
+  keys: string[];
+  limits: TenantLimits;
+  usage: UsageTotals;
+}
+
+/** Fields to set: leave one out to keep it, set an optional limit to null to remove it. */
+export interface TenantUpdate {
+  name?: string | null;
+  weight?: number;
+  max_concurrent?: number;
+  max_queue?: number;
+  tokens_per_minute?: number | null;
+  monthly_tokens?: number | null;
+  max_tokens?: number | null;
+}
+
+export interface UsageRecord {
+  ts: number;
+  tenant: string;
+  request_id: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  finish_reason: string;
+  queue_ms: number;
+  time_to_first_token_ms: number;
+  total_ms: number;
+  compute_ms: number;
+  disk_read_bytes: number;
+}
+
+export interface UsageLogPage {
+  records: UsageRecord[];
+  /** Pass back as `after` for the next page. */
+  next: number;
+  /** True when the log was rotated and reading started over. */
+  reset: boolean;
 }
 
 export class TubaliError extends Error {
@@ -143,13 +203,17 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 export class Tubali {
   private base: string;
   private key?: string;
+  private tenant?: string;
+  private opts: ClientOptions;
   private retries: number;
   private timeoutMs?: number;
   private doFetch: typeof fetch;
 
   constructor(opts: ClientOptions) {
+    this.opts = opts;
     this.base = opts.baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
     this.key = opts.apiKey;
+    this.tenant = opts.tenant;
     this.retries = opts.maxRetries ?? 2;
     this.timeoutMs = opts.timeoutMs;
     this.doFetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -188,11 +252,41 @@ export class Tubali {
   }
 
   /** Endpoints that need the admin key. */
+  /** The same client, acting for one tenant (gateway mode, with a service key). */
+  forTenant(tenant: string): Tubali {
+    return new Tubali({ ...this.opts, tenant });
+  }
+
+  /** Endpoints that need the admin key. */
   readonly admin = {
-    usage: async (): Promise<{ tenants: { tenant: string; name: string | null; usage: UsageTotals }[] }> =>
-      (await this.request("GET", "/admin/usage")).json(),
+    usage: async (tenant?: string): Promise<{ tenants: { tenant: string; name: string | null; usage: UsageTotals }[] }> =>
+      (await this.request("GET", "/admin/usage" + (tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""))).json(),
+    /** Per-request records for billing, oldest first. Keep `next` and pass it back as `after`. */
+    usageLog: async (opts: { after?: number; tenant?: string; limit?: number } = {}): Promise<UsageLogPage> => {
+      const q = new URLSearchParams();
+      if (opts.after !== undefined) q.set("after", String(opts.after));
+      if (opts.tenant) q.set("tenant", opts.tenant);
+      if (opts.limit) q.set("limit", String(opts.limit));
+      const qs = q.toString();
+      return (await this.request("GET", "/admin/usage/log" + (qs ? `?${qs}` : ""))).json();
+    },
     status: async (): Promise<Record<string, unknown>> => (await this.request("GET", "/admin/status")).json(),
     metrics: async (): Promise<string> => (await this.request("GET", "/metrics")).text(),
+    tenants: {
+      list: async (): Promise<TenantInfo[]> => ((await this.request("GET", "/admin/tenants")).json() as Promise<{ tenants: TenantInfo[] }>).then((r) => r.tenants),
+      get: async (id: string): Promise<TenantInfo> => (await this.request("GET", `/admin/tenants/${encodeURIComponent(id)}`)).json(),
+      /** Create the tenant, or change the fields given. */
+      put: async (id: string, update: TenantUpdate = {}): Promise<TenantInfo> =>
+        (await this.request("PUT", `/admin/tenants/${encodeURIComponent(id)}`, update)).json(),
+      delete: async (id: string): Promise<{ deleted: string; usage: UsageTotals }> =>
+        (await this.request("DELETE", `/admin/tenants/${encodeURIComponent(id)}`)).json(),
+      /** A new key for the tenant. The key is returned only this once; the server keeps its digest. */
+      createKey: async (id: string): Promise<{ key: string; digest: string }> =>
+        (await this.request("POST", `/admin/tenants/${encodeURIComponent(id)}/keys`)).json(),
+      revokeKey: async (id: string, digest: string): Promise<void> => {
+        await this.request("DELETE", `/admin/tenants/${encodeURIComponent(id)}/keys/${encodeURIComponent(digest)}`);
+      },
+    },
   };
 
   private async request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
@@ -208,6 +302,7 @@ export class Tubali {
           headers: {
             ...(body !== undefined ? { "content-type": "application/json" } : {}),
             ...(this.key ? { authorization: `Bearer ${this.key}` } : {}),
+            ...(this.tenant ? { "x-tubali-tenant": this.tenant } : {}),
           },
           body: body !== undefined ? JSON.stringify(body) : undefined,
           signal: ctl.signal,

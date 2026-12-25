@@ -6,3 +6,4 @@ dist
 sdk/typescript/node_modules
 sdk/typescript/dist
 bench/kv.sqlite
+__pycache__/

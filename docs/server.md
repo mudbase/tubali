@@ -19,6 +19,9 @@
 | `max_context` | 4096 | Longest request, prompt and completion together (also capped by the model and `kv_tokens`) |
 | `body_limit` | `4M` | Largest request body |
 | `chat_template` | from the model | A Jinja template to use instead |
+| `tenants_file` | none | Where tenants created through the admin API are saved (JSON) |
+| `service_keys` | none | `sha256:` digests of keys a trusted backend uses; it names the tenant in `X-Tubali-Tenant` ([gateway mode](gateway.md)) |
+| `default_tenant` | none | A table of limits for tenants a service key names before they exist; they are then created on first use |
 
 ### `[engine]`
 
@@ -56,7 +59,9 @@
 | `monthly_tokens` | unlimited | Tokens per calendar month (UTC) |
 | `max_tokens` | unlimited | Largest completion a request may ask for |
 
-With no `[[tenant]]` entries the server is open: no key needed, one shared customer.
+With no `[[tenant]]` entries, no `tenants_file` and no `service_keys`, the server is open: no key needed, one shared customer.
+
+Tenants come from the config file (fixed while the server runs), from the admin API (saved to `tenants_file`), or from gateway mode, where a backend holding a service key names the tenant on each request. See [Running Tubali behind your backend](gateway.md).
 
 ## Endpoints
 
@@ -67,11 +72,17 @@ With no `[[tenant]]` entries the server is open: no key needed, one shared custo
 | `GET /v1/models` | customer | The served model and its memory plan |
 | `GET /v1/usage` | customer | The caller's usage this month and its limits |
 | `GET /health` | none | Liveness |
-| `GET /admin/usage` | admin | Usage of every customer |
+| `GET /admin/usage` | admin | Usage of every customer since the server started (`?tenant=` for one) |
+| `GET /admin/usage/log` | admin | Per-request records from the usage log, paged with `after` and `limit`; for billing |
+| `GET /admin/tenants`, `GET /admin/tenants/{id}` | admin | Tenants with their limits, key digests and usage |
+| `PUT /admin/tenants/{id}` | admin | Create a tenant or change its limits |
+| `DELETE /admin/tenants/{id}` | admin | Remove a tenant |
+| `POST /admin/tenants/{id}/keys` | admin | Make a key for a tenant (returned once) |
+| `DELETE /admin/tenants/{id}/keys/{digest}` | admin | Revoke a key |
 | `GET /admin/status` | admin | Running and waiting requests, virtual times, memory, expert cache |
 | `GET /metrics` | admin | Prometheus metrics |
 
-Keys go in `Authorization: Bearer <key>` (or `x-api-key`). Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `seed`, `stop` (up to 16 strings), `max_tokens` or `max_completion_tokens`. Not supported yet: `n` above 1, `logprobs`, `echo`, tools.
+Keys go in `Authorization: Bearer <key>` (or `x-api-key`). With a service key, the tenant goes in `X-Tubali-Tenant`. Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `seed`, `stop` (up to 16 strings), `max_tokens` or `max_completion_tokens`. Not supported yet: `n` above 1, `logprobs`, `echo`, tools.
 
 Responses carry the OpenAI fields plus `timings`: `queue_ms`, `time_to_first_token_ms`, `total_ms`, `compute_ms` and `disk_read_bytes`.
 
@@ -81,7 +92,9 @@ Responses carry the OpenAI fields plus `timings`: `queue_ms`, `time_to_first_tok
 |---|---|---|
 | 400 | `context_length_exceeded` | The prompt alone reaches `max_context` |
 | 400 | none | A bad request: invalid JSON, `n` above 1, empty prompt, a template error |
+| 400 | `invalid_tenant` | A service key without a valid `X-Tubali-Tenant` |
 | 401 | `invalid_api_key` | Missing or unknown key |
+| 404 | `unknown_tenant` | A service key naming a tenant that doesn't exist, with no `default_tenant` set |
 | 429 | `rate_limit_exceeded` | Too many requests in flight, or over `tokens_per_minute` (with `Retry-After`) |
 | 429 | `insufficient_quota` | `monthly_tokens` used up |
 | 503 | `shutting_down` | The server is stopping |
@@ -96,4 +109,4 @@ Each finished request appends one line:
 {"ts":1798197321,"tenant":"acme","request_id":"chatcmpl-...","model":"granite-3.1-1b-a400m","prompt_tokens":48,"completion_tokens":3,"finish_reason":"stop","queue_ms":0,"time_to_first_token_ms":846,"total_ms":917,"compute_ms":916,"disk_read_bytes":0}
 ```
 
-`finish_reason` is `stop`, `length`, `cancelled` or `error`. `compute_ms` and `disk_read_bytes` are the request's share of each step it took part in. At start the server re-reads the log to restore each customer's monthly token count.
+`finish_reason` is `stop`, `length`, `cancelled` or `error`. `compute_ms` and `disk_read_bytes` are the request's share of each step it took part in. At start the server re-reads the log to restore each customer's monthly token count. `GET /admin/usage/log` serves the same records over HTTP: keep the `next` offset it returns and pass it back as `after`, and each record arrives exactly once.

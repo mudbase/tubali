@@ -80,6 +80,11 @@ enum Cmd {
         /// Print one JSON object instead of text.
         #[arg(long)]
         json: bool,
+        /// What to feed while generating: "random" tokens, as llama-bench does, or the
+        /// "sampled" output. Random tokens spread work across experts like varied text;
+        /// a model's own output can repeat and make caching look better than it is.
+        #[arg(long, default_value = "random")]
+        feed: String,
         #[command(flatten)]
         eng: EngineArgs,
     },
@@ -428,7 +433,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 print_stats(&e);
             }
         }
-        Cmd::Bench { model, prompt_len, gen, runs, json, eng } => {
+        Cmd::Bench { model, prompt_len, gen, runs, json, feed, eng } => {
+            if feed != "random" && feed != "sampled" {
+                return Err(format!("unknown --feed '{feed}' (random or sampled)"));
+            }
             let mut e = load(&model, &eng, json)?;
             // A deterministic pseudo-text prompt of ordinary tokens.
             let n_vocab = e.cfg.n_vocab as u32;
@@ -441,14 +449,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 .collect();
             let mut results = Vec::new();
             for run in 0..runs {
-                let mut sampler = Sampler::new(SamplingParams::greedy());
-                let mut n = 0;
-                let st = e
-                    .generate_ext(&prompt, gen, &mut sampler, true, &mut |_| {
-                        n += 1;
-                        true
-                    })
-                    .map_err(|e| e.to_string())?;
+                let st = if feed == "sampled" {
+                    let mut sampler = Sampler::new(SamplingParams::greedy());
+                    e.generate_ext(&prompt, gen, &mut sampler, true, &mut |_| true).map_err(|e| e.to_string())?
+                } else {
+                    bench_random(&mut e, &prompt, gen, 777 + run as u32).map_err(|e| e.to_string())?
+                };
                 if !json {
                     eprintln!(
                         "run {}: prompt {:.1} tok/s, generation {:.2} tok/s ({} tokens)",
@@ -473,6 +479,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 "peak_rss_bytes": rss.peak,
                 "rss_file_bytes": rss.file,
                 "profile": e.profile(),
+                "routing": e.routing_summary(),
                 "cache": e.cache_stats(),
                 "engine": e.stats,
                 "process_read_bytes": tubali_core::sys::self_read_bytes(),
@@ -485,6 +492,37 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Read the prompt, then run `gen` single-token steps on random tokens (like llama-bench).
+fn bench_random(
+    e: &mut Engine,
+    prompt: &[u32],
+    gen: usize,
+    seed: u32,
+) -> Result<tubali_engine::GenerationStats, tubali_engine::Error> {
+    let mut seq = e.new_sequence(prompt.len() + gen)?;
+    let n_vocab = e.cfg.n_vocab as u32;
+    let mut st = tubali_engine::GenerationStats { prompt_tokens: prompt.len(), ..Default::default() };
+    let t0 = Instant::now();
+    let mb = e.max_batch();
+    let mut i = 0;
+    while i < prompt.len() {
+        let j = (i + mb).min(prompt.len());
+        e.forward(&mut [BatchItem { seq: &mut seq, tokens: &prompt[i..j], logits: j == prompt.len() }])?;
+        i = j;
+    }
+    st.prefill_seconds = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let mut x = seed;
+    for _ in 0..gen {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let tok = (x >> 1) % n_vocab;
+        e.forward(&mut [BatchItem { seq: &mut seq, tokens: &[tok], logits: true }])?;
+        st.generated_tokens += 1;
+    }
+    st.decode_seconds = t1.elapsed().as_secs_f64();
+    Ok(st)
 }
 
 fn print_stats(e: &Engine) {

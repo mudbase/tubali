@@ -2,9 +2,9 @@
 
 use crate::chat::{ChatTemplate, Message};
 use crate::scheduler::{Event, Job, Scheduler, Summary};
-use crate::tenants::{now_secs, Refusal, Registry, Tenant};
+use crate::tenants::{now_secs, AuthError, Refusal, Registry, Tenant, TenantUpdate};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +32,7 @@ pub struct AppState {
     pub started: u64,
     pub counter: AtomicU64,
     pub info: Value,
+    pub usage_log: Option<std::path::PathBuf>,
 }
 
 pub fn router(state: Arc<AppState>, body_limit: usize) -> Router {
@@ -42,6 +43,11 @@ pub fn router(state: Arc<AppState>, body_limit: usize) -> Router {
         .route("/v1/completions", post(completions))
         .route("/v1/usage", get(own_usage))
         .route("/admin/usage", get(admin_usage))
+        .route("/admin/usage/log", get(usage_log))
+        .route("/admin/tenants", get(list_tenants))
+        .route("/admin/tenants/{id}", get(get_tenant).put(put_tenant).delete(delete_tenant))
+        .route("/admin/tenants/{id}/keys", post(new_tenant_key))
+        .route("/admin/tenants/{id}/keys/{digest}", axum::routing::delete(revoke_tenant_key))
         .route("/admin/status", get(admin_status))
         .route("/metrics", get(metrics))
         .fallback(|| async {
@@ -66,9 +72,21 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(|s| s.trim())
 }
 
+fn tenant_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-tubali-tenant").and_then(|v| v.to_str().ok())
+}
+
 fn auth(st: &AppState, headers: &HeaderMap) -> Result<Arc<Tenant>, Response> {
-    st.registry.authenticate(bearer(headers)).ok_or_else(|| {
-        error(StatusCode::UNAUTHORIZED, "invalid_request_error", Some("invalid_api_key"), "missing or unknown API key")
+    st.registry.authenticate(bearer(headers), tenant_header(headers)).map_err(|e| match e {
+        AuthError::BadKey => {
+            error(StatusCode::UNAUTHORIZED, "invalid_request_error", Some("invalid_api_key"), e.to_string())
+        }
+        AuthError::NoTenant | AuthError::BadTenantId => {
+            error(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_tenant"), e.to_string())
+        }
+        AuthError::UnknownTenant(_) => {
+            error(StatusCode::NOT_FOUND, "invalid_request_error", Some("unknown_tenant"), e.to_string())
+        }
     })
 }
 
@@ -226,7 +244,7 @@ fn submit(
     if max_tokens == 0 {
         return Err(bad("max_tokens must be at least 1"));
     }
-    if let Some(cap) = tenant.cfg.max_tokens {
+    if let Some(cap) = tenant.max_tokens() {
         max_tokens = max_tokens.min(cap);
     }
     max_tokens = max_tokens.min(room);
@@ -501,33 +519,226 @@ async fn own_usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Ok(t) => t,
         Err(r) => return r,
     };
-    let t = tenant.totals();
-    Json(json!({
-        "tenant": tenant.id(),
-        "usage": t,
-        "limits": {
-            "weight": tenant.cfg.weight,
-            "max_concurrent": tenant.cfg.max_concurrent,
-            "max_queue": tenant.cfg.max_queue,
-            "tokens_per_minute": tenant.cfg.tokens_per_minute,
-            "monthly_tokens": tenant.cfg.monthly_tokens,
-            "max_tokens": tenant.cfg.max_tokens,
-        }
-    }))
-    .into_response()
+    Json(json!({ "tenant": tenant.id(), "usage": tenant.totals(), "limits": limits(&tenant) })).into_response()
 }
 
-async fn admin_usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+fn limits(t: &Tenant) -> Value {
+    let c = t.config();
+    json!({
+        "weight": c.weight,
+        "max_concurrent": c.max_concurrent,
+        "max_queue": c.max_queue,
+        "tokens_per_minute": c.tokens_per_minute,
+        "monthly_tokens": c.monthly_tokens,
+        "max_tokens": c.max_tokens,
+    })
+}
+
+fn tenant_json(t: &Tenant) -> Value {
+    let c = t.config();
+    json!({
+        "id": t.id(),
+        "name": c.name,
+        "source": if t.dynamic { "api" } else { "config" },
+        "keys": c.keys,
+        "limits": limits(t),
+        "usage": t.totals(),
+    })
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    tenant: Option<String>,
+}
+
+async fn admin_usage(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<UsageQuery>,
+) -> Response {
     if let Err(r) = admin(&st, &headers) {
         return r;
     }
     let tenants: Vec<Value> = st
         .registry
-        .tenants
+        .list()
         .iter()
-        .map(|t| json!({ "tenant": t.id(), "name": t.cfg.name, "usage": t.totals() }))
+        .filter(|t| q.tenant.as_deref().is_none_or(|id| id == t.id()))
+        .map(|t| json!({ "tenant": t.id(), "name": t.name(), "usage": t.totals() }))
         .collect();
+    if let (Some(id), true) = (&q.tenant, tenants.is_empty()) {
+        return error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            Some("unknown_tenant"),
+            format!("no tenant '{id}'"),
+        );
+    }
     Json(json!({ "tenants": tenants })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    /// Byte offset to continue from (the `next` of the previous page).
+    after: Option<u64>,
+    tenant: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Page through the usage log: per-request records for billing. Keep `next` and pass it
+/// back as `after`; records are never returned twice, and restarts do not reset anything.
+async fn usage_log(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<LogQuery>,
+) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let Some(path) = st.usage_log.clone() else {
+        return error(StatusCode::NOT_FOUND, "invalid_request_error", None, "set server.usage_log to keep a usage log");
+    };
+    let limit = q.limit.unwrap_or(1000).clamp(1, 10_000);
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
+        use std::io::{BufRead, Seek, SeekFrom};
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({ "records": [], "next": 0, "reset": false }));
+            }
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        let mut start = q.after.unwrap_or(0);
+        // a smaller file than the offset means the log was rotated: start over
+        let reset = start > len;
+        if reset {
+            start = 0;
+        }
+        f.seek(SeekFrom::Start(start))?;
+        let mut r = std::io::BufReader::new(f);
+        let (mut records, mut pos, mut line) = (Vec::new(), start, String::new());
+        while records.len() < limit {
+            line.clear();
+            let n = r.read_line(&mut line)?;
+            if n == 0 || !line.ends_with('\n') {
+                break; // end of file, or a line still being written
+            }
+            pos += n as u64;
+            if let Ok(rec) = serde_json::from_str::<crate::tenants::UsageRecord>(&line) {
+                if q.tenant.as_deref().is_none_or(|t| t == rec.tenant) {
+                    records.push(rec);
+                }
+            }
+        }
+        Ok(json!({ "records": records, "next": pos, "reset": reset }))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, format!("usage log: {e}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "usage log read failed"),
+    }
+}
+
+fn tenant_error(e: String) -> Response {
+    let status = if e.starts_with("no tenant") {
+        StatusCode::NOT_FOUND
+    } else if e.contains("comes from the config file") || e.contains("open mode") {
+        StatusCode::CONFLICT
+    } else if e.starts_with("cannot save") {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    error(status, "invalid_request_error", None, e)
+}
+
+async fn list_tenants(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let list: Vec<Value> = st.registry.list().iter().map(|t| tenant_json(t)).collect();
+    Json(json!({ "tenants": list })).into_response()
+}
+
+async fn get_tenant(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    match st.registry.get(&id) {
+        Some(t) => Json(tenant_json(&t)).into_response(),
+        None => tenant_error(format!("no tenant '{id}'")),
+    }
+}
+
+async fn put_tenant(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let u: TenantUpdate = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        TenantUpdate::default()
+    } else {
+        match parse(&body) {
+            Ok(u) => u,
+            Err(r) => return r,
+        }
+    };
+    let reg = st.registry.clone();
+    let id2 = id.clone();
+    match tokio::task::spawn_blocking(move || reg.upsert(&id2, &u)).await {
+        Ok(Ok((t, created))) => {
+            let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+            (status, Json(tenant_json(&t))).into_response()
+        }
+        Ok(Err(e)) => tenant_error(e),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "tenant update failed"),
+    }
+}
+
+async fn delete_tenant(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let reg = st.registry.clone();
+    match tokio::task::spawn_blocking(move || reg.remove(&id)).await {
+        Ok(Ok(t)) => Json(json!({ "deleted": t.id(), "usage": t.totals() })).into_response(),
+        Ok(Err(e)) => tenant_error(e),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "tenant removal failed"),
+    }
+}
+
+async fn new_tenant_key(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let reg = st.registry.clone();
+    match tokio::task::spawn_blocking(move || reg.add_key(&id)).await {
+        Ok(Ok((key, digest))) => (StatusCode::CREATED, Json(json!({ "key": key, "digest": digest }))).into_response(),
+        Ok(Err(e)) => tenant_error(e),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "key creation failed"),
+    }
+}
+
+async fn revoke_tenant_key(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, digest)): Path<(String, String)>,
+) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let reg = st.registry.clone();
+    match tokio::task::spawn_blocking(move || reg.revoke_key(&id, &digest)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => tenant_error(e),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "key removal failed"),
+    }
 }
 
 async fn admin_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -564,7 +775,7 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
         let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
     };
     let totals: Vec<(String, crate::tenants::UsageTotals)> =
-        st.registry.tenants.iter().map(|t| (t.id().to_string(), t.totals())).collect();
+        st.registry.list().iter().map(|t| (t.id().to_string(), t.totals())).collect();
     let per_tenant: [(&str, &str, &str, fn(&crate::tenants::UsageTotals) -> f64); 6] = [
         ("tubali_requests_total", "counter", "Finished requests", |u| u.requests as f64),
         ("tubali_requests_rejected_total", "counter", "Requests refused by limits or quotas", |u| u.rejected as f64),

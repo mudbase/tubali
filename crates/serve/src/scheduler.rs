@@ -263,7 +263,7 @@ fn run(
             for (t, q) in &waiting {
                 let Some(front) = q.front() else { continue };
                 let n_run = running.iter().filter(|r| r.job.tenant.id() == t).count();
-                if n_run >= front.tenant.cfg.max_concurrent {
+                if n_run >= front.tenant.max_concurrent() {
                     continue;
                 }
                 let v = vtime.get(t).copied().unwrap_or(0.0);
@@ -386,7 +386,7 @@ fn run(
             let share = r.step_tokens.len() as f64 / step_total as f64;
             r.compute_s += dt * share;
             r.io_bytes += io * share;
-            let w = r.job.tenant.cfg.weight;
+            let w = r.job.tenant.weight();
             *vtime.entry(r.job.tenant.id().to_string()).or_insert(0.0) += r.step_tokens.len() as f64 / w;
             r.job.tenant.charge_tokens(r.step_tokens.len() as u64);
         }
