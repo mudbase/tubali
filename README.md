@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh 
 
 ## Install
 
-Linux on x86-64 (Ubuntu 20.04, Debian 11 or newer). One binary for every Intel or AMD CPU; it uses AVX2 or AVX-512 when the CPU has them.
+Linux on x86-64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+, RHEL and AlmaLinux 8+). One binary for every Intel or AMD CPU; it uses AVX2 or AVX-512 when the CPU has them.
 
 ```sh
 curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz | tar xz
