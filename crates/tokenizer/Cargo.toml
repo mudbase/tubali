@@ -1,0 +1,12 @@
+[package]
+name = "tubali-tokenizer"
+description = "Byte-level BPE and SentencePiece tokenizers read from GGUF metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tubali-core = { path = "../core" }
+fancy-regex = "0.22"

@@ -1,0 +1,486 @@
+//! Quantized matrix-vector products.
+//!
+//! Weights stay in their ggml block format. Activations are quantized once per
+//! matrix input into the matching format ([`ActKind`]), then every weight row is
+//! dotted with every activation row by a type-specific kernel.
+
+pub mod scalar;
+
+#[cfg(target_arch = "x86_64")]
+pub mod avx2;
+
+use crate::aligned::AlignedBuf;
+use crate::pool::{SyncPtr, ThreadPool};
+use crate::{Error, GgmlType, Result};
+
+/// The format activations must be in to meet a given weight type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKind {
+    /// Plain f32 (for F32, F16 and BF16 weights).
+    F32,
+    /// 40-byte blocks of 32: f32 scale, f32 scale*sum, 32 signed bytes (for Q4_0..Q8_0).
+    Q8,
+    /// ggml's 292-byte block_q8_K (for the K-quants).
+    Q8K,
+}
+
+pub fn act_kind(ty: GgmlType) -> Result<ActKind> {
+    use GgmlType::*;
+    Ok(match ty {
+        F32 | F16 | BF16 => ActKind::F32,
+        Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => ActKind::Q8,
+        Q2_K | Q3_K | Q4_K | Q5_K | Q6_K => ActKind::Q8K,
+        t => return Err(Error::Unsupported(format!("weights of type {t} (supported: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K)"))),
+    })
+}
+
+pub fn is_supported(ty: GgmlType) -> bool {
+    act_kind(ty).is_ok()
+}
+
+/// Bytes of one quantized activation row of `cols` values.
+pub fn act_row_bytes(kind: ActKind, cols: usize) -> usize {
+    match kind {
+        ActKind::F32 => cols * 4,
+        ActKind::Q8 => cols / 32 * 40,
+        ActKind::Q8K => cols / 256 * 292,
+    }
+}
+
+pub type DotFn = unsafe fn(n: usize, w: *const u8, a: *const u8) -> f32;
+
+/// The fastest dot product for `ty` on this CPU.
+pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
+    use GgmlType::*;
+    act_kind(ty)?;
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_x86() {
+        let f: Option<DotFn> = match ty {
+            F32 => Some(avx2::dot_f32),
+            F16 => Some(avx2::dot_f16),
+            BF16 => Some(avx2::dot_bf16),
+            Q4_0 => Some(avx2::dot_q4_0),
+            Q8_0 => Some(avx2::dot_q8_0),
+            Q4_K => Some(avx2::dot_q4_k),
+            Q5_K => Some(avx2::dot_q5_k),
+            Q6_K => Some(avx2::dot_q6_k),
+            _ => None,
+        };
+        if let Some(f) = f {
+            return Ok(f);
+        }
+    }
+    scalar_dot_fn(ty)
+}
+
+/// The portable dot product for `ty` (used as the reference in tests).
+pub fn scalar_dot_fn(ty: GgmlType) -> Result<DotFn> {
+    use GgmlType::*;
+    Ok(match ty {
+        F32 => scalar::dot_f32,
+        F16 => scalar::dot_f16,
+        BF16 => scalar::dot_bf16,
+        Q4_0 => scalar::dot_q4_0,
+        Q4_1 => scalar::dot_q4_1,
+        Q5_0 => scalar::dot_q5_0,
+        Q5_1 => scalar::dot_q5_1,
+        Q8_0 => scalar::dot_q8_0,
+        Q2_K => scalar::dot_q2_k,
+        Q3_K => scalar::dot_q3_k,
+        Q4_K => scalar::dot_q4_k,
+        Q5_K => scalar::dot_q5_k,
+        Q6_K => scalar::dot_q6_k,
+        t => return Err(Error::Unsupported(format!("weights of type {t}"))),
+    })
+}
+
+/// Expand one row of `ty` data into f32.
+pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
+    use GgmlType::*;
+    let n = dst.len();
+    let need = ty.row_bytes(n).ok_or_else(|| Error::Format(format!("{n} values is not a whole number of {ty} blocks")))?;
+    if src.len() < need {
+        return Err(Error::Format("row data too short".into()));
+    }
+    let p = src.as_ptr();
+    // SAFETY: lengths checked above.
+    unsafe {
+        match ty {
+            F32 => {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = scalar::rdf32(p.add(i * 4));
+                }
+            }
+            F16 => {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = crate::f16::f16_to_f32(scalar::rd16(p.add(i * 2)));
+                }
+            }
+            BF16 => {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = crate::f16::bf16_to_f32(scalar::rd16(p.add(i * 2)));
+                }
+            }
+            Q4_0 => scalar::dequant_q4_0(p, dst),
+            Q4_1 => scalar::dequant_q4_1(p, dst),
+            Q5_0 => scalar::dequant_q5_0(p, dst),
+            Q5_1 => scalar::dequant_q5_1(p, dst),
+            Q8_0 => scalar::dequant_q8_0(p, dst),
+            Q2_K => scalar::dequant_q2_k(p, dst),
+            Q3_K => scalar::dequant_q3_k(p, dst),
+            Q4_K => scalar::dequant_q4_k(p, dst),
+            Q5_K => scalar::dequant_q5_k(p, dst),
+            Q6_K => scalar::dequant_q6_k(p, dst),
+            t => return Err(Error::Unsupported(format!("dequantizing {t}"))),
+        }
+    }
+    Ok(())
+}
+
+/// A batch of activation rows in the format one family of weight types expects.
+pub struct Act {
+    kind: ActKind,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    buf: AlignedBuf,
+}
+
+impl Default for Act {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Act {
+    pub fn new() -> Act {
+        Act { kind: ActKind::F32, rows: 0, cols: 0, stride: 0, buf: AlignedBuf::new(64, 64) }
+    }
+    pub fn kind(&self) -> ActKind {
+        self.kind
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+    fn reserve(&mut self, kind: ActKind, rows: usize, cols: usize) {
+        let stride = (act_row_bytes(kind, cols) + 63) / 64 * 64;
+        let need = stride * rows;
+        if self.buf.len() < need {
+            self.buf = AlignedBuf::new(need.next_power_of_two(), 64);
+        }
+        self.kind = kind;
+        self.rows = rows;
+        self.cols = cols;
+        self.stride = stride;
+    }
+    #[inline(always)]
+    pub fn row_ptr(&self, r: usize) -> *const u8 {
+        debug_assert!(r < self.rows);
+        // SAFETY: r < rows and the buffer holds rows*stride bytes.
+        unsafe { self.buf.as_ptr().add(r * self.stride) }
+    }
+    fn row_mut(&mut self, r: usize) -> &mut [u8] {
+        let s = self.stride;
+        &mut self.buf.as_mut_slice()[r * s..(r + 1) * s]
+    }
+
+    /// Quantize `rows` rows of `cols` values stored contiguously in `x`.
+    pub fn quantize(&mut self, kind: ActKind, x: &[f32], rows: usize, cols: usize) {
+        assert!(x.len() >= rows * cols);
+        self.quantize_with(kind, rows, cols, |r| &x[r * cols..(r + 1) * cols]);
+    }
+
+    /// Quantize selected rows of a row-major matrix with `cols` columns.
+    pub fn quantize_gather(&mut self, kind: ActKind, x: &[f32], cols: usize, which: &[usize]) {
+        self.quantize_with(kind, which.len(), cols, |r| &x[which[r] * cols..(which[r] + 1) * cols]);
+    }
+
+    fn quantize_with<'a>(&mut self, kind: ActKind, rows: usize, cols: usize, src: impl Fn(usize) -> &'a [f32]) {
+        match kind {
+            ActKind::Q8 => assert!(cols % 32 == 0, "Q8 activations need a multiple of 32 columns"),
+            ActKind::Q8K => assert!(cols % 256 == 0, "Q8_K activations need a multiple of 256 columns"),
+            ActKind::F32 => {}
+        }
+        self.reserve(kind, rows, cols);
+        for r in 0..rows {
+            let x = src(r);
+            let o = self.row_mut(r);
+            match kind {
+                ActKind::F32 => {
+                    for (i, v) in x.iter().enumerate() {
+                        o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                ActKind::Q8 => quantize_q8(x, o),
+                ActKind::Q8K => scalar::quantize_q8k_act(x, o),
+            }
+        }
+    }
+
+    /// Copy selected rows of `other` (already quantized) into this batch.
+    pub fn gather(&mut self, other: &Act, which: &[usize]) {
+        self.reserve(other.kind, which.len(), other.cols);
+        let n = act_row_bytes(other.kind, other.cols);
+        for (r, &src) in which.iter().enumerate() {
+            let s = other.stride;
+            let from = &other.buf.as_slice()[src * s..src * s + n];
+            self.row_mut(r)[..n].copy_from_slice(from);
+        }
+    }
+}
+
+fn quantize_q8(x: &[f32], o: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_x86() {
+        // SAFETY: feature checked.
+        unsafe { avx2::quantize_q8_0_act(x, o) };
+        return;
+    }
+    scalar::quantize_q8_0_act(x, o)
+}
+
+/// A weight matrix in ggml layout: `rows` rows of `cols` values, row-major.
+#[derive(Clone, Copy)]
+pub struct QMat<'a> {
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> QMat<'a> {
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, data: &'a [u8]) -> Result<QMat<'a>> {
+        let rb = ty
+            .row_bytes(cols)
+            .ok_or_else(|| Error::Format(format!("{cols} columns is not a whole number of {ty} blocks")))?;
+        if data.len() < rb * rows {
+            return Err(Error::Format(format!("matrix data is {} bytes, expected {}", data.len(), rb * rows)));
+        }
+        Ok(QMat { ty, rows, cols, data })
+    }
+    #[inline(always)]
+    pub fn row_bytes(&self) -> usize {
+        self.cols / self.ty.block_size() * self.ty.type_size()
+    }
+}
+
+/// Compute `out[t*ldo + r] = dot(w[r], act[t])` for rows `r0..r1`, on the calling thread.
+pub fn gemm_rows(w: &QMat, act: &Act, out: SyncPtr<f32>, ldo: usize, r0: usize, r1: usize, dot: DotFn) {
+    let rb = w.row_bytes();
+    let base = w.data.as_ptr();
+    const TT: usize = 8;
+    let mut t0 = 0;
+    while t0 < act.rows {
+        let t1 = (t0 + TT).min(act.rows);
+        for r in r0..r1 {
+            // SAFETY: r < rows (checked by callers), data holds rows*rb bytes.
+            let wr = unsafe { base.add(r * rb) };
+            for t in t0..t1 {
+                // SAFETY: each (t, r) pair is written by exactly one task.
+                unsafe { *out.add(t * ldo + r) = dot(w.cols, wr, act.row_ptr(t)) };
+            }
+        }
+        t0 = t1;
+    }
+}
+
+/// `out[t*ldo + r] = dot(w[r], act[t])` for every row and activation, using the pool.
+pub fn gemm(pool: &ThreadPool, w: &QMat, act: &Act, out: &mut [f32], ldo: usize) -> Result<()> {
+    let kind = act_kind(w.ty)?;
+    if kind != act.kind || act.cols != w.cols {
+        return Err(Error::Format(format!(
+            "activation ({:?}, {} cols) does not fit weights ({}, {} cols)",
+            act.kind, act.cols, w.ty, w.cols
+        )));
+    }
+    if act.rows == 0 {
+        return Ok(());
+    }
+    assert!(ldo >= w.rows && out.len() >= (act.rows - 1) * ldo + w.rows);
+    let dot = dot_fn(w.ty)?;
+    let outp = SyncPtr::new(out.as_mut_ptr());
+    let work = w.rows * w.cols * act.rows;
+    let threads = pool.active();
+    if work < 1 << 15 || threads == 1 {
+        gemm_rows(w, act, outp, ldo, 0, w.rows, dot);
+        return Ok(());
+    }
+    // Enough chunks for load balancing, each a few rows at least.
+    let chunks = (threads * 4).min((w.rows + 7) / 8).max(1);
+    pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, outp, ldo, a, b, dot));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::f16::{f32_to_bf16, f32_to_f16};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn f(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        }
+    }
+
+    fn random_row(ty: GgmlType, n: usize, rng: &mut Rng) -> Vec<u8> {
+        use GgmlType::*;
+        let nb = n / ty.block_size();
+        let ts = ty.type_size();
+        let mut v: Vec<u8> = (0..nb * ts).map(|_| rng.next() as u8).collect();
+        let mut put = |v: &mut Vec<u8>, off: usize, x: f32| v[off..off + 2].copy_from_slice(&f32_to_f16(x).to_le_bytes());
+        for b in 0..nb {
+            let o = b * ts;
+            let s1 = 0.01 + 0.05 * rng.f().abs();
+            let s2 = 0.01 + 0.05 * rng.f().abs();
+            match ty {
+                F32 => v[o..o + 4].copy_from_slice(&rng.f().to_le_bytes()),
+                F16 => v[o..o + 2].copy_from_slice(&f32_to_f16(rng.f()).to_le_bytes()),
+                BF16 => v[o..o + 2].copy_from_slice(&f32_to_bf16(rng.f()).to_le_bytes()),
+                Q4_0 | Q5_0 | Q8_0 => put(&mut v, o, s1),
+                Q4_1 | Q5_1 => {
+                    put(&mut v, o, s1);
+                    put(&mut v, o + 2, -s2);
+                }
+                Q4_K | Q5_K => {
+                    put(&mut v, o, s1 * 0.1);
+                    put(&mut v, o + 2, s2 * 0.1);
+                }
+                Q2_K => {
+                    put(&mut v, o + 80, s1);
+                    put(&mut v, o + 82, s2);
+                }
+                Q3_K => put(&mut v, o + 108, s1 * 0.1),
+                Q6_K => put(&mut v, o + 208, s1 * 0.01),
+                _ => unreachable!(),
+            }
+        }
+        v
+    }
+
+    fn dequant_act(a: &Act, r: usize) -> Vec<f32> {
+        let n = a.cols();
+        let p = a.row_ptr(r);
+        let mut out = vec![0f32; n];
+        unsafe {
+            match a.kind() {
+                ActKind::F32 => {
+                    for i in 0..n {
+                        out[i] = scalar::rdf32(p.add(i * 4));
+                    }
+                }
+                ActKind::Q8 => {
+                    for b in 0..n / 32 {
+                        let d = scalar::rdf32(p.add(b * 40));
+                        for j in 0..32 {
+                            out[b * 32 + j] = *(p.add(b * 40 + 8 + j) as *const i8) as f32 * d;
+                        }
+                    }
+                }
+                ActKind::Q8K => {
+                    for b in 0..n / 256 {
+                        let d = scalar::rdf32(p.add(b * 292));
+                        for j in 0..256 {
+                            out[b * 256 + j] = *(p.add(b * 292 + 4 + j) as *const i8) as f32 * d;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    const TYPES: &[GgmlType] = &[
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::BF16,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Q8_0,
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+    ];
+
+    #[test]
+    fn kernels_match_dequantized_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for &ty in TYPES {
+            for &n in &[256usize, 512, 2048] {
+                for _ in 0..20 {
+                    let w = random_row(ty, n, &mut rng);
+                    let x: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+                    let mut act = Act::new();
+                    act.quantize(act_kind(ty).unwrap(), &x, 1, n);
+                    let mut wf = vec![0f32; n];
+                    dequantize_row(ty, &w, &mut wf).unwrap();
+                    let af = dequant_act(&act, 0);
+                    let refv: f64 = wf.iter().zip(&af).map(|(a, b)| *a as f64 * *b as f64).sum();
+                    let norm: f64 = wf.iter().zip(&af).map(|(a, b)| (*a as f64 * *b as f64).abs()).sum::<f64>() + 1e-9;
+                    let s = unsafe { scalar_dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) } as f64;
+                    let f = unsafe { dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) } as f64;
+                    assert!((s - refv).abs() / norm < 1e-5, "{ty} scalar {s} vs ref {refv} (n={n})");
+                    assert!((f - refv).abs() / norm < 1e-5, "{ty} fast {f} vs ref {refv} (n={n})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_quantizers_agree() {
+        let mut rng = Rng(42);
+        let x: Vec<f32> = (0..4096).map(|_| rng.f() * 3.0).collect();
+        let mut a = vec![0u8; 128 * 40];
+        let mut b = vec![0u8; 128 * 40];
+        scalar::quantize_q8_0_act(&x, &mut a);
+        quantize_q8(&x, &mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn gemm_matches_rowwise() {
+        let pool = ThreadPool::new(3);
+        let mut rng = Rng(7);
+        for &ty in &[GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::F16, GgmlType::Q6_K] {
+            let (rows, cols, toks) = (67, 512, 5);
+            let data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
+            let w = QMat::new(ty, rows, cols, &data).unwrap();
+            let x: Vec<f32> = (0..toks * cols).map(|_| rng.f()).collect();
+            let mut act = Act::new();
+            act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
+            let mut out = vec![0f32; toks * rows];
+            gemm(&pool, &w, &act, &mut out, rows).unwrap();
+            let dot = dot_fn(ty).unwrap();
+            for t in 0..toks {
+                for r in 0..rows {
+                    let e = unsafe { dot(cols, data.as_ptr().add(r * w.row_bytes()), act.row_ptr(t)) };
+                    assert_eq!(out[t * rows + r], e);
+                }
+            }
+            // gathering already-quantized rows gives the same bytes as quantizing them again
+            let mut g = Act::new();
+            g.gather(&act, &[4, 1]);
+            let mut q = Act::new();
+            q.quantize_gather(act_kind(ty).unwrap(), &x, cols, &[4, 1]);
+            for r in 0..2 {
+                let n = act_row_bytes(g.kind(), cols);
+                let a = unsafe { std::slice::from_raw_parts(g.row_ptr(r), n) };
+                let b = unsafe { std::slice::from_raw_parts(q.row_ptr(r), n) };
+                assert_eq!(a, b);
+            }
+        }
+    }
+}

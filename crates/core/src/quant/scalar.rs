@@ -1,0 +1,644 @@
+//! Reference (portable) kernels. They are the ground truth the SIMD kernels are tested against.
+
+use crate::f16::{bf16_to_f32, f16_to_f32};
+use std::ptr;
+
+pub(crate) const KMASK1: u32 = 0x3f3f_3f3f;
+pub(crate) const KMASK2: u32 = 0x0f0f_0f0f;
+pub(crate) const KMASK3: u32 = 0x0303_0303;
+
+#[inline(always)]
+pub(crate) unsafe fn rd16(p: *const u8) -> u16 {
+    ptr::read_unaligned(p as *const u16)
+}
+#[inline(always)]
+pub(crate) unsafe fn rdf32(p: *const u8) -> f32 {
+    ptr::read_unaligned(p as *const f32)
+}
+#[inline(always)]
+pub(crate) unsafe fn rd32(p: *const u8) -> u32 {
+    ptr::read_unaligned(p as *const u32)
+}
+
+/// Q4_K / Q5_K: unpack 12 bytes into 8 six-bit scales (bytes 0..8) and 8 mins (bytes 8..16).
+#[inline(always)]
+pub(crate) unsafe fn k4_scales_mins(sc: *const u8) -> [u32; 4] {
+    let mut u = [0u32; 4];
+    ptr::copy_nonoverlapping(sc, u.as_mut_ptr() as *mut u8, 12);
+    u[3] = ((u[2] >> 4) & KMASK2) | (((u[1] >> 6) & KMASK3) << 4);
+    let uaux = u[1] & KMASK1;
+    u[1] = (u[2] & KMASK2) | (((u[0] >> 6) & KMASK3) << 4);
+    u[2] = uaux;
+    u[0] &= KMASK1;
+    u
+}
+
+/// Q3_K: unpack 12 bytes into 16 signed six-bit scales (still offset by 32).
+#[inline(always)]
+pub(crate) unsafe fn q3k_scales(sc: *const u8) -> [i8; 16] {
+    const M1: u32 = 0x0303_0303;
+    const M2: u32 = 0x0f0f_0f0f;
+    let mut a = [0u32; 4];
+    ptr::copy_nonoverlapping(sc, a.as_mut_ptr() as *mut u8, 12);
+    let tmp = a[2];
+    a[2] = ((a[0] >> 4) & M2) | (((tmp >> 4) & M1) << 4);
+    a[3] = ((a[1] >> 4) & M2) | (((tmp >> 6) & M1) << 4);
+    a[0] = (a[0] & M2) | ((tmp & M1) << 4);
+    a[1] = (a[1] & M2) | (((tmp >> 2) & M1) << 4);
+    std::mem::transmute::<[u32; 4], [i8; 16]>(a)
+}
+
+// ---------------------------------------------------------------- activation quantizers
+
+/// Quantize `x` (a multiple of 32 long) into Q8 blocks of 40 bytes: f32 d, f32 d*sum(q), 32 x i8.
+pub fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
+    let nb = x.len() / 32;
+    assert!(out.len() >= nb * 40);
+    for i in 0..nb {
+        let xs = &x[i * 32..i * 32 + 32];
+        let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        let o = &mut out[i * 40..i * 40 + 40];
+        let mut sum = 0i32;
+        for j in 0..32 {
+            let q = (xs[j] * id).round_ties_even() as i32;
+            let q = q.clamp(-127, 127);
+            sum += q;
+            o[8 + j] = q as i8 as u8;
+        }
+        o[0..4].copy_from_slice(&d.to_le_bytes());
+        o[4..8].copy_from_slice(&(d * sum as f32).to_le_bytes());
+    }
+}
+
+/// Quantize `x` (a multiple of 256 long) into ggml's block_q8_K layout (292 bytes per block).
+pub fn quantize_q8k_act(x: &[f32], out: &mut [u8]) {
+    let nb = x.len() / 256;
+    assert!(out.len() >= nb * 292);
+    for i in 0..nb {
+        let xs = &x[i * 256..i * 256 + 256];
+        let o = &mut out[i * 292..i * 292 + 292];
+        let mut max = 0f32;
+        let mut amax = 0f32;
+        for &v in xs {
+            if v.abs() > amax {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            o.fill(0);
+            continue;
+        }
+        let iscale = -127.0 / max;
+        for j in 0..256 {
+            let q = ((iscale * xs[j]).round_ties_even() as i32).min(127);
+            o[4 + j] = q as i8 as u8;
+        }
+        for j in 0..16 {
+            let mut s = 0i32;
+            for k in 0..16 {
+                s += o[4 + j * 16 + k] as i8 as i32;
+            }
+            o[260 + j * 2..262 + j * 2].copy_from_slice(&(s as i16).to_le_bytes());
+        }
+        o[0..4].copy_from_slice(&(1.0 / iscale).to_le_bytes());
+    }
+}
+
+// ---------------------------------------------------------------- dot products (weight row x activation row)
+
+pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let w = w as *const f32;
+    let a = a as *const f32;
+    let mut s = 0f32;
+    for i in 0..n {
+        s += ptr::read_unaligned(w.add(i)) * ptr::read_unaligned(a.add(i));
+    }
+    s
+}
+
+pub unsafe fn dot_f16(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let a = a as *const f32;
+    let mut s = 0f32;
+    for i in 0..n {
+        s += f16_to_f32(rd16(w.add(i * 2))) * ptr::read_unaligned(a.add(i));
+    }
+    s
+}
+
+pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let a = a as *const f32;
+    let mut s = 0f32;
+    for i in 0..n {
+        s += bf16_to_f32(rd16(w.add(i * 2))) * ptr::read_unaligned(a.add(i));
+    }
+    s
+}
+
+pub unsafe fn dot_q4_0(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 18);
+        let y = a.add(i * 40);
+        let yq = y.add(8) as *const i8;
+        let mut s = 0i32;
+        for j in 0..16 {
+            let b = *x.add(2 + j);
+            s += ((b & 0xf) as i32 - 8) * *yq.add(j) as i32;
+            s += ((b >> 4) as i32 - 8) * *yq.add(j + 16) as i32;
+        }
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
+pub unsafe fn dot_q4_1(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 20);
+        let y = a.add(i * 40);
+        let yq = y.add(8) as *const i8;
+        let mut s = 0i32;
+        for j in 0..16 {
+            let b = *x.add(4 + j);
+            s += (b & 0xf) as i32 * *yq.add(j) as i32;
+            s += (b >> 4) as i32 * *yq.add(j + 16) as i32;
+        }
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * rdf32(y.add(4));
+    }
+    sum
+}
+
+pub unsafe fn dot_q5_0(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 22);
+        let y = a.add(i * 40);
+        let yq = y.add(8) as *const i8;
+        let qh = rd32(x.add(2));
+        let mut s = 0i32;
+        for j in 0..16 {
+            let b = *x.add(6 + j);
+            let h0 = ((qh >> j) << 4) & 0x10;
+            let h1 = (qh >> (j + 12)) & 0x10;
+            s += (((b & 0xf) as u32 | h0) as i32 - 16) * *yq.add(j) as i32;
+            s += (((b >> 4) as u32 | h1) as i32 - 16) * *yq.add(j + 16) as i32;
+        }
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
+pub unsafe fn dot_q5_1(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 24);
+        let y = a.add(i * 40);
+        let yq = y.add(8) as *const i8;
+        let qh = rd32(x.add(4));
+        let mut s = 0i32;
+        for j in 0..16 {
+            let b = *x.add(8 + j);
+            let h0 = ((qh >> j) << 4) & 0x10;
+            let h1 = (qh >> (j + 12)) & 0x10;
+            s += ((b & 0xf) as u32 | h0) as i32 * *yq.add(j) as i32;
+            s += ((b >> 4) as u32 | h1) as i32 * *yq.add(j + 16) as i32;
+        }
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * rdf32(y.add(4));
+    }
+    sum
+}
+
+pub unsafe fn dot_q8_0(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 34);
+        let y = a.add(i * 40);
+        let xq = x.add(2) as *const i8;
+        let yq = y.add(8) as *const i8;
+        let mut s = 0i32;
+        for j in 0..32 {
+            s += *xq.add(j) as i32 * *yq.add(j) as i32;
+        }
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
+#[inline(always)]
+unsafe fn bsum(y: *const u8, j: usize) -> i32 {
+    ptr::read_unaligned(y.add(260 + j * 2) as *const i16) as i32
+}
+
+pub unsafe fn dot_q2_k(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * 84);
+        let y = a.add(i * 292);
+        let sc = x;
+        let mut q2 = x.add(16);
+        let mut q8 = y.add(4) as *const i8;
+        let mut summs = 0i32;
+        for j in 0..16 {
+            summs += bsum(y, j) * (*sc.add(j) >> 4) as i32;
+        }
+        let yd = rdf32(y);
+        let dall = yd * f16_to_f32(rd16(x.add(80)));
+        let dmin = yd * f16_to_f32(rd16(x.add(82)));
+        let mut isum = 0i32;
+        let mut is = 0;
+        for _k in 0..2 {
+            let mut shift = 0;
+            for _j in 0..4 {
+                let d = (*sc.add(is) & 0xf) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 0..16 {
+                    isuml += *q8.add(l) as i32 * ((*q2.add(l) >> shift) & 3) as i32;
+                }
+                isum += d * isuml;
+                let d = (*sc.add(is) & 0xf) as i32;
+                is += 1;
+                isuml = 0;
+                for l in 16..32 {
+                    isuml += *q8.add(l) as i32 * ((*q2.add(l) >> shift) & 3) as i32;
+                }
+                isum += d * isuml;
+                shift += 2;
+                q8 = q8.add(32);
+            }
+            q2 = q2.add(32);
+        }
+        sumf += dall * isum as f32 - dmin * summs as f32;
+    }
+    sumf
+}
+
+pub unsafe fn dot_q3_k(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    let mut aux8 = [0i8; 256];
+    for i in 0..n / 256 {
+        let x = w.add(i * 110);
+        let y = a.add(i * 292);
+        let hm = x;
+        let mut q3 = x.add(32);
+        let mut m: u8 = 1;
+        let mut ai = 0usize;
+        for _j in 0..2 {
+            for shift in [0u32, 2, 4, 6] {
+                for l in 0..32 {
+                    let v = ((*q3.add(l) >> shift) & 3) as i8;
+                    aux8[ai + l] = v - if *hm.add(l) & m != 0 { 0 } else { 4 };
+                }
+                ai += 32;
+                m <<= 1;
+            }
+            q3 = q3.add(32);
+        }
+        let scales = q3k_scales(x.add(96));
+        let q8 = y.add(4) as *const i8;
+        let mut isum = 0i32;
+        for j in 0..16 {
+            let sc = scales[j] as i32 - 32;
+            let mut s = 0i32;
+            for l in 0..16 {
+                s += *q8.add(j * 16 + l) as i32 * aux8[j * 16 + l] as i32;
+            }
+            isum += sc * s;
+        }
+        sumf += f16_to_f32(rd16(x.add(108))) * rdf32(y) * isum as f32;
+    }
+    sumf
+}
+
+pub unsafe fn dot_q4_k(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * 144);
+        let y = a.add(i * 292);
+        let u = k4_scales_mins(x.add(4));
+        let sm: [u8; 16] = std::mem::transmute(u);
+        let q4 = x.add(16);
+        let q8 = y.add(4) as *const i8;
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            sumi += bsum(y, j) * sm[8 + j / 2] as i32;
+        }
+        let mut isum = 0i32;
+        for j in 0..4 {
+            let mut lo = 0i32;
+            let mut hi = 0i32;
+            for l in 0..32 {
+                let b = *q4.add(j * 32 + l);
+                lo += (b & 0xf) as i32 * *q8.add(j * 64 + l) as i32;
+                hi += (b >> 4) as i32 * *q8.add(j * 64 + 32 + l) as i32;
+            }
+            isum += sm[2 * j] as i32 * lo + sm[2 * j + 1] as i32 * hi;
+        }
+        let yd = rdf32(y);
+        sumf += f16_to_f32(rd16(x)) * yd * isum as f32 - f16_to_f32(rd16(x.add(2))) * yd * sumi as f32;
+    }
+    sumf
+}
+
+pub unsafe fn dot_q5_k(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * 176);
+        let y = a.add(i * 292);
+        let u = k4_scales_mins(x.add(4));
+        let sm: [u8; 16] = std::mem::transmute(u);
+        let qh = x.add(16);
+        let q4 = x.add(48);
+        let q8 = y.add(4) as *const i8;
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            sumi += bsum(y, j) * sm[8 + j / 2] as i32;
+        }
+        let mut isum = 0i32;
+        let mut m1: u8 = 1;
+        let mut m2: u8 = 2;
+        for j in 0..4 {
+            let mut lo = 0i32;
+            let mut hi = 0i32;
+            for l in 0..32 {
+                let b = *q4.add(j * 32 + l);
+                let h = *qh.add(l);
+                let v0 = (b & 0xf) as i32 + if h & m1 != 0 { 16 } else { 0 };
+                let v1 = (b >> 4) as i32 + if h & m2 != 0 { 16 } else { 0 };
+                lo += v0 * *q8.add(j * 64 + l) as i32;
+                hi += v1 * *q8.add(j * 64 + 32 + l) as i32;
+            }
+            isum += sm[2 * j] as i32 * lo + sm[2 * j + 1] as i32 * hi;
+            m1 <<= 2;
+            m2 <<= 2;
+        }
+        let yd = rdf32(y);
+        sumf += f16_to_f32(rd16(x)) * yd * isum as f32 - f16_to_f32(rd16(x.add(2))) * yd * sumi as f32;
+    }
+    sumf
+}
+
+pub unsafe fn dot_q6_k(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    let mut aux8 = [0i8; 256];
+    for i in 0..n / 256 {
+        let x = w.add(i * 210);
+        let y = a.add(i * 292);
+        let mut ql = x;
+        let mut qh = x.add(128);
+        let sc = x.add(192) as *const i8;
+        let mut ai = 0;
+        for _ in 0..2 {
+            for l in 0..32 {
+                let h = *qh.add(l);
+                aux8[ai + l] = ((*ql.add(l) & 0xf) | ((h & 3) << 4)) as i8 - 32;
+                aux8[ai + l + 32] = ((*ql.add(l + 32) & 0xf) | (((h >> 2) & 3) << 4)) as i8 - 32;
+                aux8[ai + l + 64] = ((*ql.add(l) >> 4) | (((h >> 4) & 3) << 4)) as i8 - 32;
+                aux8[ai + l + 96] = ((*ql.add(l + 32) >> 4) | (((h >> 6) & 3) << 4)) as i8 - 32;
+            }
+            ai += 128;
+            ql = ql.add(64);
+            qh = qh.add(32);
+        }
+        let q8 = y.add(4) as *const i8;
+        let mut isum = 0i32;
+        for j in 0..16 {
+            let mut s = 0i32;
+            for l in 0..16 {
+                s += *q8.add(j * 16 + l) as i32 * aux8[j * 16 + l] as i32;
+            }
+            isum += *sc.add(j) as i32 * s;
+        }
+        sumf += f16_to_f32(rd16(x.add(208))) * rdf32(y) * isum as f32;
+    }
+    sumf
+}
+
+// ---------------------------------------------------------------- dequantization
+
+pub unsafe fn dequant_q4_0(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 18);
+        let d = f16_to_f32(rd16(b));
+        for j in 0..16 {
+            let q = *b.add(2 + j);
+            y[i * 32 + j] = ((q & 0xf) as i32 - 8) as f32 * d;
+            y[i * 32 + j + 16] = ((q >> 4) as i32 - 8) as f32 * d;
+        }
+    }
+}
+
+pub unsafe fn dequant_q4_1(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 20);
+        let d = f16_to_f32(rd16(b));
+        let m = f16_to_f32(rd16(b.add(2)));
+        for j in 0..16 {
+            let q = *b.add(4 + j);
+            y[i * 32 + j] = (q & 0xf) as f32 * d + m;
+            y[i * 32 + j + 16] = (q >> 4) as f32 * d + m;
+        }
+    }
+}
+
+pub unsafe fn dequant_q5_0(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 22);
+        let d = f16_to_f32(rd16(b));
+        let qh = rd32(b.add(2));
+        for j in 0..16 {
+            let q = *b.add(6 + j);
+            let h0 = ((qh >> j) << 4) & 0x10;
+            let h1 = (qh >> (j + 12)) & 0x10;
+            y[i * 32 + j] = (((q & 0xf) as u32 | h0) as i32 - 16) as f32 * d;
+            y[i * 32 + j + 16] = (((q >> 4) as u32 | h1) as i32 - 16) as f32 * d;
+        }
+    }
+}
+
+pub unsafe fn dequant_q5_1(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 24);
+        let d = f16_to_f32(rd16(b));
+        let m = f16_to_f32(rd16(b.add(2)));
+        let qh = rd32(b.add(4));
+        for j in 0..16 {
+            let q = *b.add(8 + j);
+            let h0 = ((qh >> j) << 4) & 0x10;
+            let h1 = (qh >> (j + 12)) & 0x10;
+            y[i * 32 + j] = ((q & 0xf) as u32 | h0) as f32 * d + m;
+            y[i * 32 + j + 16] = ((q >> 4) as u32 | h1) as f32 * d + m;
+        }
+    }
+}
+
+pub unsafe fn dequant_q8_0(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 34);
+        let d = f16_to_f32(rd16(b));
+        for j in 0..32 {
+            y[i * 32 + j] = (*b.add(2 + j) as i8) as f32 * d;
+        }
+    }
+}
+
+pub unsafe fn dequant_q2_k(x: *const u8, y: &mut [f32]) {
+    let mut o = 0;
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 84);
+        let d = f16_to_f32(rd16(b.add(80)));
+        let min = f16_to_f32(rd16(b.add(82)));
+        let mut q = b.add(16);
+        let mut is = 0;
+        for _n in 0..2 {
+            let mut shift = 0;
+            for _j in 0..4 {
+                let sc = *b.add(is);
+                is += 1;
+                let (dl, ml) = (d * (sc & 0xf) as f32, min * (sc >> 4) as f32);
+                for l in 0..16 {
+                    y[o] = dl * ((*q.add(l) >> shift) & 3) as f32 - ml;
+                    o += 1;
+                }
+                let sc = *b.add(is);
+                is += 1;
+                let (dl, ml) = (d * (sc & 0xf) as f32, min * (sc >> 4) as f32);
+                for l in 0..16 {
+                    y[o] = dl * ((*q.add(l + 16) >> shift) & 3) as f32 - ml;
+                    o += 1;
+                }
+                shift += 2;
+            }
+            q = q.add(32);
+        }
+    }
+}
+
+pub unsafe fn dequant_q3_k(x: *const u8, y: &mut [f32]) {
+    let mut o = 0;
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 110);
+        let d_all = f16_to_f32(rd16(b.add(108)));
+        let hm = b;
+        let mut q = b.add(32);
+        let scales = q3k_scales(b.add(96));
+        let mut m: u8 = 1;
+        let mut is = 0;
+        for _n in 0..2 {
+            let mut shift = 0;
+            for _j in 0..4 {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let v = ((*q.add(l) >> shift) & 3) as i32 - if *hm.add(l) & m != 0 { 0 } else { 4 };
+                    y[o] = dl * v as f32;
+                    o += 1;
+                }
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let v = ((*q.add(l + 16) >> shift) & 3) as i32 - if *hm.add(l + 16) & m != 0 { 0 } else { 4 };
+                    y[o] = dl * v as f32;
+                    o += 1;
+                }
+                shift += 2;
+                m <<= 1;
+            }
+            q = q.add(32);
+        }
+    }
+}
+
+#[inline(always)]
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0xf) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+pub unsafe fn dequant_q4_k(x: *const u8, y: &mut [f32]) {
+    let mut o = 0;
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 144);
+        let d = f16_to_f32(rd16(b));
+        let min = f16_to_f32(rd16(b.add(2)));
+        let sc = std::slice::from_raw_parts(b.add(4), 12);
+        let mut q = b.add(16);
+        let mut is = 0;
+        for _j in 0..4 {
+            let (s1, m1) = scale_min_k4(is, sc);
+            let (s2, m2) = scale_min_k4(is + 1, sc);
+            let (d1, mm1, d2, mm2) = (d * s1 as f32, min * m1 as f32, d * s2 as f32, min * m2 as f32);
+            for l in 0..32 {
+                y[o + l] = d1 * (*q.add(l) & 0xf) as f32 - mm1;
+                y[o + 32 + l] = d2 * (*q.add(l) >> 4) as f32 - mm2;
+            }
+            o += 64;
+            q = q.add(32);
+            is += 2;
+        }
+    }
+}
+
+pub unsafe fn dequant_q5_k(x: *const u8, y: &mut [f32]) {
+    let mut o = 0;
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 176);
+        let d = f16_to_f32(rd16(b));
+        let min = f16_to_f32(rd16(b.add(2)));
+        let sc = std::slice::from_raw_parts(b.add(4), 12);
+        let qh = b.add(16);
+        let mut ql = b.add(48);
+        let mut is = 0;
+        let (mut u1, mut u2) = (1u8, 2u8);
+        for _j in 0..4 {
+            let (s1, m1) = scale_min_k4(is, sc);
+            let (s2, m2) = scale_min_k4(is + 1, sc);
+            let (d1, mm1, d2, mm2) = (d * s1 as f32, min * m1 as f32, d * s2 as f32, min * m2 as f32);
+            for l in 0..32 {
+                let h = *qh.add(l);
+                y[o + l] = d1 * ((*ql.add(l) & 0xf) as f32 + if h & u1 != 0 { 16.0 } else { 0.0 }) - mm1;
+                y[o + 32 + l] = d2 * ((*ql.add(l) >> 4) as f32 + if h & u2 != 0 { 16.0 } else { 0.0 }) - mm2;
+            }
+            o += 64;
+            ql = ql.add(32);
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+pub unsafe fn dequant_q6_k(x: *const u8, y: &mut [f32]) {
+    let mut o = 0;
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 210);
+        let d = f16_to_f32(rd16(b.add(208)));
+        let mut ql = b;
+        let mut qh = b.add(128);
+        let mut sc = b.add(192) as *const i8;
+        for _n in 0..2 {
+            for l in 0..32 {
+                let is = l / 16;
+                let h = *qh.add(l);
+                let q1 = ((*ql.add(l) & 0xf) | ((h & 3) << 4)) as i32 - 32;
+                let q2 = ((*ql.add(l + 32) & 0xf) | (((h >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((*ql.add(l) >> 4) | (((h >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((*ql.add(l + 32) >> 4) | (((h >> 6) & 3) << 4)) as i32 - 32;
+                y[o + l] = d * *sc.add(is) as f32 * q1 as f32;
+                y[o + l + 32] = d * *sc.add(is + 2) as f32 * q2 as f32;
+                y[o + l + 64] = d * *sc.add(is + 4) as f32 * q3 as f32;
+                y[o + l + 96] = d * *sc.add(is + 6) as f32 * q4 as f32;
+            }
+            o += 128;
+            ql = ql.add(64);
+            qh = qh.add(32);
+            sc = sc.add(8);
+        }
+    }
+}
