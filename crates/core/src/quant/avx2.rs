@@ -361,8 +361,10 @@ pub unsafe fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
         let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         let bytes = _mm256_permutevar8x32_epi32(bytes, perm);
         let o = out.as_mut_ptr().add(i * 40);
-        std::ptr::write_unaligned(o as *mut f32, d);
-        std::ptr::write_unaligned(o.add(4) as *mut f32, d * isum as f32);
+        let d16 = f16_to_f32(crate::f16::f32_to_f16(d));
+        let s16 = f16_to_f32(crate::f16::f32_to_f16(d * isum as f32));
+        std::ptr::write_unaligned(o as *mut f32, d16);
+        std::ptr::write_unaligned(o.add(4) as *mut f32, s16);
         _mm256_storeu_si256(o.add(8) as *mut __m256i, bytes);
     }
 }

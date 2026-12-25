@@ -1,0 +1,601 @@
+//! HTTP API: OpenAI-compatible endpoints plus usage, status and metrics.
+
+use crate::chat::{ChatTemplate, Message};
+use crate::scheduler::{Event, Job, Scheduler, Summary};
+use crate::tenants::{now_secs, Refusal, Registry, Tenant};
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tubali_engine::SamplingParams;
+use tubali_tokenizer::Tokenizer;
+
+pub struct AppState {
+    pub registry: Arc<Registry>,
+    pub sched: Arc<Scheduler>,
+    pub tok: Arc<Tokenizer>,
+    pub template: Arc<ChatTemplate>,
+    pub model_name: String,
+    pub default_max_tokens: usize,
+    pub max_context: usize,
+    pub started: u64,
+    pub counter: AtomicU64,
+    pub info: Value,
+}
+
+pub fn router(state: Arc<AppState>, body_limit: usize) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completions))
+        .route("/v1/usage", get(own_usage))
+        .route("/admin/usage", get(admin_usage))
+        .route("/admin/status", get(admin_status))
+        .route("/metrics", get(metrics))
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "invalid_request_error", Some("not_found"), "no such endpoint") })
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+pub fn error(status: StatusCode, kind: &str, code: Option<&str>, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": { "message": msg.into(), "type": kind, "param": Value::Null, "code": code } })))
+        .into_response()
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let v = v.trim();
+        if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(v[7..].trim());
+        }
+    }
+    headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(|s| s.trim())
+}
+
+fn auth(st: &AppState, headers: &HeaderMap) -> Result<Arc<Tenant>, Response> {
+    st.registry.authenticate(bearer(headers)).ok_or_else(|| {
+        error(StatusCode::UNAUTHORIZED, "invalid_request_error", Some("invalid_api_key"), "missing or unknown API key")
+    })
+}
+
+fn admin(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if st.registry.is_admin(bearer(headers)) || (st.registry.open && !st.registry.has_admin()) {
+        Ok(())
+    } else if !st.registry.has_admin() {
+        Err(error(StatusCode::FORBIDDEN, "invalid_request_error", None, "set server.admin_key to use this endpoint"))
+    } else {
+        Err(error(StatusCode::UNAUTHORIZED, "invalid_request_error", Some("invalid_api_key"), "admin key required"))
+    }
+}
+
+async fn health(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({ "status": "ok", "model": st.model_name })).into_response()
+}
+
+async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = auth(&st, &headers) {
+        return r;
+    }
+    Json(json!({
+        "object": "list",
+        "data": [{ "id": st.model_name, "object": "model", "created": st.started, "owned_by": "tubali", "meta": st.info }]
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stop {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+/// Fields shared by chat and text completions. Unknown fields are ignored.
+#[derive(Deserialize, Default)]
+struct Common {
+    /// Accepted and ignored: one model per server for now.
+    #[allow(dead_code)]
+    model: Option<String>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    min_p: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repeat_penalty: Option<f32>,
+    seed: Option<u64>,
+    stop: Option<Stop>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    n: Option<usize>,
+    logprobs: Option<Value>,
+    echo: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    messages: Vec<Message>,
+    #[serde(flatten)]
+    common: Common,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Prompt {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct CompletionRequest {
+    prompt: Prompt,
+    #[serde(flatten)]
+    common: Common,
+}
+
+fn bad(msg: impl Into<String>) -> Response {
+    error(StatusCode::BAD_REQUEST, "invalid_request_error", None, msg)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|e| bad(format!("request body is not valid: {e}")))
+}
+
+struct Prepared {
+    rx: mpsc::UnboundedReceiver<Event>,
+    id: String,
+    created: u64,
+    stream: bool,
+    include_usage: bool,
+}
+
+fn new_id(st: &AppState, prefix: &str) -> String {
+    let n = st.counter.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{prefix}-{:x}{:04x}", (t as u64) ^ 0x5bd1_e995_u64.wrapping_mul(n + 1), n & 0xffff)
+}
+
+/// Validate, check the tenant's limits and hand the request to the scheduler.
+fn submit(st: &AppState, tenant: Arc<Tenant>, c: &Common, prompt: Vec<u32>, prefix: &str) -> Result<Prepared, Response> {
+    if c.n.unwrap_or(1) != 1 {
+        return Err(bad("only n = 1 is supported"));
+    }
+    if matches!(&c.logprobs, Some(v) if !v.is_null() && v != &Value::Bool(false)) {
+        return Err(bad("logprobs are not supported yet"));
+    }
+    if c.echo == Some(true) {
+        return Err(bad("echo is not supported"));
+    }
+    if prompt.is_empty() {
+        return Err(bad("the prompt is empty"));
+    }
+    if prompt.len() >= st.max_context {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("context_length_exceeded"),
+            format!(
+                "the prompt is {} tokens; this server takes at most {} tokens per request, prompt and completion together",
+                prompt.len(),
+                st.max_context
+            ),
+        ));
+    }
+    let stop: Vec<String> = match &c.stop {
+        None => vec![],
+        Some(Stop::One(s)) => vec![s.clone()],
+        Some(Stop::Many(v)) => v.clone(),
+    }
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    if stop.len() > 16 {
+        return Err(bad("at most 16 stop strings"));
+    }
+    let room = st.max_context - prompt.len();
+    let mut max_tokens = c.max_completion_tokens.or(c.max_tokens).unwrap_or(st.default_max_tokens);
+    if max_tokens == 0 {
+        return Err(bad("max_tokens must be at least 1"));
+    }
+    if let Some(cap) = tenant.cfg.max_tokens {
+        max_tokens = max_tokens.min(cap);
+    }
+    max_tokens = max_tokens.min(room);
+
+    let mut params = SamplingParams::default();
+    if let Some(t) = c.temperature {
+        if !(0.0..=2.0).contains(&t) {
+            return Err(bad("temperature must be between 0 and 2"));
+        }
+        params.temperature = t;
+    }
+    if let Some(p) = c.top_p {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(bad("top_p must be between 0 and 1"));
+        }
+        params.top_p = p;
+    }
+    if let Some(k) = c.top_k {
+        params.top_k = k;
+    }
+    if let Some(m) = c.min_p {
+        params.min_p = m.clamp(0.0, 1.0);
+    }
+    if let Some(p) = c.presence_penalty {
+        params.presence_penalty = p.clamp(-2.0, 2.0);
+    }
+    if let Some(p) = c.frequency_penalty {
+        params.frequency_penalty = p.clamp(-2.0, 2.0);
+    }
+    if let Some(p) = c.repeat_penalty {
+        params.repeat_penalty = p.max(0.0);
+    }
+    params.seed = c.seed.unwrap_or_else(|| {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        (t as u64) ^ st.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    });
+
+    if let Err(refusal) = tenant.admit(prompt.len()) {
+        return Err(match refusal {
+            Refusal::QueueFull => error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", Some("rate_limit_exceeded"), refusal.to_string()),
+            Refusal::RateLimited { retry_after_s } => {
+                let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", Some("rate_limit_exceeded"), refusal.to_string());
+                if let Ok(v) = HeaderValue::from_str(&retry_after_s.to_string()) {
+                    r.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                r
+            }
+            Refusal::QuotaExhausted => {
+                error(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota", Some("insufficient_quota"), refusal.to_string())
+            }
+        });
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let id = new_id(st, prefix);
+    let job = Job {
+        id: id.clone(),
+        tenant: tenant.clone(),
+        prompt,
+        max_tokens,
+        params,
+        stop,
+        events: tx,
+        received: Instant::now(),
+    };
+    if st.sched.submit(job).is_err() {
+        tenant.finish(0, 0, 0.0, 0);
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "server_error", Some("shutting_down"), "the server is shutting down"));
+    }
+    Ok(Prepared {
+        rx,
+        id,
+        created: now_secs(),
+        stream: c.stream,
+        include_usage: c.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false),
+    })
+}
+
+fn usage(s: &Summary) -> Value {
+    json!({
+        "prompt_tokens": s.prompt_tokens,
+        "completion_tokens": s.completion_tokens,
+        "total_tokens": s.prompt_tokens + s.completion_tokens,
+    })
+}
+
+fn timings(s: &Summary) -> Value {
+    json!({
+        "queue_ms": s.queue_ms,
+        "time_to_first_token_ms": s.time_to_first_token_ms,
+        "total_ms": s.total_ms,
+        "compute_ms": s.compute_ms,
+        "disk_read_bytes": s.disk_read_bytes,
+    })
+}
+
+async fn tokenize(st: &Arc<AppState>, text: String) -> Vec<u32> {
+    let tok = st.tok.clone();
+    tokio::task::spawn_blocking(move || crate::encode_prompt(&tok, &text)).await.unwrap_or_default()
+}
+
+async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let tenant = match auth(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let req: ChatRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if req.messages.is_empty() {
+        return bad("messages must not be empty");
+    }
+    let template = st.template.clone();
+    let messages = req.messages;
+    let text = match tokio::task::spawn_blocking(move || template.render(&messages, true)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return bad(e),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "template task failed"),
+    };
+    let prompt = tokenize(&st, text).await;
+    let p = match submit(&st, tenant, &req.common, prompt, "chatcmpl") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if p.stream {
+        stream_response(st, p, true)
+    } else {
+        whole_response(st, p, true).await
+    }
+}
+
+async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let tenant = match auth(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let req: CompletionRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let text = match req.prompt {
+        Prompt::One(s) => s,
+        Prompt::Many(mut v) if v.len() == 1 => v.remove(0),
+        Prompt::Many(_) => return bad("send one prompt per request"),
+    };
+    let prompt = tokenize(&st, text).await;
+    let p = match submit(&st, tenant, &req.common, prompt, "cmpl") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if p.stream {
+        stream_response(st, p, false)
+    } else {
+        whole_response(st, p, false).await
+    }
+}
+
+async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
+    let mut text = String::new();
+    loop {
+        match p.rx.recv().await {
+            Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Done(s)) => {
+                let choice = if chat {
+                    json!({ "index": 0, "message": { "role": "assistant", "content": text }, "logprobs": Value::Null, "finish_reason": s.finish_reason })
+                } else {
+                    json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": s.finish_reason })
+                };
+                return Json(json!({
+                    "id": p.id,
+                    "object": if chat { "chat.completion" } else { "text_completion" },
+                    "created": p.created,
+                    "model": st.model_name,
+                    "choices": [choice],
+                    "usage": usage(&s),
+                    "timings": timings(&s),
+                }))
+                .into_response();
+            }
+            Some(Event::Error(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, e),
+            None => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "request dropped"),
+        }
+    }
+}
+
+fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let object = if chat { "chat.completion.chunk" } else { "text_completion" };
+    let model = st.model_name.clone();
+    tokio::spawn(async move {
+        let chunk = |choice: Value| {
+            SseEvent::default().data(
+                json!({ "id": p.id, "object": object, "created": p.created, "model": model, "choices": [choice] }).to_string(),
+            )
+        };
+        if chat {
+            let first = chunk(json!({ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": Value::Null }));
+            if tx.send(Ok(first)).await.is_err() {
+                return;
+            }
+        }
+        while let Some(ev) = p.rx.recv().await {
+            let out = match ev {
+                Event::Text(t) => {
+                    if chat {
+                        vec![chunk(json!({ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }))]
+                    } else {
+                        vec![chunk(json!({ "index": 0, "text": t, "logprobs": Value::Null, "finish_reason": Value::Null }))]
+                    }
+                }
+                Event::Done(s) => {
+                    let last = if chat {
+                        chunk(json!({ "index": 0, "delta": {}, "finish_reason": s.finish_reason }))
+                    } else {
+                        chunk(json!({ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": s.finish_reason }))
+                    };
+                    let mut v = vec![last];
+                    if p.include_usage {
+                        v.push(SseEvent::default().data(
+                            json!({ "id": p.id, "object": object, "created": p.created, "model": model,
+                                    "choices": [], "usage": usage(&s), "timings": timings(&s) })
+                            .to_string(),
+                        ));
+                    }
+                    v.push(SseEvent::default().data("[DONE]"));
+                    v
+                }
+                Event::Error(e) => vec![
+                    SseEvent::default().data(json!({ "error": { "message": e, "type": "server_error" } }).to_string()),
+                    SseEvent::default().data("[DONE]"),
+                ],
+            };
+            for e in out {
+                if tx.send(Ok(e)).await.is_err() {
+                    return; // client went away; dropping p.rx cancels the request
+                }
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn own_usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tenant = match auth(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let t = tenant.totals();
+    Json(json!({
+        "tenant": tenant.id(),
+        "usage": t,
+        "limits": {
+            "weight": tenant.cfg.weight,
+            "max_concurrent": tenant.cfg.max_concurrent,
+            "max_queue": tenant.cfg.max_queue,
+            "tokens_per_minute": tenant.cfg.tokens_per_minute,
+            "monthly_tokens": tenant.cfg.monthly_tokens,
+            "max_tokens": tenant.cfg.max_tokens,
+        }
+    }))
+    .into_response()
+}
+
+async fn admin_usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let tenants: Vec<Value> = st
+        .registry
+        .tenants
+        .iter()
+        .map(|t| json!({ "tenant": t.id(), "name": t.cfg.name, "usage": t.totals() }))
+        .collect();
+    Json(json!({ "tenants": tenants })).into_response()
+}
+
+async fn admin_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    let live = &st.sched.live;
+    let tenants = live.tenants.lock().unwrap().clone();
+    let engine = live.engine_stats.lock().unwrap().clone();
+    Json(json!({
+        "model": st.model_name,
+        "uptime_s": now_secs().saturating_sub(st.started),
+        "running": live.running.load(Ordering::Relaxed),
+        "waiting": live.waiting.load(Ordering::Relaxed),
+        "steps": live.steps.load(Ordering::Relaxed),
+        "tokens_processed": live.tokens.load(Ordering::Relaxed),
+        "tenants": tenants,
+        "engine": engine,
+    }))
+    .into_response()
+}
+
+fn label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin(&st, &headers) {
+        return r;
+    }
+    use std::fmt::Write;
+    let mut o = String::new();
+    let family = |o: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    };
+    let totals: Vec<(String, crate::tenants::UsageTotals)> =
+        st.registry.tenants.iter().map(|t| (t.id().to_string(), t.totals())).collect();
+    let per_tenant: [(&str, &str, &str, fn(&crate::tenants::UsageTotals) -> f64); 6] = [
+        ("tubali_requests_total", "counter", "Finished requests", |u| u.requests as f64),
+        ("tubali_requests_rejected_total", "counter", "Requests refused by limits or quotas", |u| u.rejected as f64),
+        ("tubali_prompt_tokens_total", "counter", "Prompt tokens processed", |u| u.prompt_tokens as f64),
+        ("tubali_completion_tokens_total", "counter", "Tokens generated", |u| u.completion_tokens as f64),
+        ("tubali_compute_seconds_total", "counter", "Model time attributed to the tenant", |u| u.compute_seconds),
+        ("tubali_disk_read_bytes_total", "counter", "Expert bytes read from disk, attributed to the tenant", |u| u.disk_read_bytes as f64),
+    ];
+    for (name, kind, help, f) in per_tenant {
+        family(&mut o, name, kind, help);
+        for (id, u) in &totals {
+            let _ = writeln!(o, "{name}{{tenant=\"{}\"}} {}", label(id), f(u));
+        }
+    }
+    let live = &st.sched.live;
+    let tl = live.tenants.lock().unwrap().clone();
+    family(&mut o, "tubali_tenant_running", "gauge", "Requests generating, by tenant");
+    for (id, t) in &tl {
+        let _ = writeln!(o, "tubali_tenant_running{{tenant=\"{}\"}} {}", label(id), t.running);
+    }
+    family(&mut o, "tubali_tenant_waiting", "gauge", "Requests waiting, by tenant");
+    for (id, t) in &tl {
+        let _ = writeln!(o, "tubali_tenant_waiting{{tenant=\"{}\"}} {}", label(id), t.waiting);
+    }
+    family(&mut o, "tubali_running", "gauge", "Requests generating");
+    let _ = writeln!(o, "tubali_running {}", live.running.load(Ordering::Relaxed));
+    family(&mut o, "tubali_waiting", "gauge", "Requests waiting");
+    let _ = writeln!(o, "tubali_waiting {}", live.waiting.load(Ordering::Relaxed));
+    family(&mut o, "tubali_steps_total", "counter", "Model steps run");
+    let _ = writeln!(o, "tubali_steps_total {}", live.steps.load(Ordering::Relaxed));
+    family(&mut o, "tubali_tokens_processed_total", "counter", "Tokens run through the model");
+    let _ = writeln!(o, "tubali_tokens_processed_total {}", live.tokens.load(Ordering::Relaxed));
+    let e = live.engine_stats.lock().unwrap().clone();
+    let num = |v: &Value, path: &[&str]| -> Option<f64> {
+        let mut c = v;
+        for p in path {
+            c = c.get(*p)?;
+        }
+        c.as_f64()
+    };
+    let gauges: [(&str, &str, &[&str]); 6] = [
+        ("tubali_resident_bytes", "Resident memory of the server", &["resident_bytes"]),
+        ("tubali_kv_bytes_used", "KV cache reserved by running requests", &["kv_bytes_used"]),
+        ("tubali_kv_bytes_limit", "KV cache limit", &["kv_bytes_limit"]),
+        ("tubali_memory_budget_bytes", "Memory budget of the engine", &["memory_plan", "budget"]),
+        ("tubali_expert_slots_enabled", "Expert cache slots in use", &["expert_cache", "slots_enabled"]),
+        ("tubali_expert_slot_bytes", "Bytes per expert slot", &["expert_cache", "slot_bytes"]),
+    ];
+    for (name, help, path) in gauges {
+        if let Some(v) = num(&e, path) {
+            family(&mut o, name, "gauge", help);
+            let _ = writeln!(o, "{name} {v}");
+        }
+    }
+    let counters: [(&str, &str, &[&str]); 5] = [
+        ("tubali_expert_hits_total", "Expert lookups found in memory", &["expert_cache", "hits"]),
+        ("tubali_expert_misses_total", "Expert lookups read from disk", &["expert_cache", "misses"]),
+        ("tubali_expert_evictions_total", "Experts evicted", &["expert_cache", "evictions"]),
+        ("tubali_expert_read_bytes_total", "Expert bytes read from disk", &["expert_cache", "bytes_read"]),
+        ("tubali_expert_wait_seconds_total", "Compute time spent waiting for disk", &["expert_cache", "compute_wait_seconds"]),
+    ];
+    for (name, help, path) in counters {
+        if let Some(v) = num(&e, path) {
+            family(&mut o, name, "counter", help);
+            let _ = writeln!(o, "{name} {v}");
+        }
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], o).into_response()
+}

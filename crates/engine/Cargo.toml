@@ -1,0 +1,14 @@
+[package]
+name = "tubali-engine"
+description = "Transformer and mixture-of-experts inference on CPU with a hard memory budget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tubali-core = { path = "../core" }
+tubali-tokenizer = { path = "../tokenizer" }
+libc.workspace = true
+serde.workspace = true

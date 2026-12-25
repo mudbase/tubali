@@ -1,0 +1,1211 @@
+//! Loading, memory planning and the forward pass.
+
+use crate::config::{Config, Gating, QkNorm, RopeStyle};
+use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
+use crate::governor::{Governor, GovernorOptions};
+use crate::kv::{axpy_f16, dot_f16, KvCache};
+use crate::sampler::Sampler;
+use crate::weights::{self, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
+use crate::{fmt_bytes, Error, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tubali_core::gguf::Gguf;
+use tubali_core::pool::{PoolOptions, SyncPtr, ThreadPool};
+use tubali_core::quant::{self, act_kind, act_row_bytes, gemm, gemm_rows, Act, ActKind, QMat};
+use tubali_core::sys::IoPriority;
+use tubali_tokenizer::Tokenizer;
+
+#[derive(Clone, Debug)]
+pub struct EngineOptions {
+    pub threads: usize,
+    /// `None` picks: everything in RAM if it fits the budget, else stream experts.
+    pub load_mode: Option<LoadMode>,
+    /// Total memory for weights, KV cache, buffers and expert cache. `None`: free memory minus `reserve`.
+    pub mem_budget: Option<u64>,
+    /// Memory to leave free for other programs when the budget is automatic.
+    pub reserve: u64,
+    /// Use exactly this many expert slots (for experiments). Implies streaming.
+    pub cache_slots: Option<usize>,
+    /// Tokens of KV cache to reserve across all sequences.
+    pub kv_tokens: usize,
+    /// Largest number of tokens one forward call may take.
+    pub max_batch: usize,
+    pub io_threads: usize,
+    pub direct_io: bool,
+    pub policy: Policy,
+    pub io_priority: IoPriority,
+    pub prefetch: bool,
+    pub prefetch_inflight: usize,
+    pub prefetch_rate: u64,
+    pub io_rate: u64,
+    pub cpu_nice: i32,
+    pub batch_sched: bool,
+    pub spin_iters: u32,
+    /// Watch memory and I/O pressure and give memory back when the machine needs it.
+    pub adaptive: Option<GovernorOptions>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions {
+            threads: tubali_core::pool::default_threads(),
+            load_mode: None,
+            mem_budget: None,
+            reserve: 1 << 30,
+            cache_slots: None,
+            kv_tokens: 4096,
+            max_batch: 256,
+            io_threads: 8,
+            direct_io: true,
+            policy: Policy::Lru,
+            io_priority: IoPriority::Low,
+            prefetch: true,
+            prefetch_inflight: 16,
+            prefetch_rate: 0,
+            io_rate: 0,
+            cpu_nice: 0,
+            batch_sched: false,
+            spin_iters: 20_000,
+            adaptive: None,
+        }
+    }
+}
+
+/// How the budget was split.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MemoryPlan {
+    pub mode: LoadMode,
+    pub budget: u64,
+    pub model_bytes: u64,
+    pub trunk_bytes: u64,
+    pub expert_bytes: u64,
+    pub kv_bytes: u64,
+    pub scratch_bytes: u64,
+    pub overhead_bytes: u64,
+    pub cache_bytes: u64,
+    pub slots: usize,
+    pub slot_bytes: usize,
+    pub experts_total: usize,
+}
+
+impl MemoryPlan {
+    pub fn describe(&self) -> String {
+        match self.mode {
+            LoadMode::Stream => format!(
+                "budget {}: trunk {} + KV {} + buffers {} + expert cache {} ({} slots of {}, {:.1}% of {} experts)",
+                fmt_bytes(self.budget),
+                fmt_bytes(self.trunk_bytes),
+                fmt_bytes(self.kv_bytes),
+                fmt_bytes(self.scratch_bytes + self.overhead_bytes),
+                fmt_bytes(self.cache_bytes),
+                self.slots,
+                fmt_bytes(self.slot_bytes as u64),
+                100.0 * self.slots as f64 / self.experts_total.max(1) as f64,
+                self.experts_total
+            ),
+            LoadMode::Ram => format!(
+                "all {} of weights in RAM, KV {}, buffers {} (budget {})",
+                fmt_bytes(self.model_bytes),
+                fmt_bytes(self.kv_bytes),
+                fmt_bytes(self.scratch_bytes + self.overhead_bytes),
+                fmt_bytes(self.budget)
+            ),
+            LoadMode::Mmap => format!(
+                "{} of weights mapped from disk (the OS decides what stays in memory), KV {}",
+                fmt_bytes(self.model_bytes),
+                fmt_bytes(self.kv_bytes)
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct EngineStats {
+    pub forward_calls: u64,
+    pub tokens: u64,
+    pub forward_seconds: f64,
+    /// Experts the next-layer predictor got right / experts actually used, over predicted layers.
+    pub predicted_hits: u64,
+    pub predicted_needed: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct GenerationStats {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prefill_seconds: f64,
+    pub decode_seconds: f64,
+}
+
+impl GenerationStats {
+    pub fn prefill_tps(&self) -> f64 {
+        self.prompt_tokens as f64 / self.prefill_seconds.max(1e-9)
+    }
+    pub fn decode_tps(&self) -> f64 {
+        self.generated_tokens.saturating_sub(1) as f64 / self.decode_seconds.max(1e-9)
+    }
+}
+
+/// A sequence's state: its KV cache and how far it has got.
+pub struct Sequence {
+    pub kv: KvCache,
+    pub pos: usize,
+    pub tokens: Vec<u32>,
+    reserved: u64,
+    ledger: Arc<AtomicU64>,
+}
+
+impl Sequence {
+    pub fn capacity(&self) -> usize {
+        self.kv.max_tokens
+    }
+    pub fn remaining(&self) -> usize {
+        self.kv.max_tokens - self.pos
+    }
+}
+
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        self.ledger.fetch_sub(self.reserved, Ordering::SeqCst);
+    }
+}
+
+/// Tokens to run for one sequence in a forward call.
+pub struct BatchItem<'a> {
+    pub seq: &'a mut Sequence,
+    pub tokens: &'a [u32],
+    /// Return the logits after the last of these tokens.
+    pub logits: bool,
+}
+
+struct Scratch {
+    x: Vec<f32>,
+    xn: Vec<f32>,
+    inv: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att: Vec<f32>,
+    proj: Vec<f32>,
+    g: Vec<f32>,
+    u: Vec<f32>,
+    router: Vec<f32>,
+    eg: Vec<f32>,
+    eu: Vec<f32>,
+    ey: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    a: Act,
+    b: Act,
+    c: Act,
+    h: Act,
+}
+
+impl Scratch {
+    fn new(cfg: &Config, t: usize) -> Scratch {
+        let d = cfg.n_embd;
+        let nq = cfg.n_head * cfg.head_dim;
+        let nk = cfg.n_head_kv * cfg.head_dim;
+        let nv = cfg.n_head_kv * cfg.head_dim_v;
+        let natt = cfg.n_head * cfg.head_dim_v;
+        let ff = cfg.n_ff.max(cfg.n_ff_shexp);
+        let k = cfg.n_expert_used.max(1);
+        Scratch {
+            x: vec![0.0; t * d],
+            xn: vec![0.0; t * d],
+            inv: vec![0.0; t],
+            q: vec![0.0; t * nq],
+            k: vec![0.0; t * nk],
+            v: vec![0.0; t * nv],
+            att: vec![0.0; t * natt],
+            proj: vec![0.0; t * d.max(1)],
+            g: vec![0.0; t * ff],
+            u: vec![0.0; t * ff],
+            router: vec![0.0; t * cfg.n_expert.max(1)],
+            eg: vec![0.0; t * k * cfg.n_ff_exp],
+            eu: vec![0.0; t * k * cfg.n_ff_exp],
+            ey: vec![0.0; t * k * d],
+            cos: vec![0.0; t * cfg.rope_dim / 2],
+            sin: vec![0.0; t * cfg.rope_dim / 2],
+            a: Act::new(),
+            b: Act::new(),
+            c: Act::new(),
+            h: Act::new(),
+        }
+    }
+
+    fn bytes_estimate(cfg: &Config, t: usize) -> u64 {
+        let d = cfg.n_embd;
+        let ff = cfg.n_ff.max(cfg.n_ff_shexp);
+        let k = cfg.n_expert_used.max(1);
+        let floats = t
+            * (4 * d
+                + 2 * cfg.n_head * cfg.head_dim
+                + 2 * cfg.n_head_kv * cfg.head_dim
+                + 2 * ff
+                + cfg.n_expert
+                + 2 * k * cfg.n_ff_exp
+                + k * d
+                + cfg.rope_dim);
+        // activations quantized (at most f32-sized) for a few of those buffers
+        (floats * 4 + t * (2 * d + k * cfg.n_ff_exp.max(ff)) * 4) as u64
+    }
+}
+
+pub struct Engine {
+    pub cfg: Config,
+    pub tokenizer: Tokenizer,
+    pub plan: MemoryPlan,
+    pub stats: EngineStats,
+    pub opts: EngineOptions,
+    pub path: PathBuf,
+    w: Weights,
+    cache: Option<Arc<ExpertCache>>,
+    governor: Option<Governor>,
+    pool: ThreadPool,
+    s: Scratch,
+    inv_freq: Vec<f32>,
+    kv_used: Arc<AtomicU64>,
+    kv_limit: u64,
+    /// Experts predicted for each layer during the current forward call.
+    predicted: Vec<Vec<usize>>,
+}
+
+fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> f32 {
+    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
+    for i in 0..x.len() {
+        out[i] = x[i] * inv * w[i];
+    }
+    inv
+}
+
+fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
+    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
+    for i in 0..x.len() {
+        x[i] = x[i] * inv * w[i];
+    }
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Indices of the `k` largest values, largest first (ties: lower index first).
+fn top_k(v: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    idx.truncate(k);
+    idx
+}
+
+impl Engine {
+    /// Open a model and plan its memory.
+    pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Engine> {
+        Self::load_with_progress(path, opts, &|_, _| {})
+    }
+
+    pub fn load_with_progress(path: impl AsRef<Path>, opts: EngineOptions, progress: &dyn Fn(u64, u64)) -> Result<Engine> {
+        let path = path.as_ref().to_path_buf();
+        let g = Gguf::open(&path)?;
+        let cfg = Config::from_gguf(&g)?;
+        let tokenizer = Tokenizer::from_gguf(&g)?;
+        let mut max_batch = opts.max_batch.clamp(1, 4096);
+        let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
+        let trunk = weights::trunk_bytes(&g);
+        let experts = weights::expert_bytes(&g);
+        let kv_bytes = KvCache::bytes_for(&cfg, opts.kv_tokens);
+        let mut scratch = Scratch::bytes_estimate(&cfg, max_batch);
+        // Tokenizer tables, code, thread stacks and allocator slack. Measured at about
+        // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
+        let overhead = 48 * cfg.n_vocab as u64 + (40 << 20);
+        let fixed = kv_bytes + scratch + overhead;
+        let slot_bytes_probe = {
+            let mut part = [0usize; 3];
+            for i in 0..cfg.n_layer {
+                for (j, name) in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().enumerate() {
+                    if let Some(t) = g.tensor(&format!("blk.{i}.{name}.weight")) {
+                        let b = (t.nbytes / t.shape[2]) as usize;
+                        part[j] = part[j].max((b + 4095) / 4096 * 4096 + 4096);
+                    }
+                }
+            }
+            part.iter().sum::<usize>() as u64
+        };
+        let budget = match (opts.mem_budget, opts.cache_slots) {
+            (Some(b), _) => b,
+            (None, Some(n)) => trunk + fixed + n as u64 * slot_bytes_probe,
+            (None, None) => tubali_core::sys::available_memory().saturating_sub(opts.reserve),
+        };
+        let mode = match (opts.load_mode, opts.cache_slots) {
+            (Some(m), _) => m,
+            (None, Some(_)) => LoadMode::Stream,
+            (None, None) => {
+                if trunk + experts + fixed <= budget {
+                    LoadMode::Ram
+                } else if experts > 0 {
+                    LoadMode::Stream
+                } else {
+                    return Err(Error::Budget(format!(
+                        "this dense model needs {} plus {} for its KV cache and buffers, but the budget is {}",
+                        fmt_bytes(model_bytes),
+                        fmt_bytes(fixed),
+                        fmt_bytes(budget)
+                    )));
+                }
+            }
+        };
+        if mode == LoadMode::Stream && experts == 0 {
+            return Err(Error::Unsupported("streaming needs a mixture-of-experts model".into()));
+        }
+        let layouts: Vec<Option<ExpertLayout>> = (0..cfg.n_layer)
+            .map(|i| {
+                let n = |s: &str| format!("blk.{i}.{s}");
+                if g.tensor(&n("ffn_gate_exps.weight")).is_none() {
+                    return Ok(None);
+                }
+                let part = |name: String, rows: usize, cols: usize| -> Result<weights::ExpertPart> {
+                    let t = g.tensor(&name).ok_or_else(|| Error::Format(format!("missing {name}")))?;
+                    Ok(weights::ExpertPart {
+                        ty: t.ty,
+                        rows,
+                        cols,
+                        file: t.file,
+                        offset: t.offset,
+                        bytes: (t.nbytes / t.shape[2]) as usize,
+                    })
+                };
+                Ok(Some(ExpertLayout {
+                    gate: part(n("ffn_gate_exps.weight"), cfg.n_ff_exp, cfg.n_embd)?,
+                    up: part(n("ffn_up_exps.weight"), cfg.n_ff_exp, cfg.n_embd)?,
+                    down: part(n("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff_exp)?,
+                }))
+            })
+            .collect::<Result<_>>()?;
+        let experts_total = layouts.iter().filter(|l| l.is_some()).count() * cfg.n_expert;
+        let (slot_bytes, _) = ExpertCache::slot_bytes_for(&layouts);
+        let mut plan = MemoryPlan {
+            mode,
+            budget,
+            model_bytes,
+            trunk_bytes: trunk,
+            expert_bytes: experts,
+            kv_bytes,
+            scratch_bytes: scratch,
+            overhead_bytes: overhead,
+            cache_bytes: 0,
+            slots: 0,
+            slot_bytes,
+            experts_total,
+        };
+        if mode == LoadMode::Stream {
+            let slots_with = |scratch: u64| {
+                (budget.saturating_sub(trunk + kv_bytes + scratch + overhead) / slot_bytes.max(1) as u64) as usize
+            };
+            // On a tight budget, a smaller batch (less scratch memory) buys expert slots:
+            // aim for twice the experts one token uses, so prefetching has room.
+            let want = 2 * cfg.n_expert_used.max(1);
+            while opts.cache_slots.is_none() && slots_with(scratch) < want && max_batch > 16 {
+                max_batch = (max_batch / 2).max(16);
+                scratch = Scratch::bytes_estimate(&cfg, max_batch);
+            }
+            plan.scratch_bytes = scratch;
+            let mut slots = slots_with(scratch);
+            if let Some(n) = opts.cache_slots {
+                if n > slots {
+                    return Err(Error::Budget(format!("{n} expert slots do not fit the budget of {}", fmt_bytes(budget))));
+                }
+                slots = n;
+            }
+            let slots = slots.min(experts_total);
+            let min_slots = cfg.n_expert_used.max(1);
+            if slots < min_slots {
+                return Err(Error::Budget(format!(
+                    "the budget of {} leaves room for {} expert slots after trunk {} + KV {} + buffers {}; at least {} slots ({}) are needed. Raise the budget or lower --ctx",
+                    fmt_bytes(budget),
+                    slots,
+                    fmt_bytes(trunk),
+                    fmt_bytes(kv_bytes),
+                    fmt_bytes(scratch + overhead),
+                    min_slots,
+                    fmt_bytes((min_slots * slot_bytes) as u64)
+                )));
+            }
+            plan.slots = slots;
+            plan.cache_bytes = (slots * slot_bytes) as u64;
+        } else if mode == LoadMode::Ram && trunk + experts + fixed > budget && opts.mem_budget.is_some() {
+            return Err(Error::Budget(format!(
+                "loading everything takes {} but the budget is {}",
+                fmt_bytes(trunk + experts + fixed),
+                fmt_bytes(budget)
+            )));
+        }
+
+        let w = weights::load(&g, &cfg, mode, progress)?;
+        let cache = if mode == LoadMode::Stream {
+            let c = ExpertCache::new(
+                layouts,
+                cfg.n_expert,
+                &g.paths,
+                &CacheOptions {
+                    slots: plan.slots,
+                    io_threads: opts.io_threads,
+                    direct_io: opts.direct_io,
+                    policy: opts.policy,
+                    io_priority: opts.io_priority,
+                    prefetch_inflight: if opts.prefetch { opts.prefetch_inflight } else { 0 },
+                    prefetch_rate: opts.prefetch_rate,
+                    io_rate: opts.io_rate,
+                    crf_half_life: 128.0,
+                },
+            )?;
+            Some(Arc::new(c))
+        } else {
+            None
+        };
+        let governor = match (&cache, &opts.adaptive) {
+            (Some(c), Some(go)) => {
+                let mut go = go.clone();
+                go.min_slots = go.min_slots.max(cfg.n_expert_used * 2);
+                Some(Governor::start(c.clone(), go))
+            }
+            _ => None,
+        };
+        let pool = ThreadPool::with_options(PoolOptions {
+            threads: opts.threads.max(1),
+            spin_iters: opts.spin_iters,
+            nice: opts.cpu_nice,
+            batch_sched: opts.batch_sched,
+        });
+        if opts.cpu_nice != 0 {
+            let _ = tubali_core::sys::set_thread_nice(opts.cpu_nice);
+        }
+        if opts.batch_sched {
+            let _ = tubali_core::sys::set_thread_sched_batch();
+        }
+        let half = cfg.rope_dim / 2;
+        let mut inv_freq: Vec<f32> = (0..half)
+            .map(|i| cfg.rope_freq_scale * cfg.rope_base.powf(-2.0 * i as f32 / cfg.rope_dim as f32))
+            .collect();
+        if let Some(ff) = &w.rope_freqs {
+            for (i, f) in inv_freq.iter_mut().enumerate() {
+                if let Some(&div) = ff.get(i) {
+                    if div != 0.0 {
+                        *f /= div;
+                    }
+                }
+            }
+        }
+        let s = Scratch::new(&cfg, max_batch);
+        let n_layer = cfg.n_layer;
+        let mut opts = opts;
+        opts.max_batch = max_batch;
+        Ok(Engine {
+            tokenizer,
+            plan,
+            stats: EngineStats::default(),
+            path,
+            w,
+            cache,
+            governor,
+            pool,
+            s,
+            inv_freq,
+            kv_used: Arc::new(AtomicU64::new(0)),
+            kv_limit: kv_bytes,
+            predicted: vec![Vec::new(); n_layer],
+            opts,
+            cfg,
+        })
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.opts.max_batch
+    }
+
+    pub fn threads(&self) -> usize {
+        self.pool.active()
+    }
+
+    /// Use fewer (or more, up to the pool size) compute threads from now on.
+    pub fn set_threads(&self, n: usize) {
+        self.pool.set_active(n)
+    }
+
+    pub fn cache_stats(&self) -> Option<CacheStats> {
+        self.cache.as_ref().map(|c| c.stats())
+    }
+
+    pub fn cache(&self) -> Option<&Arc<ExpertCache>> {
+        self.cache.as_ref()
+    }
+
+    pub fn governor_status(&self) -> Option<crate::GovernorStatus> {
+        self.governor.as_ref().map(|g| g.status())
+    }
+
+    /// KV memory in use and reserved for this engine.
+    pub fn kv_usage(&self) -> (u64, u64) {
+        (self.kv_used.load(Ordering::SeqCst), self.kv_limit)
+    }
+
+    /// Bytes a sequence of `max_tokens` reserves.
+    pub fn kv_bytes_for(&self, max_tokens: usize) -> u64 {
+        KvCache::bytes_for(&self.cfg, max_tokens)
+    }
+
+    /// Reserve KV memory for a sequence of up to `max_tokens` tokens.
+    pub fn new_sequence(&self, max_tokens: usize) -> Result<Sequence> {
+        let max_tokens = max_tokens.max(1);
+        let bytes = KvCache::bytes_for(&self.cfg, max_tokens);
+        let mut cur = self.kv_used.load(Ordering::SeqCst);
+        loop {
+            if cur + bytes > self.kv_limit {
+                return Err(Error::Budget(format!(
+                    "no KV memory left for {max_tokens} more tokens ({} of {} in use)",
+                    fmt_bytes(cur),
+                    fmt_bytes(self.kv_limit)
+                )));
+            }
+            match self.kv_used.compare_exchange(cur, cur + bytes, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+        Ok(Sequence {
+            kv: KvCache::new(&self.cfg, max_tokens),
+            pos: 0,
+            tokens: Vec::new(),
+            reserved: bytes,
+            ledger: self.kv_used.clone(),
+        })
+    }
+
+    /// Run `items` through the model. Returns the logits of the items that asked for them, in order.
+    pub fn forward(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
+        let t0 = Instant::now();
+        let n: usize = items.iter().map(|i| i.tokens.len()).sum();
+        if n == 0 {
+            return Ok(items.iter().filter(|i| i.logits).map(|_| Vec::new()).collect());
+        }
+        if n > self.opts.max_batch {
+            return Err(Error::Format(format!("{n} tokens is more than the batch limit of {}", self.opts.max_batch)));
+        }
+        for it in items.iter() {
+            if it.seq.pos + it.tokens.len() > it.seq.kv.max_tokens {
+                return Err(Error::ContextFull);
+            }
+            if it.logits && it.tokens.is_empty() {
+                return Err(Error::Format("asked for logits without tokens".into()));
+            }
+            if let Some(&bad) = it.tokens.iter().find(|&&t| t as usize >= self.w.token_embd.rows()) {
+                return Err(Error::Format(format!("token {bad} is outside the vocabulary")));
+            }
+        }
+        let out = self.forward_inner(items)?;
+        for it in items.iter_mut() {
+            it.seq.pos += it.tokens.len();
+            it.seq.tokens.extend_from_slice(it.tokens);
+        }
+        if let Some(c) = &self.cache {
+            c.advance(n as u64);
+        }
+        self.stats.forward_calls += 1;
+        self.stats.tokens += n as u64;
+        self.stats.forward_seconds += t0.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    fn forward_inner(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
+        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, .. } = self;
+        let cache = cache.as_deref();
+        let prefetch = opts.prefetch && cache.is_some();
+        struct Row {
+            item: usize,
+            pos: usize,
+            tok: u32,
+        }
+        let mut rows = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            for (j, &tk) in it.tokens.iter().enumerate() {
+                rows.push(Row { item: i, pos: it.seq.pos + j, tok: tk });
+            }
+        }
+        let t = rows.len();
+        let d = cfg.n_embd;
+        let (nh, nkv, hd, hdv) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.head_dim_v);
+        let (nq, nk, nv, natt) = (nh * hd, nkv * hd, nkv * hdv, nh * hdv);
+        let eps = cfg.rms_eps;
+        let rscale = if cfg.residual_scale != 0.0 { cfg.residual_scale } else { 1.0 };
+        let threads = pool.active();
+
+        // Embeddings
+        let te = &w.token_embd;
+        let erb = te.ty.row_bytes(d).ok_or_else(|| Error::Format("bad embedding row".into()))?;
+        for (r, row) in rows.iter().enumerate() {
+            let src = &te.data()[row.tok as usize * erb..(row.tok as usize + 1) * erb];
+            quant::dequantize_row(te.ty, src, &mut s.x[r * d..(r + 1) * d])?;
+            if cfg.embed_scale != 0.0 {
+                s.x[r * d..(r + 1) * d].iter_mut().for_each(|v| *v *= cfg.embed_scale);
+            }
+        }
+        // Rotary tables for each row's position
+        let half = cfg.rope_dim / 2;
+        for (r, row) in rows.iter().enumerate() {
+            for i in 0..half {
+                let th = row.pos as f32 * inv_freq[i];
+                s.cos[r * half + i] = th.cos();
+                s.sin[r * half + i] = th.sin();
+            }
+        }
+        for p in predicted.iter_mut() {
+            p.clear();
+        }
+
+        for l in 0..cfg.n_layer {
+            let lw = &w.layers[l];
+            // ---------------- attention
+            norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.attn_norm, eps, t, d);
+            project(pool, &lw.wq, &s.xn, t, d, &mut s.a, &mut s.q, nq)?;
+            project(pool, &lw.wk, &s.xn, t, d, &mut s.a, &mut s.k, nk)?;
+            project(pool, &lw.wv, &s.xn, t, d, &mut s.a, &mut s.v, nv)?;
+            add_bias(&mut s.q, &lw.bq, t, nq);
+            add_bias(&mut s.k, &lw.bk, t, nk);
+            add_bias(&mut s.v, &lw.bv, t, nv);
+            if let (Some(qn), Some(kn)) = (&lw.q_norm, &lw.k_norm) {
+                for r in 0..t {
+                    match cfg.qk_norm {
+                        QkNorm::PerHead | QkNorm::None if qn.len() == hd => {
+                            for h in 0..nh {
+                                rmsnorm_inplace(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], qn, eps);
+                            }
+                            for h in 0..nkv {
+                                rmsnorm_inplace(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], kn, eps);
+                            }
+                        }
+                        _ => {
+                            rmsnorm_inplace(&mut s.q[r * nq..(r + 1) * nq], qn, eps);
+                            rmsnorm_inplace(&mut s.k[r * nk..(r + 1) * nk], kn, eps);
+                        }
+                    }
+                }
+            }
+            for r in 0..t {
+                let (c, sn) = (&s.cos[r * half..(r + 1) * half], &s.sin[r * half..(r + 1) * half]);
+                for h in 0..nh {
+                    rope(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
+                }
+                for h in 0..nkv {
+                    rope(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
+                }
+            }
+            for (r, row) in rows.iter().enumerate() {
+                items[row.item].seq.kv.store(l, row.pos, &s.k[r * nk..(r + 1) * nk], &s.v[r * nv..(r + 1) * nv]);
+            }
+            {
+                let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
+                let q = &s.q;
+                let att = SyncPtr::new(s.att.as_mut_ptr());
+                let group = nh / nkv;
+                let scale = cfg.attn_scale;
+                let rows = &rows;
+                pool.run(t * nh, &|task| {
+                    let r = task / nh;
+                    let h = task % nh;
+                    let row = &rows[r];
+                    let kv = kvs[row.item];
+                    let n = row.pos + 1;
+                    let kvh = h / group;
+                    let qh = &q[r * nq + h * hd..r * nq + (h + 1) * hd];
+                    let keys = kv.keys(l, kvh, n);
+                    let vals = kv.values(l, kvh, n);
+                    let mut sc = vec![0f32; n];
+                    let mut mx = f32::NEG_INFINITY;
+                    for (p, scp) in sc.iter_mut().enumerate() {
+                        let v = dot_f16(qh, &keys[p * hd..(p + 1) * hd]) * scale;
+                        *scp = v;
+                        mx = mx.max(v);
+                    }
+                    let mut sum = 0f32;
+                    for v in sc.iter_mut() {
+                        *v = (*v - mx).exp();
+                        sum += *v;
+                    }
+                    // SAFETY: each (row, head) owns this slice of the output.
+                    let out = unsafe { std::slice::from_raw_parts_mut(att.add(r * natt + h * hdv), hdv) };
+                    out.fill(0.0);
+                    let inv = 1.0 / sum;
+                    for (p, &v) in sc.iter().enumerate() {
+                        axpy_f16(out, v * inv, &vals[p * hdv..(p + 1) * hdv]);
+                    }
+                });
+            }
+            project(pool, &lw.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
+            add_bias(&mut s.proj, &lw.bo, t, d);
+            for i in 0..t * d {
+                s.x[i] += s.proj[i] * rscale;
+            }
+
+            // ---------------- feed-forward
+            norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.ffn_norm, eps, t, d);
+            match &lw.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    let ff = gate.rows();
+                    project(pool, gate, &s.xn, t, d, &mut s.a, &mut s.g, ff)?;
+                    project(pool, up, &s.xn, t, d, &mut s.a, &mut s.u, ff)?;
+                    for i in 0..t * ff {
+                        s.g[i] = silu(s.g[i]) * s.u[i];
+                    }
+                    project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
+                }
+                Ffn::Moe { router, shared, layout, resident } => {
+                    let ne = cfg.n_expert;
+                    let k = cfg.n_expert_used;
+                    project(pool, router, &s.xn, t, d, &mut s.a, &mut s.router, ne)?;
+                    // routing
+                    let mut sel = vec![(0usize, 0f32); t * k];
+                    for r in 0..t {
+                        let lg = &s.router[r * ne..(r + 1) * ne];
+                        let probs: Vec<f32> = match cfg.gating {
+                            Gating::Softmax => {
+                                let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                let e: Vec<f32> = lg.iter().map(|&v| (v - mx).exp()).collect();
+                                let sum: f32 = e.iter().sum();
+                                e.iter().map(|v| v / sum).collect()
+                            }
+                            Gating::Sigmoid => lg.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
+                        };
+                        let top = top_k(&probs, k);
+                        let mut ws: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
+                        if cfg.norm_topk {
+                            let sum: f32 = ws.iter().sum::<f32>().max(6.103_515_6e-5);
+                            ws.iter_mut().for_each(|v| *v /= sum);
+                        }
+                        if cfg.expert_weights_scale != 0.0 && cfg.expert_weights_scale != 1.0 {
+                            ws.iter_mut().for_each(|v| *v *= cfg.expert_weights_scale);
+                        }
+                        for j in 0..k {
+                            sel[r * k + j] = (top[j], ws[j]);
+                        }
+                    }
+                    // group assignments by expert
+                    let mut count = vec![0usize; ne];
+                    for &(e, _) in &sel {
+                        count[e] += 1;
+                    }
+                    let needed: Vec<usize> = (0..ne).filter(|&e| count[e] > 0).collect();
+                    let mut start = vec![0usize; ne];
+                    let mut acc = 0;
+                    for &e in &needed {
+                        start[e] = acc;
+                        acc += count[e];
+                    }
+                    let mut fill = start.clone();
+                    let mut order = vec![0usize; t * k]; // assignment slot -> row
+                    let mut slot_of = vec![0usize; t * k]; // (r, j) -> assignment slot
+                    for r in 0..t {
+                        for j in 0..k {
+                            let e = sel[r * k + j].0;
+                            order[fill[e]] = r;
+                            slot_of[r * k + j] = fill[e];
+                            fill[e] += 1;
+                        }
+                    }
+                    // predictor accuracy for this layer
+                    if !predicted[l].is_empty() {
+                        stats.predicted_needed += needed.len() as u64;
+                        stats.predicted_hits += needed.iter().filter(|e| predicted[l].contains(e)).count() as u64;
+                    }
+                    // prefetch the experts the next layer will probably want
+                    if prefetch && l + 1 < cfg.n_layer {
+                        if let Ffn::Moe { router: nr, .. } = &w.layers[l + 1].ffn {
+                            let nw = &w.layers[l + 1].ffn_norm;
+                            let mut xp = vec![0f32; t * d];
+                            for r in 0..t {
+                                let inv = s.inv[r];
+                                for i in 0..d {
+                                    xp[r * d + i] = s.x[r * d + i] * inv * nw[i];
+                                }
+                            }
+                            let mut lg = vec![0f32; t * ne];
+                            project(pool, nr, &xp, t, d, &mut s.c, &mut lg, ne)?;
+                            let mut votes = vec![0f32; ne];
+                            for r in 0..t {
+                                for (rank, e) in top_k(&lg[r * ne..(r + 1) * ne], (k + 2).min(ne)).into_iter().enumerate() {
+                                    votes[e] += 1.0 + 1.0 / (rank as f32 + 1.0);
+                                }
+                            }
+                            let mut want: Vec<usize> = (0..ne).filter(|&e| votes[e] > 0.0).collect();
+                            want.sort_by(|&a, &b| votes[b].partial_cmp(&votes[a]).unwrap_or(std::cmp::Ordering::Equal));
+                            predicted[l + 1] = want;
+                        }
+                    }
+                    // quantize each assignment's input row in the formats the experts need
+                    let kg = act_kind(layout.gate.ty)?;
+                    let ku = act_kind(layout.up.ty)?;
+                    let kd = act_kind(layout.down.ty)?;
+                    s.a.quantize_gather(kg, &s.xn, d, &order);
+                    if ku != kg {
+                        s.b.quantize_gather(ku, &s.xn, d, &order);
+                    }
+                    s.h.prepare(kd, t * k, cfg.n_ff_exp);
+                    let ffx = cfg.n_ff_exp;
+                    let ctx = MoeCtx {
+                        pool,
+                        threads,
+                        act_g: &s.a,
+                        act_u: if ku != kg { &s.b } else { &s.a },
+                        act_h: &s.h,
+                        eg: SyncPtr::new(s.eg.as_mut_ptr()),
+                        eu: SyncPtr::new(s.eu.as_mut_ptr()),
+                        ey: SyncPtr::new(s.ey.as_mut_ptr()),
+                        start: &start,
+                        count: &count,
+                        ff: ffx,
+                        d,
+                        kd,
+                    };
+                    match (resident, cache) {
+                        (Some([tg, tu, tdn]), _) => {
+                            let views: Vec<(usize, ExpertView)> = needed
+                                .iter()
+                                .map(|&e| (e, resident_view(tg, tu, tdn, e)))
+                                .collect();
+                            ctx.wave(&views)?;
+                        }
+                        (None, Some(c)) => {
+                            let mut pending = needed.clone();
+                            pending.reverse(); // pop from the back in ascending order
+                            let mut held: Vec<(usize, u32)> = Vec::new();
+                            let mut prefetched = false;
+                            let next = if prefetch && l + 1 < cfg.n_layer { predicted[l + 1].clone() } else { Vec::new() };
+                            let r = (|| -> Result<()> {
+                                let mut stalled = Instant::now();
+                                while !pending.is_empty() || !held.is_empty() {
+                                    while let Some(&e) = pending.last() {
+                                        match c.acquire(l, e) {
+                                            Some(slot) => {
+                                                held.push((e, slot));
+                                                pending.pop();
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                    // Once this layer has its slots, read ahead for the next one
+                                    // while this layer computes.
+                                    if !prefetched {
+                                        prefetched = true;
+                                        if !next.is_empty() {
+                                            c.prefetch(l + 1, &next);
+                                        }
+                                    }
+                                    if held.is_empty() {
+                                        // Every slot is busy with reads in flight: wait for one to land.
+                                        if stalled.elapsed().as_secs() > 60 {
+                                            return Err(Error::Budget("no expert slot became free within a minute".into()));
+                                        }
+                                        c.wait_progress(std::time::Duration::from_millis(50));
+                                        continue;
+                                    }
+                                    stalled = Instant::now();
+                                    let slots: Vec<u32> = held.iter().map(|h| h.1).collect();
+                                    let ready = c.wait_any(&slots)?;
+                                    let views: Vec<(usize, ExpertView)> =
+                                        ready.iter().map(|&i| (held[i].0, c.view(held[i].1, l))).collect();
+                                    ctx.wave(&views)?;
+                                    let mut keep = Vec::with_capacity(held.len());
+                                    for (i, h) in held.drain(..).enumerate() {
+                                        if ready.contains(&i) {
+                                            c.release(h.1);
+                                        } else {
+                                            keep.push(h);
+                                        }
+                                    }
+                                    held = keep;
+                                }
+                                Ok(())
+                            })();
+                            if r.is_err() {
+                                for h in &held {
+                                    c.release(h.1);
+                                }
+                            }
+                            r?;
+                        }
+                        _ => return Err(Error::Format("experts are neither loaded nor streamed".into())),
+                    }
+                    // combine in a fixed order so results do not depend on arrival order
+                    for r in 0..t {
+                        let out = &mut s.proj[r * d..(r + 1) * d];
+                        out.fill(0.0);
+                        for j in 0..k {
+                            let (_, wgt) = sel[r * k + j];
+                            let y = &s.ey[slot_of[r * k + j] * d..(slot_of[r * k + j] + 1) * d];
+                            for i in 0..d {
+                                out[i] += wgt * y[i];
+                            }
+                        }
+                    }
+                    if let Some(sh) = shared {
+                        let ff = sh.gate.rows();
+                        project(pool, &sh.gate, &s.xn, t, d, &mut s.a, &mut s.g, ff)?;
+                        project(pool, &sh.up, &s.xn, t, d, &mut s.a, &mut s.u, ff)?;
+                        for i in 0..t * ff {
+                            s.g[i] = silu(s.g[i]) * s.u[i];
+                        }
+                        let mut so = vec![0f32; t * d];
+                        project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
+                        for r in 0..t {
+                            let gate = match &sh.gate_inp {
+                                Some(gi) => {
+                                    let z: f32 = gi.iter().zip(&s.xn[r * d..(r + 1) * d]).map(|(a, b)| a * b).sum();
+                                    1.0 / (1.0 + (-z).exp())
+                                }
+                                None => 1.0,
+                            };
+                            for i in 0..d {
+                                s.proj[r * d + i] += gate * so[r * d + i];
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..t * d {
+                s.x[i] += s.proj[i] * rscale;
+            }
+        }
+
+        // Logits for the last token of each item that wants them
+        let mut out_rows = Vec::new();
+        let mut acc = 0;
+        for it in items.iter() {
+            acc += it.tokens.len();
+            if it.logits {
+                out_rows.push(acc - 1);
+            }
+        }
+        if out_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let no = out_rows.len();
+        let mut xo = vec![0f32; no * d];
+        for (i, &r) in out_rows.iter().enumerate() {
+            rmsnorm(&s.x[r * d..(r + 1) * d], &w.output_norm, eps, &mut xo[i * d..(i + 1) * d]);
+        }
+        let nvocab = w.output.rows();
+        let mut logits = vec![0f32; no * nvocab];
+        project(pool, &w.output, &xo, no, d, &mut s.a, &mut logits, nvocab)?;
+        if cfg.logit_scale != 0.0 {
+            logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
+        }
+        Ok(logits.chunks(nvocab).map(|c| c.to_vec()).collect())
+    }
+
+    /// Generate from a prompt with one sequence. `on_token` returns false to stop early.
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &mut Sampler,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenerationStats> {
+        self.generate_ext(prompt, max_new, sampler, false, on_token)
+    }
+
+    /// Like [`Engine::generate`]; `ignore_eog` keeps going past end-of-text tokens (benchmarks).
+    pub fn generate_ext(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sampler: &mut Sampler,
+        ignore_eog: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenerationStats> {
+        if prompt.is_empty() {
+            return Err(Error::Format("empty prompt".into()));
+        }
+        let mut seq = self.new_sequence(prompt.len() + max_new)?;
+        let mut st = GenerationStats { prompt_tokens: prompt.len(), ..Default::default() };
+        let t0 = Instant::now();
+        let mb = self.opts.max_batch;
+        let mut logits = Vec::new();
+        let mut i = 0;
+        while i < prompt.len() {
+            let j = (i + mb).min(prompt.len());
+            let last = j == prompt.len();
+            let mut out = self.forward(&mut [BatchItem { seq: &mut seq, tokens: &prompt[i..j], logits: last }])?;
+            if last {
+                logits = out.pop().unwrap_or_default();
+            }
+            i = j;
+        }
+        st.prefill_seconds = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let mut first_token_at = None;
+        for _ in 0..max_new {
+            let tok = sampler.sample(&mut logits, &seq.tokens);
+            st.generated_tokens += 1;
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            if !on_token(tok) || (!ignore_eog && self.tokenizer.is_eog(tok)) || seq.remaining() == 0 {
+                break;
+            }
+            let mut out = self.forward(&mut [BatchItem { seq: &mut seq, tokens: &[tok], logits: true }])?;
+            logits = out.pop().unwrap_or_default();
+        }
+        // decode speed counts the time between the first and the last generated token
+        st.decode_seconds = first_token_at.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let _ = t1;
+        Ok(st)
+    }
+}
+
+fn resident_view<'a>(tg: &'a Tensor, tu: &'a Tensor, tdn: &'a Tensor, e: usize) -> ExpertView<'a> {
+    let one = |t: &'a Tensor| {
+        let (cols, rows) = (t.shape[0], t.shape[1]);
+        let bytes = t.ty.row_bytes(cols).unwrap() * rows;
+        QMat { ty: t.ty, rows, cols, data: &t.data()[e * bytes..(e + 1) * bytes] }
+    };
+    ExpertView { gate: one(tg), up: one(tu), down: one(tdn) }
+}
+
+struct MoeCtx<'a> {
+    pool: &'a ThreadPool,
+    threads: usize,
+    act_g: &'a Act,
+    act_u: &'a Act,
+    act_h: &'a Act,
+    eg: SyncPtr<f32>,
+    eu: SyncPtr<f32>,
+    ey: SyncPtr<f32>,
+    start: &'a [usize],
+    count: &'a [usize],
+    ff: usize,
+    d: usize,
+    kd: ActKind,
+}
+
+impl MoeCtx<'_> {
+    /// Run gate/up, activation and down for a set of experts whose weights are ready.
+    fn wave(&self, experts: &[(usize, ExpertView)]) -> Result<()> {
+        if experts.is_empty() {
+            return Ok(());
+        }
+        let (ff, d) = (self.ff, self.d);
+        let gate_dot = quant::dot_fn(experts[0].1.gate.ty)?;
+        let up_dot = quant::dot_fn(experts[0].1.up.ty)?;
+        let down_dot = quant::dot_fn(experts[0].1.down.ty)?;
+        let total_rows: usize = experts.iter().map(|(e, _)| self.count[*e]).sum();
+        let target = (self.threads * 3).max(1);
+        // gate and up
+        let chunk = ((ff * experts.len()) / target).clamp(16, ff.max(16));
+        let nch = (ff + chunk - 1) / chunk;
+        self.pool.run(experts.len() * nch, &|task| {
+            let (wi, c) = (task / nch, task % nch);
+            let (e, v) = &experts[wi];
+            let (a0, a1) = (self.start[*e], self.start[*e] + self.count[*e]);
+            let (r0, r1) = (c * chunk, ((c + 1) * chunk).min(ff));
+            gemm_rows(&v.gate, self.act_g, a0, a1, self.eg, ff, r0, r1, gate_dot);
+            gemm_rows(&v.up, self.act_u, a0, a1, self.eu, ff, r0, r1, up_dot);
+        });
+        // activation, quantized for the down projection
+        let assigned: Vec<usize> =
+            experts.iter().flat_map(|(e, _)| self.start[*e]..self.start[*e] + self.count[*e]).collect();
+        let hb = act_row_bytes(self.kd, ff);
+        let kd = self.kd;
+        self.pool.run_ranges(assigned.len(), self.threads.min(assigned.len()), &|a, b| {
+            let mut h = vec![0f32; ff];
+            for &slot in &assigned[a..b] {
+                for i in 0..ff {
+                    // SAFETY: each assignment slot is handled by one task.
+                    unsafe {
+                        let g = *self.eg.add(slot * ff + i);
+                        let u = *self.eu.add(slot * ff + i);
+                        h[i] = silu(g) * u;
+                    }
+                }
+                // SAFETY: the row belongs to this task.
+                let o = unsafe { std::slice::from_raw_parts_mut(self.act_h.row_mut_ptr(slot).0, hb) };
+                quant::quantize_into(kd, &h, o);
+            }
+        });
+        // down
+        let chunk = ((d * experts.len()) / target).clamp(16, d.max(16));
+        let nch = (d + chunk - 1) / chunk;
+        let _ = total_rows;
+        self.pool.run(experts.len() * nch, &|task| {
+            let (wi, c) = (task / nch, task % nch);
+            let (e, v) = &experts[wi];
+            let (a0, a1) = (self.start[*e], self.start[*e] + self.count[*e]);
+            let (r0, r1) = (c * chunk, ((c + 1) * chunk).min(d));
+            gemm_rows(&v.down, self.act_h, a0, a1, self.ey, d, r0, r1, down_dot);
+        });
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn norm_rows(pool: &ThreadPool, x: &[f32], out: &mut [f32], inv: &mut [f32], w: &[f32], eps: f32, t: usize, d: usize) {
+    if t < 8 {
+        for r in 0..t {
+            inv[r] = rmsnorm(&x[r * d..(r + 1) * d], w, eps, &mut out[r * d..(r + 1) * d]);
+        }
+        return;
+    }
+    let op = SyncPtr::new(out.as_mut_ptr());
+    let ip = SyncPtr::new(inv.as_mut_ptr());
+    pool.run_ranges(t, pool.active(), &|a, b| {
+        for r in a..b {
+            // SAFETY: each row is written by exactly one task.
+            let o = unsafe { std::slice::from_raw_parts_mut(op.add(r * d), d) };
+            let iv = rmsnorm(&x[r * d..(r + 1) * d], w, eps, o);
+            unsafe { *ip.add(r) = iv };
+        }
+    });
+}
+
+/// out[t, rows] = W . x[t, cols], quantizing x for W's type.
+fn project(pool: &ThreadPool, wt: &Tensor, x: &[f32], t: usize, cols: usize, act: &mut Act, out: &mut [f32], rows: usize) -> Result<()> {
+    let m = wt.mat();
+    if m.cols != cols || m.rows != rows {
+        return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));
+    }
+    act.quantize(act_kind(wt.ty)?, x, t, cols);
+    gemm(pool, &m, act, out, rows)?;
+    Ok(())
+}
+
+fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>, t: usize, n: usize) {
+    if let Some(b) = b {
+        for r in 0..t {
+            for i in 0..n {
+                x[r * n + i] += b[i];
+            }
+        }
+    }
+}
+
+fn rope(x: &mut [f32], cos: &[f32], sin: &[f32], style: RopeStyle) {
+    let half = cos.len();
+    match style {
+        RopeStyle::Interleaved => {
+            for i in 0..half {
+                let (a, b) = (x[2 * i], x[2 * i + 1]);
+                x[2 * i] = a * cos[i] - b * sin[i];
+                x[2 * i + 1] = a * sin[i] + b * cos[i];
+            }
+        }
+        RopeStyle::Halves => {
+            for i in 0..half {
+                let (a, b) = (x[i], x[i + half]);
+                x[i] = a * cos[i] - b * sin[i];
+                x[i + half] = a * sin[i] + b * cos[i];
+            }
+        }
+    }
+}

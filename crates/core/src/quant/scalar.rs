@@ -67,8 +67,11 @@ pub fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
             sum += q;
             o[8 + j] = q as i8 as u8;
         }
-        o[0..4].copy_from_slice(&d.to_le_bytes());
-        o[4..8].copy_from_slice(&(d * sum as f32).to_le_bytes());
+        // ggml keeps these scales as f16; round them the same way so results match it.
+        let d16 = crate::f16::f16_to_f32(crate::f16::f32_to_f16(d));
+        let s16 = crate::f16::f16_to_f32(crate::f16::f32_to_f16(d * sum as f32));
+        o[0..4].copy_from_slice(&d16.to_le_bytes());
+        o[4..8].copy_from_slice(&s16.to_le_bytes());
     }
 }
 

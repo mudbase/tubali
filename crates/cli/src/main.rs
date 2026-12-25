@@ -1,0 +1,498 @@
+use clap::{Args, Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+use tubali_core::sys::IoPriority;
+use tubali_engine::{
+    fmt_bytes, parse_size, BatchItem, Engine, EngineOptions, GovernorOptions, LoadMode, Policy, Sampler, SamplingParams,
+};
+
+#[derive(Parser)]
+#[command(name = "tubali", version, about = "Run mixture-of-experts models on CPU servers within a hard memory budget")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show a model's architecture and how it would fit a memory budget.
+    Info {
+        model: PathBuf,
+        #[arg(long, value_parser = parse_size)]
+        budget: Option<u64>,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+    },
+    /// Tokenize text and print the token ids.
+    Tokenize {
+        model: PathBuf,
+        text: String,
+        /// Turn special-token text (like <|im_start|>) into special tokens.
+        #[arg(long)]
+        special: bool,
+    },
+    /// Write logits for a list of token ids (for comparing against other engines).
+    Logits {
+        model: PathBuf,
+        /// Comma-separated token ids.
+        #[arg(long)]
+        tokens: String,
+        #[arg(long)]
+        out: PathBuf,
+        /// Feed tokens one at a time and write every position's logits.
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        eng: EngineArgs,
+    },
+    /// Generate text from a prompt.
+    Run {
+        model: PathBuf,
+        #[arg(short, long)]
+        prompt: String,
+        #[arg(short = 'n', long, default_value_t = 128)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.7)]
+        temp: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Print memory and cache statistics at the end.
+        #[arg(long)]
+        stats: bool,
+        #[command(flatten)]
+        eng: EngineArgs,
+    },
+    /// Measure prompt and generation speed, memory use and cache behaviour.
+    Bench {
+        model: PathBuf,
+        #[arg(long, default_value_t = 64)]
+        prompt_len: usize,
+        #[arg(long, default_value_t = 64)]
+        gen: usize,
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        /// Print one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        eng: EngineArgs,
+    },
+    /// Serve a model over an OpenAI-compatible HTTP API, shared fairly between customers.
+    ///
+    /// With --config, the server, engine and customer settings come from a TOML file
+    /// (engine flags on the command line are then ignored). Without it, the model is
+    /// served on localhost with no API keys.
+    Serve {
+        /// The model (overrides server.model in the config file).
+        model: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Address to listen on (default 127.0.0.1:8080).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Name to report for the model.
+        #[arg(long)]
+        model_name: Option<String>,
+        /// Longest request in tokens, prompt and completion together (default 4096).
+        #[arg(long)]
+        max_context: Option<usize>,
+        /// Requests generating at once (default 16).
+        #[arg(long)]
+        max_running: Option<usize>,
+        /// Append one JSON line per finished request to this file.
+        #[arg(long)]
+        usage_log: Option<PathBuf>,
+        #[command(flatten)]
+        eng: EngineArgs,
+    },
+    /// Print the prompt a model's chat template makes from a list of messages.
+    Template {
+        model: PathBuf,
+        /// Messages as a JSON array, e.g. '[{"role":"user","content":"hi"}]'.
+        messages: String,
+        /// Print the token ids too.
+        #[arg(long)]
+        tokens: bool,
+    },
+    /// Make a new API key and print the line to put in the server config.
+    Keygen {
+        /// Tenant id to show in the example config.
+        #[arg(default_value = "customer")]
+        tenant: String,
+    },
+}
+
+#[derive(Args, Clone)]
+struct EngineArgs {
+    /// Compute threads (default: all CPUs).
+    #[arg(short, long)]
+    threads: Option<usize>,
+    /// Hard memory budget for the model, its KV cache and the expert cache (e.g. 2G).
+    #[arg(long, value_parser = parse_size)]
+    budget: Option<u64>,
+    /// auto, ram, stream or mmap.
+    #[arg(long, default_value = "auto")]
+    mode: String,
+    /// Tokens of KV cache to reserve.
+    #[arg(long, default_value_t = 4096)]
+    ctx: usize,
+    /// Most tokens per forward pass.
+    #[arg(long, default_value_t = 256)]
+    batch: usize,
+    #[arg(long, default_value_t = 8)]
+    io_threads: usize,
+    /// Read experts through the page cache instead of with direct I/O.
+    #[arg(long)]
+    no_direct_io: bool,
+    /// lru, lfu or crf.
+    #[arg(long, default_value = "lru")]
+    policy: String,
+    #[arg(long)]
+    no_prefetch: bool,
+    #[arg(long, default_value_t = 16)]
+    prefetch_inflight: usize,
+    /// Cap on prefetch reads, bytes per second (e.g. 200M).
+    #[arg(long, value_parser = parse_size)]
+    prefetch_rate: Option<u64>,
+    /// Cap on all expert reads, bytes per second.
+    #[arg(long, value_parser = parse_size)]
+    io_rate: Option<u64>,
+    /// normal, low or idle.
+    #[arg(long, default_value = "low")]
+    io_priority: String,
+    /// nice value for compute threads (0..19).
+    #[arg(long, default_value_t = 0)]
+    nice: i32,
+    /// Run compute threads as SCHED_BATCH.
+    #[arg(long)]
+    batch_sched: bool,
+    /// Give expert-cache memory back when the machine is short of memory.
+    #[arg(long)]
+    adaptive: bool,
+    /// Use exactly this many expert slots (experiments; implies --mode stream).
+    #[arg(long)]
+    cache_slots: Option<usize>,
+    /// Memory to keep free for other programs (automatic budget and --adaptive).
+    #[arg(long, value_parser = parse_size, default_value = "1G")]
+    reserve: u64,
+}
+
+impl EngineArgs {
+    fn options(&self) -> Result<EngineOptions, String> {
+        let load_mode = match self.mode.as_str() {
+            "auto" => None,
+            "ram" => Some(LoadMode::Ram),
+            "stream" => Some(LoadMode::Stream),
+            "mmap" => Some(LoadMode::Mmap),
+            m => return Err(format!("unknown mode '{m}' (auto, ram, stream, mmap)")),
+        };
+        let io_priority = match self.io_priority.as_str() {
+            "normal" => IoPriority::Normal,
+            "low" => IoPriority::Low,
+            "idle" => IoPriority::Idle,
+            p => return Err(format!("unknown I/O priority '{p}' (normal, low, idle)")),
+        };
+        let policy: Policy = self.policy.parse()?;
+        let mut o = EngineOptions {
+            load_mode,
+            mem_budget: self.budget,
+            reserve: self.reserve,
+            cache_slots: self.cache_slots,
+            kv_tokens: self.ctx,
+            max_batch: self.batch,
+            io_threads: self.io_threads,
+            direct_io: !self.no_direct_io,
+            policy,
+            io_priority,
+            prefetch: !self.no_prefetch,
+            prefetch_inflight: self.prefetch_inflight,
+            prefetch_rate: self.prefetch_rate.unwrap_or(0),
+            io_rate: self.io_rate.unwrap_or(0),
+            cpu_nice: self.nice,
+            batch_sched: self.batch_sched,
+            adaptive: self.adaptive.then(|| GovernorOptions { reserve: self.reserve, ..Default::default() }),
+            ..Default::default()
+        };
+        if let Some(t) = self.threads {
+            o.threads = t.max(1);
+        }
+        Ok(o)
+    }
+}
+
+fn load(path: &PathBuf, eng: &EngineArgs, quiet: bool) -> Result<Engine, String> {
+    load_with(path, eng.options()?, quiet)
+}
+
+fn load_with(path: &PathBuf, opts: EngineOptions, quiet: bool) -> Result<Engine, String> {
+    let t0 = Instant::now();
+    let last = std::cell::Cell::new(0u64);
+    let e = Engine::load_with_progress(path, opts, &|done, total| {
+        if !quiet && total > 256 << 20 && done - last.get() > total / 20 {
+            last.set(done);
+            eprint!("\rloading {:>3}%", done * 100 / total.max(1));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    if !quiet {
+        eprintln!(
+            "\r{} ({}, {} layers{}) loaded in {:.1}s",
+            if e.cfg.name.is_empty() { &e.cfg.arch } else { &e.cfg.name },
+            e.cfg.arch,
+            e.cfg.n_layer,
+            if e.cfg.is_moe() {
+                format!(", {} experts, {} per token", e.cfg.n_expert, e.cfg.n_expert_used)
+            } else {
+                String::new()
+            },
+            t0.elapsed().as_secs_f64()
+        );
+        eprintln!("memory: {}", e.plan.describe());
+        if let Some(c) = e.cache() {
+            if !c.direct_io() {
+                eprintln!("note: direct I/O is not available here; reads go through the page cache and are dropped after use");
+            }
+        }
+    }
+    Ok(e)
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::Template { model, messages, tokens } => {
+            let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
+            let msgs: Vec<tubali_serve::chat::Message> =
+                serde_json::from_str(&messages).map_err(|e| format!("messages: {e}"))?;
+            let text_of = |t: Option<u32>| t.and_then(|t| tok.token_text(t)).unwrap_or("").to_string();
+            let tmpl = tubali_serve::chat::ChatTemplate::new(tok.chat_template.as_deref(), &text_of(tok.bos), &text_of(tok.eos))?;
+            let text = tmpl.render(&msgs, true)?;
+            println!("{text}");
+            if tokens {
+                let ids = tubali_serve::encode_prompt(&tok, &text);
+                println!("{} tokens: {:?}", ids.len(), ids);
+            }
+        }
+        Cmd::Keygen { tenant } => {
+            let (key, digest) = tubali_serve::new_key();
+            println!("API key (give this to the customer; it is not stored anywhere):\n  {key}\n");
+            println!("Config entry:\n[[tenant]]\nid = \"{tenant}\"\nkeys = [\"{digest}\"]");
+        }
+        Cmd::Serve { model, config, listen, model_name, max_context, max_running, usage_log, eng } => {
+            let (mut section, engine_opts, tenants) = match &config {
+                Some(path) => {
+                    let c = tubali_serve::ServeConfig::from_file(path)?;
+                    let o = c.engine.options()?;
+                    (c.server, o, c.tenant)
+                }
+                None => (tubali_serve::ServerSection::default(), eng.options()?, vec![]),
+            };
+            if let Some(m) = model {
+                section.model = Some(m);
+            }
+            if listen.is_some() {
+                section.listen = listen;
+            }
+            if model_name.is_some() {
+                section.model_name = model_name;
+            }
+            if max_context.is_some() {
+                section.max_context = max_context;
+            }
+            if max_running.is_some() {
+                section.max_running = max_running;
+            }
+            if usage_log.is_some() {
+                section.usage_log = usage_log;
+            }
+            let path = section.model.clone().ok_or("give a model path, or set server.model in the config file")?;
+            let settings = tubali_serve::Settings::from_section(&section, tenants);
+            let engine = load_with(&path, engine_opts, false)?;
+            tubali_serve::serve(engine, settings)?;
+        }
+        Cmd::Info { model, budget, ctx } => {
+            let g = tubali_core::gguf::Gguf::open(&model).map_err(|e| e.to_string())?;
+            let cfg = tubali_engine::Config::from_gguf(&g).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            let trunk = tubali_engine::weights::trunk_bytes(&g);
+            let experts = tubali_engine::weights::expert_bytes(&g);
+            println!("file size:    {}", fmt_bytes(g.total_bytes()));
+            println!("trunk:        {} (always in memory)", fmt_bytes(trunk));
+            println!("experts:      {} (streamable)", fmt_bytes(experts));
+            println!("KV per token: {}", fmt_bytes(cfg.kv_bytes_per_token() as u64));
+            let mut types: std::collections::BTreeMap<String, u64> = Default::default();
+            for t in &g.tensors {
+                *types.entry(t.ty.name().to_string()).or_default() += t.nbytes;
+            }
+            println!("tensor types: {}", types.iter().map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect::<Vec<_>>().join(", "));
+            if let Some(b) = budget {
+                let need = trunk + cfg.kv_bytes_per_token() as u64 * ctx as u64;
+                println!(
+                    "with a {} budget and {} tokens of context: {}",
+                    fmt_bytes(b),
+                    ctx,
+                    if need + experts <= b {
+                        "everything fits in RAM".to_string()
+                    } else if need < b {
+                        format!("{} left for the expert cache", fmt_bytes(b - need))
+                    } else {
+                        "does not fit (the trunk and KV cache alone are larger)".into()
+                    }
+                );
+            }
+        }
+        Cmd::Tokenize { model, text, special } => {
+            let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
+            let ids = tok.encode(&text, true, special);
+            println!("{}", ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        Cmd::Logits { model, tokens, out, all, eng } => {
+            let mut e = load(&model, &eng, true)?;
+            let ids: Vec<u32> =
+                tokens.split(',').map(|s| s.trim().parse().map_err(|_| format!("bad token id '{s}'"))).collect::<Result<_, _>>()?;
+            let mut seq = e.new_sequence(ids.len()).map_err(|e| e.to_string())?;
+            let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+            let mut write = |l: &[f32]| {
+                let b: Vec<u8> = l.iter().flat_map(|v| v.to_le_bytes()).collect();
+                f.write_all(&b).map_err(|e| e.to_string())
+            };
+            if all {
+                for &t in &ids {
+                    let o = e.forward(&mut [BatchItem { seq: &mut seq, tokens: &[t], logits: true }]).map_err(|e| e.to_string())?;
+                    write(&o[0])?;
+                }
+            } else {
+                let mb = e.max_batch();
+                let mut i = 0;
+                while i < ids.len() {
+                    let j = (i + mb).min(ids.len());
+                    let o = e
+                        .forward(&mut [BatchItem { seq: &mut seq, tokens: &ids[i..j], logits: j == ids.len() }])
+                        .map_err(|e| e.to_string())?;
+                    if j == ids.len() {
+                        write(&o[0])?;
+                    }
+                    i = j;
+                }
+            }
+        }
+        Cmd::Run { model, prompt, max_tokens, temp, seed, stats, eng } => {
+            let mut e = load(&model, &eng, false)?;
+            let ids = e.tokenizer.encode(&prompt, true, true);
+            let mut sampler = Sampler::new(SamplingParams { temperature: temp, seed, ..Default::default() });
+            let mut dec = tubali_tokenizer::StreamDecoder::new(&e.tokenizer, false);
+            let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
+            print!("{prompt}");
+            let st = e
+                .generate(&ids, max_tokens, &mut sampler, &mut |t| {
+                    print!("{}", dec.push(&tok, t));
+                    let _ = std::io::stdout().flush();
+                    true
+                })
+                .map_err(|e| e.to_string())?;
+            println!("{}", dec.finish());
+            eprintln!(
+                "\nprompt {} tokens at {:.1} tok/s, generated {} tokens at {:.2} tok/s",
+                st.prompt_tokens,
+                st.prefill_tps(),
+                st.generated_tokens,
+                st.decode_tps()
+            );
+            if stats {
+                print_stats(&e);
+            }
+        }
+        Cmd::Bench { model, prompt_len, gen, runs, json, eng } => {
+            let mut e = load(&model, &eng, json)?;
+            // A deterministic pseudo-text prompt of ordinary tokens.
+            let n_vocab = e.cfg.n_vocab as u32;
+            let mut x = 12345u32;
+            let prompt: Vec<u32> = (0..prompt_len)
+                .map(|_| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    1000 + (x >> 8) % (n_vocab.saturating_sub(2000)).max(1)
+                })
+                .collect();
+            let mut results = Vec::new();
+            for run in 0..runs {
+                let mut sampler = Sampler::new(SamplingParams::greedy());
+                let mut n = 0;
+                let st = e
+                    .generate_ext(&prompt, gen, &mut sampler, true, &mut |_| {
+                        n += 1;
+                        true
+                    })
+                    .map_err(|e| e.to_string())?;
+                if !json {
+                    eprintln!(
+                        "run {}: prompt {:.1} tok/s, generation {:.2} tok/s ({} tokens)",
+                        run + 1,
+                        st.prefill_tps(),
+                        st.decode_tps(),
+                        st.generated_tokens
+                    );
+                }
+                results.push(st);
+            }
+            let rss = tubali_core::sys::self_rss();
+            let report = serde_json::json!({
+                "model": model.display().to_string(),
+                "arch": e.cfg.arch,
+                "threads": e.threads(),
+                "plan": e.plan,
+                "runs": results,
+                "prefill_tps": results.iter().map(|r| r.prefill_tps()).collect::<Vec<_>>(),
+                "decode_tps": results.iter().map(|r| r.decode_tps()).collect::<Vec<_>>(),
+                "rss_bytes": rss.rss,
+                "peak_rss_bytes": rss.peak,
+                "rss_file_bytes": rss.file,
+                "cache": e.cache_stats(),
+                "engine": e.stats,
+                "process_read_bytes": tubali_core::sys::self_read_bytes(),
+            });
+            if json {
+                println!("{report}");
+            } else {
+                print_stats(&e);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_stats(e: &Engine) {
+    let rss = tubali_core::sys::self_rss();
+    eprintln!(
+        "memory: resident {} (peak {}, of which file-backed {})",
+        fmt_bytes(rss.rss),
+        fmt_bytes(rss.peak),
+        fmt_bytes(rss.file)
+    );
+    if let Some(c) = e.cache_stats() {
+        eprintln!(
+            "expert cache: {}/{} slots filled, hit rate {:.1}%, {} read in {} reads, waited {:.2}s for reads, prefetch {} issued / {} used",
+            c.slots_filled,
+            c.slots_enabled,
+            c.hit_rate * 100.0,
+            fmt_bytes(c.bytes_read),
+            c.reads,
+            c.compute_wait_seconds,
+            c.prefetch_issued,
+            c.prefetch_used
+        );
+    }
+    if e.stats.predicted_needed > 0 {
+        eprintln!(
+            "next-layer predictor: {:.1}% of needed experts were predicted",
+            100.0 * e.stats.predicted_hits as f64 / e.stats.predicted_needed as f64
+        );
+    }
+}

@@ -3,3 +3,5 @@
 /bench/results/raw
 node_modules
 dist
+sdk/typescript/node_modules
+sdk/typescript/dist

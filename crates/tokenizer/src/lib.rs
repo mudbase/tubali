@@ -51,6 +51,7 @@ pub enum Model {
     Spm,
 }
 
+#[derive(Clone)]
 pub struct Tokenizer {
     model: Model,
     pre_name: String,

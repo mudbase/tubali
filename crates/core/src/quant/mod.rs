@@ -165,6 +165,10 @@ impl Act {
     pub fn cols(&self) -> usize {
         self.cols
     }
+    /// Bytes between consecutive rows.
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
     fn reserve(&mut self, kind: ActKind, rows: usize, cols: usize) {
         let stride = (act_row_bytes(kind, cols) + 63) / 64 * 64;
         let need = stride * rows;
@@ -220,6 +224,34 @@ impl Act {
         }
     }
 
+    /// Size the batch for `rows` rows without filling them; fill with [`Act::quantize_row`].
+    pub fn prepare(&mut self, kind: ActKind, rows: usize, cols: usize) {
+        self.reserve(kind, rows, cols);
+    }
+
+    /// Quantize one row in place (after [`Act::prepare`]).
+    pub fn quantize_row(&mut self, r: usize, x: &[f32]) {
+        assert!(r < self.rows && x.len() == self.cols);
+        let kind = self.kind;
+        let o = self.row_mut(r);
+        match kind {
+            ActKind::F32 => {
+                for (i, v) in x.iter().enumerate() {
+                    o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            ActKind::Q8 => quantize_q8(x, o),
+            ActKind::Q8K => scalar::quantize_q8k_act(x, o),
+        }
+    }
+
+    /// Raw pointer to row `r` for writing from parallel tasks (each task owns its rows).
+    pub fn row_mut_ptr(&self, r: usize) -> SyncPtr<u8> {
+        assert!(r < self.rows);
+        // SAFETY: inside the buffer.
+        SyncPtr::new(unsafe { self.buf.as_ptr().add(r * self.stride) as *mut u8 })
+    }
+
     /// Copy selected rows of `other` (already quantized) into this batch.
     pub fn gather(&mut self, other: &Act, which: &[usize]) {
         self.reserve(other.kind, which.len(), other.cols);
@@ -229,6 +261,19 @@ impl Act {
             let from = &other.buf.as_slice()[src * s..src * s + n];
             self.row_mut(r)[..n].copy_from_slice(from);
         }
+    }
+}
+
+/// Quantize `x` into `o` in the given format (used by parallel writers of [`Act`] rows).
+pub fn quantize_into(kind: ActKind, x: &[f32], o: &mut [u8]) {
+    match kind {
+        ActKind::F32 => {
+            for (i, v) in x.iter().enumerate() {
+                o[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        ActKind::Q8 => quantize_q8(x, o),
+        ActKind::Q8K => scalar::quantize_q8k_act(x, o),
     }
 }
 
@@ -267,14 +312,16 @@ impl<'a> QMat<'a> {
     }
 }
 
-/// Compute `out[t*ldo + r] = dot(w[r], act[t])` for rows `r0..r1`, on the calling thread.
-pub fn gemm_rows(w: &QMat, act: &Act, out: SyncPtr<f32>, ldo: usize, r0: usize, r1: usize, dot: DotFn) {
+/// Compute `out[t*ldo + r] = dot(w[r], act[t])` for weight rows `r0..r1` and activation
+/// rows `a0..a1`, on the calling thread.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_rows(w: &QMat, act: &Act, a0: usize, a1: usize, out: SyncPtr<f32>, ldo: usize, r0: usize, r1: usize, dot: DotFn) {
     let rb = w.row_bytes();
     let base = w.data.as_ptr();
     const TT: usize = 8;
-    let mut t0 = 0;
-    while t0 < act.rows {
-        let t1 = (t0 + TT).min(act.rows);
+    let mut t0 = a0;
+    while t0 < a1 {
+        let t1 = (t0 + TT).min(a1);
         for r in r0..r1 {
             // SAFETY: r < rows (checked by callers), data holds rows*rb bytes.
             let wr = unsafe { base.add(r * rb) };
@@ -305,12 +352,13 @@ pub fn gemm(pool: &ThreadPool, w: &QMat, act: &Act, out: &mut [f32], ldo: usize)
     let work = w.rows * w.cols * act.rows;
     let threads = pool.active();
     if work < 1 << 15 || threads == 1 {
-        gemm_rows(w, act, outp, ldo, 0, w.rows, dot);
+        gemm_rows(w, act, 0, act.rows, outp, ldo, 0, w.rows, dot);
         return Ok(());
     }
     // Enough chunks for load balancing, each a few rows at least.
     let chunks = (threads * 4).min((w.rows + 7) / 8).max(1);
-    pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, outp, ldo, a, b, dot));
+    let n = act.rows;
+    pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, 0, n, outp, ldo, a, b, dot));
     Ok(())
 }
 

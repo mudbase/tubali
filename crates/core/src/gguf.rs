@@ -266,6 +266,9 @@ fn parse_file(path: &Path, file_index: usize) -> Result<ParsedFile> {
             }
             shape.push(d);
         }
+        while shape.len() > 1 && shape[shape.len() - 1] == 1 {
+            shape.pop();
+        }
         let tyv = r.u32()?;
         let ty = GgmlType::from_u32(tyv)
             .ok_or_else(|| Error::Unsupported(format!("tensor {name} uses unknown ggml type {tyv}")))?;

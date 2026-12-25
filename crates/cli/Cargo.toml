@@ -1,0 +1,21 @@
+[package]
+name = "tubali"
+description = "Run mixture-of-experts language models on CPU servers within a hard memory budget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tubali"
+path = "src/main.rs"
+
+[dependencies]
+tubali-core = { path = "../core" }
+tubali-tokenizer = { path = "../tokenizer" }
+tubali-engine = { path = "../engine" }
+tubali-serve = { path = "../serve" }
+clap = { version = "4.6", features = ["derive"] }
+serde_json.workspace = true
+serde.workspace = true

@@ -147,15 +147,27 @@ pub struct CgroupMemory {
     pub usage: u64,
 }
 
+/// A value from a cgroup `memory.stat` file.
+fn memory_stat(dir: &Path, key: &str) -> Option<u64> {
+    let s = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    s.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next()? == key).then(|| it.next()?.parse().ok()).flatten()
+    })
+}
+
+/// `usage` leaves out file cache the kernel can drop at once (inactive file pages),
+/// the way `docker stats` and Kubernetes count a container's working set.
 pub fn cgroup_memory() -> Option<CgroupMemory> {
     let read = |p: PathBuf| fs::read_to_string(p).ok().map(|s| s.trim().to_string());
     if let Some(dir) = cgroup_v2_dir() {
         let max = read(dir.join("memory.max"))?;
-        let usage = read(dir.join("memory.current"))?.parse().ok()?;
+        let current: u64 = read(dir.join("memory.current"))?.parse().ok()?;
         if max == "max" {
             return None;
         }
-        return Some(CgroupMemory { limit: max.parse().ok()?, usage });
+        let inactive = memory_stat(&dir, "inactive_file").unwrap_or(0);
+        return Some(CgroupMemory { limit: max.parse().ok()?, usage: current.saturating_sub(inactive) });
     }
     let dir = cgroup_v1_memory_dir()?;
     let limit: u64 = read(dir.join("memory.limit_in_bytes"))?.parse().ok()?;
@@ -163,7 +175,8 @@ pub fn cgroup_memory() -> Option<CgroupMemory> {
     if limit >= 1 << 60 {
         return None;
     }
-    Some(CgroupMemory { limit, usage })
+    let inactive = memory_stat(&dir, "total_inactive_file").or_else(|| memory_stat(&dir, "inactive_file")).unwrap_or(0);
+    Some(CgroupMemory { limit, usage: usage.saturating_sub(inactive) })
 }
 
 /// Memory this process can still take before the machine or its cgroup runs short.
