@@ -12,20 +12,20 @@ Tubali is built by [Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medi
 
 On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, both fed the same random tokens. Full tables, method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
 
-**A 30B-class model in 2 GiB.** A file with Qwen3-30B-A3B's layout (30.5B parameters, 17.3 GiB) generates 1.9 to 2.2 tokens/s inside a 2 GiB memory limit, and 2.3 to 5.1 inside 4 GiB, depending on how evenly tokens spread across experts. llama.cpp's default mode won't load it in either; with repacking off it manages 0.6 tokens/s in 2 GiB and 0.9 to 3.2 in 4 GiB, reading the disk about twice as much.
+**A 30B-class model in 2 GiB.** A file with Qwen3-30B-A3B's layout (30.5B parameters, 17.3 GiB) generates 2.1 to 2.6 tokens/s inside a 2 GiB memory limit, and 3.0 to 5.2 inside 4 GiB, depending on how evenly tokens spread across experts. llama.cpp's default mode won't load it in either; with repacking off it manages 0.6 tokens/s in 2 GiB and 1.0 to 3.5 in 4 GiB, reading 2 to 7 times as much from disk.
 
-**A small model in a fraction of its size.** IBM Granite 3.1 1B-A400M (784 MiB) keeps generating 3.5 tokens/s in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 1.2.
+**A small model in a fraction of its size.** IBM Granite 3.1 1B-A400M (784 MiB) generates 34.5 tokens/s in 600 MiB, close to its 37.6 in memory, and 12.4 in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 18.6 and 2.8. On a disk four times slower, Tubali still leads: 20.0 to 10.9 and 3.7 to 1.1.
 
-**Next to a database.** A 490 MB SQLite database and an engine sharing a 1200 MiB box:
+**Next to a database.** A 490 MB SQLite database and an engine sharing a 1200 MiB box, fast disk, medians of three runs:
 
 | | lookup p50 | p99 | p99.9 | lookups/s | database disk reads | engine speed |
 |---|---|---|---|---|---|---|
-| database alone | 6 µs | 14 µs | 28 µs | 133,500 | 0 MiB | |
-| with llama.cpp (mmap) | 9 µs | 185 µs | 962 µs | 26,000 | 702 MiB | 18.2 tok/s |
-| with llama.cpp (no repack) | 7 µs | 170 µs | 623 µs | 48,100 | 532 MiB | 16.4 tok/s |
-| with Tubali (560 MiB budget) | 6 µs | 15 µs | 30 µs | 132,800 | 0 MiB | 8.9 tok/s |
+| database alone | 6 µs | 18 µs | 28 µs | 134,200 | 0 MiB | |
+| with llama.cpp (mmap) | 10 µs | 185 µs | 404 µs | 23,700 | 681 MiB | 18.6 tok/s |
+| with llama.cpp (no repack) | 7 µs | 156 µs | 286 µs | 49,600 | 510 MiB | 16.8 tok/s |
+| with Tubali (560 MiB budget) | 6 µs | 14 µs | 28 µs | 134,500 | 0 MiB | **20.4 tok/s** |
 
-With llama.cpp the kernel pushes the database's data out of memory to make room for the model: the slowest lookups get 20 to 30 times slower and the database answers a fifth as many. Tubali never goes past its budget and reads experts without the page cache, so the database runs as if alone. The price is generation speed: on this slow disk (0.8 GB/s), Tubali generates about half as fast as llama.cpp does with the database's memory.
+With llama.cpp the kernel pushes the database's data out of memory to make room for the model: the slowest lookups get 10 to 14 times slower and the database answers 18% to 37% as many. Tubali never goes past its budget and reads experts without the page cache, so the database runs as if alone, and Tubali still generates faster. On a slow disk (0.8 GB/s), next to Tubali the database keeps 90% of its throughput, and both engines generate at 15 to 18 tokens/s.
 
 **Correctness.**
 
@@ -33,7 +33,7 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
 
-**With everything in memory** Tubali is on par: Granite reads prompts at 182 tokens/s (llama.cpp 164 by default, 246 with repacking off) and generates at 41 (llama.cpp 40 to 45).
+**With everything in memory** the engines are close: on Granite Tubali reads prompts at 159 to 180 tokens/s (llama.cpp 153 to 164 by default, 251 to 257 with repacking off) and generates at 37 (llama.cpp 34 to 44).
 
 ## Quick start
 
@@ -116,7 +116,7 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 
 - **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status`.
 - **Expert cache.** A fixed number of slots in one anonymous memory region. Experts are read with `O_DIRECT` (no page cache) by a pool of reader threads with low I/O priority, optional rate limits, and LRU, LFU or CRF eviction. Computation starts on each expert as soon as it arrives.
-- **Prefetching.** After a layer's experts are in place, the router of the next layer is applied to the current hidden state to guess which experts come next, and those are read while the current layer computes.
+- **Reading ahead.** The routers of the next 3 layers, applied to the current hidden state, guess which experts come next. The engine learns while it runs how often each guess turns out right, and reads ahead only experts likely to be needed, so wrong guesses don't waste the disk or push out experts in use. An expert's three matrices are read in parallel, and a few reader threads are kept for reads compute is waiting on.
 - **Adaptive mode.** A governor watches available memory and the kernel's pressure-stall information. Under memory pressure it gives expert slots back; under I/O pressure it slows prefetching.
 - **Kernels.** AVX2 and AVX-512 versions of ggml's quantized dot products (Q4_0 to Q8_0, Q2_K to Q6_K, F16, BF16, F32), with tiled versions for batches. Scalar versions run anywhere.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.
