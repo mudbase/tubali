@@ -35,11 +35,30 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 
 **With everything in memory** the engines are close: on Granite Tubali reads prompts at 159 to 180 tokens/s (llama.cpp 153 to 164 by default, 251 to 257 with repacking off) and generates at 37 (llama.cpp 34 to 44).
 
+## Try it on your server
+
+One command downloads Tubali and a small model (0.8 GB), then measures this machine: disk speed, generation speed with the model in memory and with less memory, with fewer cores, and with 1, 4 and 16 requests at once. It takes a few minutes, installs nothing outside `./tubali-bench` and sends nothing anywhere.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh | bash -s -- --model qwen3-30b   # 18.6 GB
+```
+
+## Install
+
+Linux on x86-64 (Ubuntu 20.04, Debian 11 or newer). One binary for every Intel or AMD CPU; it uses AVX2 or AVX-512 when the CPU has them.
+
+```sh
+curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz | tar xz
+./tubali/tubali --help
+```
+
+Or build it with a recent stable Rust: `cargo build --release`.
+
 ## Quick start
 
 ```sh
-cargo build --release
-T=./target/release/tubali
+T=./tubali/tubali    # or ./target/release/tubali
 
 $T info model.gguf --budget 1G             # will it fit, and how
 $T run model.gguf -p "Hello" --budget 1G   # generate text within 1 GiB

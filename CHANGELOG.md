@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (25 December 2026)
 
 First public version.
 
@@ -12,6 +12,8 @@ First public version.
 - An expert's three matrices are read in parallel; 3 reader threads take only reads compute is waiting for; a queued read ahead moves to the front when compute needs it; experts read ahead during the current token are evicted last
 - CRF eviction (use count with a 128-token half-life) is the default: on Granite it reads 11% fewer experts than LRU
 - `tools/dread.c` measures a disk's random direct-read speed
+- Prebuilt Linux x86-64 binary on each GitHub release (built on Debian 11, so it runs on glibc 2.31 or newer)
+- `bench/quick.sh`: one command that downloads Tubali and a model and measures a server (disk, memory, cores, requests at once)
 - Routing statistics in `tubali bench` (experts used per layer, share of the busiest tenth); `--feed random` (the default) feeds random tokens like llama-bench
 - Tokenizer matching llama.cpp on its reference vocabularies; Jinja chat templates from the model file
 - TypeScript SDK

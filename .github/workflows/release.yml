@@ -1,0 +1,85 @@
+name: release
+# Builds a Linux x86-64 binary and attaches it to a GitHub release.
+# Runs when a version tag (v0.1.0, ...) is pushed, or by hand for an existing tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, for example v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    # Debian 11 has glibc 2.31, so the binary runs on Ubuntu 20.04, Debian 11 and anything newer.
+    container: debian:bullseye
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev git
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install Rust
+        run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - name: Build
+        # No target-cpu flags: the kernels pick AVX2 or AVX-512 at run time, so one binary
+        # runs on any x86-64 CPU and uses what it has.
+        run: . "$HOME/.cargo/env" && cargo build --release --locked -p tubali
+      - name: Package
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          mkdir -p dist/tubali
+          cp target/release/tubali dist/tubali/
+          strip dist/tubali/tubali
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md dist/tubali/
+          echo "$TAG" > dist/tubali/VERSION
+          ./dist/tubali/tubali --version
+          tar -C dist -czf dist/tubali-x86_64-linux.tar.gz tubali
+          cd dist && sha256sum tubali-x86_64-linux.tar.gz > tubali-x86_64-linux.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubali-x86_64-linux
+          path: |
+            dist/tubali-x86_64-linux.tar.gz
+            dist/tubali-x86_64-linux.tar.gz.sha256
+
+  publish:
+    needs: build-linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tubali-x86_64-linux
+          path: dist
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cat > notes.md <<'EOF'
+          Linux x86-64 build (glibc 2.31 or newer: Ubuntu 20.04+, Debian 11+). It uses AVX2 or AVX-512 when the CPU has them.
+
+          Try it on a server, with a small test model:
+
+              curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh | bash
+
+          Or install it:
+
+              curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz | tar xz
+              ./tubali/tubali --help
+
+          See CHANGELOG.md for what changed.
+          EOF
+          sed -i 's/^          //' notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Tubali $TAG" --notes-file notes.md
+          fi
