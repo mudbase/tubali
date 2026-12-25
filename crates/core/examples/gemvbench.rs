@@ -8,7 +8,7 @@ use tubali_core::quant::{self, act_kind, Act, QMat};
 fn main() {
     let cols: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1024);
     let mrows: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(512);
-    let total_bytes = 512usize << 20;
+    let total_bytes: usize = std::env::var("GB_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize << 20);
     let mut seed = 1u64;
     let mut rnd = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -34,14 +34,18 @@ fn main() {
         for th in [1usize, 2] {
             let pool = tubali_core::pool::ThreadPool::new(th);
             // warm up, then time two passes over all matrices
+            // passes over all matrices per trial: enough for ~50 ms
+            let passes = ((50usize << 20) / (nmat * mbytes)).max(1);
             let mut best = f64::MAX;
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let t = Instant::now();
-                for m in 0..nmat {
-                    let q = QMat { ty, rows: mrows, cols, data: &w[m * mbytes..(m + 1) * mbytes] };
-                    quant::gemm(&pool, &q, &act, &mut out, mrows).unwrap();
+                for _ in 0..passes {
+                    for m in 0..nmat {
+                        let q = QMat { ty, rows: mrows, cols, data: &w[m * mbytes..(m + 1) * mbytes] };
+                        quant::gemm(&pool, &q, &act, &mut out, mrows).unwrap();
+                    }
                 }
-                best = best.min(t.elapsed().as_secs_f64());
+                best = best.min(t.elapsed().as_secs_f64() / passes as f64);
             }
             let rows = (nmat * mrows) as f64;
             println!(
