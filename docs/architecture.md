@@ -27,10 +27,19 @@ Loading reads the file with buffered I/O and drops what it read from the page ca
 ## Expert cache
 
 - One anonymous memory region of `slots × slot_bytes`. A slot holds one expert of one layer: its gate, up and down matrices, each aligned to 4 KiB for direct I/O.
-- Reader threads (8 by default, low I/O priority) read experts with `O_DIRECT`. Filesystems without direct I/O fall back to buffered reads followed by `POSIX_FADV_DONTNEED`. Optional token buckets cap all reads (`io_rate`) or prefetch reads alone (`prefetch_rate`).
-- Eviction: LRU, LFU or CRF (frequency with exponential decay).
+- Reader threads (8 by default, low I/O priority) read experts with `O_DIRECT`. An expert's three matrices are read in parallel by different threads, and 3 threads take only reads that compute is waiting for, so a miss never queues behind reads ahead. Filesystems without direct I/O fall back to buffered reads followed by `POSIX_FADV_DONTNEED`. Optional token buckets cap all reads (`io_rate`) or prefetch reads alone (`prefetch_rate`).
+- Eviction: CRF by default (a use count that fades with a half-life of 128 tokens), or LRU or LFU. A layer's experts are used once per token in a fixed cycle, which suits frequency better than recency: on Granite at 560 MiB, CRF reads 11% fewer experts than LRU.
 - A layer pins the slots it uses. It computes in waves: as each expert lands, its tokens run through it. Expert outputs are combined in a fixed order, so streaming gives bit-identical results to holding everything in memory, whatever order the reads finish in.
-- **Prefetching.** Once a layer holds its slots, the next layer's router is applied to the current hidden state (normalized with the next layer's norm weights). The experts it ranks highest are read while the current layer computes. On Granite 3.1 1B-A400M this predicts 96% of the experts each layer turns out to need. Slots holding prefetched experts not yet used are capped at half the cache, so prefetching cannot starve the reads the current layer is waiting for.
+
+### Reading ahead
+
+At each layer, the routers of the next 3 layers are applied to the current hidden state (normalized with each layer's own norm weights). That ranks the experts those layers will probably choose. The top of the ranking is reliable and the rest is not: on Granite 3.1 1B-A400M, the expert ranked first one layer ahead is chosen 99% of the time, the ninth 30%; three layers ahead, the first four are chosen about 90% of the time.
+
+Reading the whole ranking ahead costs more than it saves. Each wrong guess is a wasted read, and it evicts an expert that may be needed. An earlier version read the top 10 one layer ahead: on Granite at 560 MiB on a slow disk it read three times as many experts as no prefetching did, and generated half as fast.
+
+So the engine learns, while it runs, how often the expert at each rank and distance is then really chosen, counting only experts that were not in memory when predicted (those are what a read ahead acts on, and they are the rarer, harder to predict experts). It reads ahead an expert when that chance is at least 0.8; for a batch of tokens, the chance that any of them wants it. Counting starts once the cache is full, because while it fills, popular, easy to predict experts are not in memory yet. A prefetch made during the current token is the last thing evicted; an unused one from an earlier token, the first. Slots holding prefetched experts not yet used are capped at half the cache.
+
+`tubali bench --json` reports what the predictor learned (`predictor.chance_by_rank`) and how many prefetches each distance made and how many were used (`cache.prefetch_by_distance`).
 
 ## Governor
 

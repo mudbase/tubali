@@ -4,6 +4,7 @@ use crate::config::{Config, Gating, QkNorm, RopeStyle};
 use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
 use crate::governor::{Governor, GovernorOptions};
 use crate::kv::{axpy_f16, dot_f16, KvCache};
+use crate::predict::{Predictor, PredictorSummary};
 use crate::sampler::Sampler;
 use crate::weights::{self, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
 use crate::{fmt_bytes, Error, Result};
@@ -33,10 +34,16 @@ pub struct EngineOptions {
     /// Largest number of tokens one forward call may take.
     pub max_batch: usize,
     pub io_threads: usize,
+    /// Reader threads kept for reads compute is waiting for.
+    pub demand_threads: usize,
     pub direct_io: bool,
     pub policy: Policy,
     pub io_priority: IoPriority,
     pub prefetch: bool,
+    /// Layers ahead to predict and read experts for.
+    pub prefetch_depth: usize,
+    /// Read an expert ahead when the learned chance that it is needed is at least this.
+    pub prefetch_threshold: f32,
     pub prefetch_inflight: usize,
     pub prefetch_rate: u64,
     pub io_rate: u64,
@@ -58,10 +65,13 @@ impl Default for EngineOptions {
             kv_tokens: 4096,
             max_batch: 256,
             io_threads: 8,
+            demand_threads: 3,
             direct_io: true,
-            policy: Policy::Lru,
+            policy: Policy::Crf,
             io_priority: IoPriority::Low,
             prefetch: true,
+            prefetch_depth: 3,
+            prefetch_threshold: 0.8,
             prefetch_inflight: 16,
             prefetch_rate: 0,
             io_rate: 0,
@@ -319,6 +329,7 @@ pub struct Engine {
     kv_limit: u64,
     /// Experts predicted for each layer during the current forward call.
     predicted: Vec<Vec<usize>>,
+    predictor: Option<Predictor>,
 }
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> f32 {
@@ -344,13 +355,6 @@ fn silu(x: f32) -> f32 {
 }
 
 /// Indices of the `k` largest values, largest first (ties: lower index first).
-/// Experts the predictor asks for per token (experiment knob: TUBALI_PREDICT_WIDTH, as an offset from k).
-fn predict_width(k: usize) -> usize {
-    static W: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    let off = *W.get_or_init(|| std::env::var("TUBALI_PREDICT_EXTRA").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
-    (k as i64 + off).max(1) as usize
-}
-
 fn top_k(v: &[f32], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
@@ -516,6 +520,7 @@ impl Engine {
                 &CacheOptions {
                     slots: plan.slots,
                     io_threads: opts.io_threads,
+                    demand_threads: opts.demand_threads,
                     direct_io: opts.direct_io,
                     policy: opts.policy,
                     io_priority: opts.io_priority,
@@ -566,6 +571,9 @@ impl Engine {
         let n_layer = cfg.n_layer;
         let mut opts = opts;
         opts.max_batch = max_batch;
+        let predictor = (cache.is_some() && opts.prefetch).then(|| {
+            Predictor::new(n_layer, cfg.n_expert_used.max(1), opts.prefetch_depth.max(1), opts.prefetch_threshold)
+        });
         Ok(Engine {
             tokenizer,
             plan,
@@ -582,6 +590,7 @@ impl Engine {
             kv_used: Arc::new(AtomicU64::new(0)),
             kv_limit: kv_bytes,
             predicted: vec![Vec::new(); n_layer],
+            predictor,
             opts,
             cfg,
         })
@@ -590,6 +599,12 @@ impl Engine {
     /// How spread out expert choices have been: experts used per layer, and the share of
     /// choices that went to the most-used tenth of each layer's experts. Concentrated
     /// routing caches well; spread-out routing needs more memory or more disk reads.
+    /// What the expert predictor has learned: the chance that the expert it ranks at each
+    /// position is needed, for each distance ahead. `None` when it is not running.
+    pub fn predictor_summary(&self) -> Option<PredictorSummary> {
+        self.predictor.as_ref().map(|p| p.summary())
+    }
+
     pub fn routing_summary(&self) -> Option<RoutingSummary> {
         let ne = self.cfg.n_expert;
         if self.routes.is_empty() || ne == 0 {
@@ -723,7 +738,7 @@ impl Engine {
     }
 
     fn forward_inner(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
-        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, routes, .. } = self;
+        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, routes, predictor, .. } = self;
         if let Some(p) = prof.as_mut() {
             p.t = Instant::now();
         }
@@ -777,6 +792,10 @@ impl Engine {
         for p in predicted.iter_mut() {
             p.clear();
         }
+        if let Some(pr) = predictor.as_mut() {
+            pr.begin();
+        }
+
         lap!(0);
 
         for l in 0..cfg.n_layer {
@@ -946,10 +965,21 @@ impl Engine {
                         stats.predicted_needed += needed.len() as u64;
                         stats.predicted_hits += needed.iter().filter(|e| predicted[l].contains(e)).count() as u64;
                     }
-                    // prefetch the experts the next layer will probably want
-                    if prefetch && l + 1 < cfg.n_layer {
-                        if let Ffn::Moe { router: nr, .. } = &w.layers[l + 1].ffn {
-                            let nw = &w.layers[l + 1].ffn_norm;
+                    // Experts coming layers will probably want: each coming layer's router applied
+                    // to the current hidden state. Read ahead the ones likely enough to be needed.
+                    let mut ahead: Vec<(usize, Vec<usize>)> = Vec::new();
+                    if let (true, Some(pr)) = (prefetch, predictor.as_mut()) {
+                        let learn = cache.as_ref().is_some_and(|c| c.is_full());
+                        pr.score(l, k, &sel, learn);
+                        // a long prompt wants nearly every expert anyway: look one layer ahead
+                        let depth = if t > 32 { 1 } else { pr.depth };
+                        for dist in 1..=depth {
+                            let tl = l + dist;
+                            if tl >= cfg.n_layer {
+                                break;
+                            }
+                            let Ffn::Moe { router: nr, .. } = &w.layers[tl].ffn else { continue };
+                            let nw = &w.layers[tl].ffn_norm;
                             let mut xp = vec![0f32; t * d];
                             for r in 0..t {
                                 let inv = s.inv[r];
@@ -959,17 +989,31 @@ impl Engine {
                             }
                             let mut lg = vec![0f32; t * ne];
                             project(pool, nr, &xp, t, d, &mut s.c, &mut lg, ne)?;
-                            let mut votes = vec![0f32; ne];
+                            // Chance that no token in the batch wants each expert, for experts not
+                            // in memory (the only ones a read ahead is for).
+                            let cached = cache.as_ref().map(|c| c.cached_mask(tl)).unwrap_or_default();
+                            let mut unwanted = vec![1f32; ne];
+                            let mut items = Vec::with_capacity(pr.width);
                             for r in 0..t {
+                                items.clear();
                                 for (rank, e) in
-                                    top_k(&lg[r * ne..(r + 1) * ne], predict_width(k).min(ne)).into_iter().enumerate()
+                                    top_k(&lg[r * ne..(r + 1) * ne], pr.width.min(ne)).into_iter().enumerate()
                                 {
-                                    votes[e] += 1.0 + 1.0 / (rank as f32 + 1.0);
+                                    if !cached.get(e).copied().unwrap_or(false) {
+                                        unwanted[e] *= 1.0 - pr.chance(dist, rank);
+                                        items.push((rank, e));
+                                    }
                                 }
+                                pr.record(tl, r, dist, &items);
                             }
-                            let mut want: Vec<usize> = (0..ne).filter(|&e| votes[e] > 0.0).collect();
-                            want.sort_by(|&a, &b| votes[b].partial_cmp(&votes[a]).unwrap_or(std::cmp::Ordering::Equal));
-                            predicted[l + 1] = want;
+                            let mut want: Vec<(usize, f32)> =
+                                (0..ne).map(|e| (e, 1.0 - unwanted[e])).filter(|&(_, p)| p >= pr.threshold).collect();
+                            want.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                            let want: Vec<usize> = want.into_iter().map(|w| w.0).collect();
+                            if dist == 1 {
+                                predicted[tl] = want.clone();
+                            }
+                            ahead.push((tl, want));
                         }
                     }
                     lap!(6);
@@ -1015,8 +1059,6 @@ impl Engine {
                             pending.reverse(); // pop from the back in ascending order
                             let mut held: Vec<(usize, u32)> = Vec::new();
                             let mut prefetched = false;
-                            let next =
-                                if prefetch && l + 1 < cfg.n_layer { predicted[l + 1].clone() } else { Vec::new() };
                             let r = (|| -> Result<()> {
                                 let mut stalled = Instant::now();
                                 while !pending.is_empty() || !held.is_empty() {
@@ -1029,12 +1071,14 @@ impl Engine {
                                             None => break,
                                         }
                                     }
-                                    // Once this layer has its slots, read ahead for the next one
-                                    // while this layer computes.
+                                    // Once this layer has its slots, read ahead for coming layers,
+                                    // nearest first, while this layer computes.
                                     if !prefetched {
                                         prefetched = true;
-                                        if !next.is_empty() {
-                                            c.prefetch(l + 1, &next);
+                                        for (tl, want) in &ahead {
+                                            if !want.is_empty() {
+                                                c.prefetch(*tl, want, tl - l);
+                                            }
                                         }
                                     }
                                     if held.is_empty() {

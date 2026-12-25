@@ -152,14 +152,24 @@ struct EngineArgs {
     batch: usize,
     #[arg(long, default_value_t = 8)]
     io_threads: usize,
+    /// Reader threads kept for reads compute is waiting for.
+    #[arg(long, default_value_t = 3)]
+    demand_threads: usize,
     /// Read experts through the page cache instead of with direct I/O.
     #[arg(long)]
     no_direct_io: bool,
-    /// lru, lfu or crf.
-    #[arg(long, default_value = "lru")]
+    /// Expert eviction: crf (use count that fades), lru or lfu.
+    #[arg(long, default_value = "crf")]
     policy: String,
     #[arg(long)]
     no_prefetch: bool,
+    /// Layers ahead to read experts for.
+    #[arg(long, default_value_t = 3)]
+    prefetch_depth: usize,
+    /// Read an expert ahead when the learned chance it is needed is at least this (0 to 1).
+    #[arg(long, default_value_t = 0.8)]
+    prefetch_threshold: f32,
+    /// Most experts being read ahead at once.
     #[arg(long, default_value_t = 16)]
     prefetch_inflight: usize,
     /// Cap on prefetch reads, bytes per second (e.g. 200M).
@@ -212,10 +222,13 @@ impl EngineArgs {
             kv_tokens: self.ctx,
             max_batch: self.batch,
             io_threads: self.io_threads,
+            demand_threads: self.demand_threads,
             direct_io: !self.no_direct_io,
             policy,
             io_priority,
             prefetch: !self.no_prefetch,
+            prefetch_depth: self.prefetch_depth.max(1),
+            prefetch_threshold: self.prefetch_threshold.clamp(0.0, 1.0),
             prefetch_inflight: self.prefetch_inflight,
             prefetch_rate: self.prefetch_rate.unwrap_or(0),
             io_rate: self.io_rate.unwrap_or(0),
@@ -480,6 +493,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 "rss_file_bytes": rss.file,
                 "profile": e.profile(),
                 "routing": e.routing_summary(),
+                "predictor": e.predictor_summary(),
                 "cache": e.cache_stats(),
                 "engine": e.stats,
                 "process_read_bytes": tubali_core::sys::self_read_bytes(),

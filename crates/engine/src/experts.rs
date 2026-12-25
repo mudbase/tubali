@@ -5,8 +5,11 @@
 //! * Reads bypass the page cache (O_DIRECT), so streaming a model does not push
 //!   other programs' files (a database, say) out of memory.
 //! * Reads run on their own threads at low I/O priority, optionally rate limited,
-//!   while compute keeps going on experts that are already in memory.
-//! * Prefetch reads experts a predictor expects the next layer to want.
+//!   while compute keeps going on experts that are already in memory. An expert's
+//!   three matrices are read in parallel, and a few threads take only reads that
+//!   compute is waiting for.
+//! * Prefetch reads experts a predictor expects coming layers to want. A queued
+//!   prefetch that compute starts waiting for moves to the front of the queue.
 //! * The number of usable slots can shrink and grow while running, which is how
 //!   the engine gives memory back when the machine comes under pressure.
 
@@ -50,6 +53,8 @@ impl std::str::FromStr for Policy {
 pub struct CacheOptions {
     pub slots: usize,
     pub io_threads: usize,
+    /// Reader threads that only take reads compute is waiting for.
+    pub demand_threads: usize,
     pub direct_io: bool,
     pub policy: Policy,
     pub io_priority: IoPriority,
@@ -83,7 +88,19 @@ struct Slot {
     prefetched: bool,
     enabled: bool,
     disable_pending: bool,
+    /// Parts of the expert still being read.
+    parts_left: u8,
+    part_failed: bool,
+    /// The read in flight was started by prefetch.
+    prefetch_read: bool,
+    /// How many layers ahead the prefetch that loaded this slot looked.
+    prefetch_dist: u8,
 }
+
+/// Prefetch counts are kept per distance ahead, up to this.
+pub const MAX_DIST: usize = 8;
+
+const PARTS: u8 = 3;
 
 struct State {
     map: Vec<u32>,
@@ -102,6 +119,7 @@ struct State {
 struct Job {
     slot: u32,
     key: u32,
+    part: u8,
     demand: bool,
 }
 
@@ -124,6 +142,10 @@ pub struct Counters {
     pub prefetch_dropped: AtomicU64,
     pub bytes_read: AtomicU64,
     pub reads: AtomicU64,
+    pub part_reads: AtomicU64,
+    pub promoted: AtomicU64,
+    pub prefetch_issued_by_dist: [AtomicU64; MAX_DIST],
+    pub prefetch_used_by_dist: [AtomicU64; MAX_DIST],
     pub read_ns: AtomicU64,
     pub wait_ns: AtomicU64,
     pub throttle_ns: AtomicU64,
@@ -148,6 +170,11 @@ pub struct CacheStats {
     pub prefetch_dropped: u64,
     pub bytes_read: u64,
     pub reads: u64,
+    pub part_reads: u64,
+    /// Prefetches moved to the front of the queue because compute needed them.
+    pub promoted: u64,
+    /// Prefetches started and used, by how many layers ahead they looked (index 0 = 1 layer).
+    pub prefetch_by_distance: Vec<(u64, u64)>,
     pub read_seconds: f64,
     pub compute_wait_seconds: f64,
     pub throttle_seconds: f64,
@@ -267,6 +294,10 @@ impl ExpertCache {
             prefetched: false,
             enabled: true,
             disable_pending: false,
+            parts_left: 0,
+            part_failed: false,
+            prefetch_read: false,
+            prefetch_dist: 0,
         };
         let st = State {
             map: vec![NONE; n_layer * n_expert],
@@ -300,9 +331,12 @@ impl ExpertCache {
             stopped: AtomicBool::new(false),
         });
         let mut threads = Vec::new();
-        for i in 0..opts.io_threads.max(1) {
+        let n_threads = opts.io_threads.max(1);
+        let demand_only = opts.demand_threads.min(n_threads - 1);
+        for i in 0..n_threads {
             let inn = inner.clone();
             let prio = opts.io_priority;
+            let only_demand = i < demand_only;
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("tubali-io{i}"))
@@ -310,7 +344,7 @@ impl ExpertCache {
                         if prio != IoPriority::Normal {
                             let _ = tubali_core::sys::set_thread_io_priority(prio);
                         }
-                        reader_loop(&inn)
+                        reader_loop(&inn, only_demand)
                     })
                     .map_err(Error::Io)?,
             );
@@ -362,19 +396,30 @@ impl ExpertCache {
         }
     }
 
-    /// Pick a slot to reuse. Demand loads may evict anything unpinned and loaded;
-    /// prefetches only evict experts not used during the current token.
+    /// Pick a slot to reuse. An unused prefetch from an earlier token goes first; a
+    /// prefetch made during this token goes last (a coming layer probably wants it, and
+    /// its use count is still zero, so the policy alone would pick it first). Demand loads
+    /// may evict anything unpinned and loaded; prefetches never evict experts used during
+    /// this token or other fresh prefetches.
     fn victim(inner: &Inner, st: &State, demand: bool) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (i, s) in st.slots.iter().enumerate() {
             if !s.enabled || s.disable_pending || s.pins > 0 || !matches!(s.status, Status::Ready | Status::Failed) {
                 continue;
             }
-            if !demand && (s.last_use > st.token_start_clock || s.prefetched) {
+            let this_token = s.last_use > st.token_start_clock;
+            let stale_prefetch = s.prefetched && !this_token;
+            let fresh_prefetch = s.prefetched && this_token;
+            if !demand && this_token {
                 continue;
             }
-            // An unused prefetch older than this token is the first thing to go.
-            let sc = if s.prefetched && s.last_use <= st.token_start_clock { -1.0 } else { Self::score(inner, st, s) };
+            let sc = if stale_prefetch {
+                -1.0
+            } else if fresh_prefetch {
+                f64::MAX
+            } else {
+                Self::score(inner, st, s)
+            };
             if best.map_or(true, |(_, b)| sc < b) {
                 best = Some((i, sc));
             }
@@ -405,15 +450,50 @@ impl ExpertCache {
         Some(v)
     }
 
-    fn submit(&self, job: Job) {
+    /// Queue the reads of one expert's parts.
+    fn submit(&self, slot: u32, key: u32, demand: bool) {
         let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if job.demand {
-            q.demand.push_back(job);
-        } else {
-            q.prefetch.push_back(job);
+        for part in 0..PARTS {
+            let job = Job { slot, key, part, demand };
+            if demand {
+                q.demand.push_back(job);
+            } else {
+                q.prefetch.push_back(job);
+            }
         }
         drop(q);
-        self.inner.queue_cv.notify_one();
+        self.inner.queue_cv.notify_all();
+    }
+
+    /// Move queued prefetch reads of `slot` to the front: compute is waiting for them.
+    fn promote(&self, slot: u32) {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut moved = Vec::new();
+        q.prefetch.retain(|j| {
+            if j.slot == slot {
+                moved.push(*j);
+                false
+            } else {
+                true
+            }
+        });
+        if moved.is_empty() {
+            return;
+        }
+        for mut j in moved.into_iter().rev() {
+            j.demand = true;
+            q.demand.push_front(j);
+        }
+        drop(q);
+        self.inner.counters.promoted.fetch_add(1, Ordering::Relaxed);
+        self.inner.queue_cv.notify_all();
+    }
+
+    fn start_read(slot: &mut Slot, prefetch: bool) {
+        slot.status = Status::Loading;
+        slot.parts_left = PARTS;
+        slot.part_failed = false;
+        slot.prefetch_read = prefetch;
     }
 
     /// Pin expert `e` of `layer`, starting a read if it is not in memory.
@@ -434,17 +514,23 @@ impl ExpertCache {
             if slot.prefetched {
                 slot.prefetched = false;
                 inner.counters.prefetch_used.fetch_add(1, Ordering::Relaxed);
+                let d = (slot.prefetch_dist as usize).clamp(1, MAX_DIST) - 1;
+                inner.counters.prefetch_used_by_dist[d].fetch_add(1, Ordering::Relaxed);
             }
             if slot.status == Status::Loading {
                 inner.counters.inflight_hits.fetch_add(1, Ordering::Relaxed);
+                if slot.prefetch_read {
+                    drop(st);
+                    self.promote(cur);
+                }
+            } else if slot.status == Status::Failed {
+                // retry a failed read
+                inner.counters.misses.fetch_add(1, Ordering::Relaxed);
+                Self::start_read(slot, false);
+                drop(st);
+                self.submit(cur, key, true);
             } else {
                 inner.counters.hits.fetch_add(1, Ordering::Relaxed);
-            }
-            if slot.status == Status::Failed {
-                // retry a failed read
-                slot.status = Status::Loading;
-                drop(st);
-                self.submit(Job { slot: cur, key, demand: true });
             }
             return Some(cur);
         }
@@ -454,7 +540,7 @@ impl ExpertCache {
         {
             let slot = &mut st.slots[s];
             slot.key = key;
-            slot.status = Status::Loading;
+            Self::start_read(slot, false);
             slot.pins = 1;
             slot.prefetched = false;
             slot.uses = 0;
@@ -462,16 +548,19 @@ impl ExpertCache {
         }
         Self::touch(inner, &mut st, s);
         drop(st);
-        self.submit(Job { slot: s as u32, key, demand: true });
+        self.submit(s as u32, key, true);
         Some(s as u32)
     }
 
-    /// Start reading experts that are likely to be needed soon, if there is room.
-    pub fn prefetch(&self, layer: usize, experts: &[usize]) {
+    /// Start reading experts of `layer` that are likely to be needed soon, if there is room.
+    /// `dist`: how many layers ahead of the current one `layer` is (for statistics).
+    /// Returns the experts it started reading.
+    pub fn prefetch(&self, layer: usize, experts: &[usize], dist: usize) -> Vec<usize> {
         let inner = &*self.inner;
         if inner.prefetch_inflight_max == 0 || layer >= inner.layouts.len() || inner.layouts[layer].is_none() {
-            return;
+            return Vec::new();
         }
+        let mut started = Vec::new();
         let mut jobs = Vec::new();
         {
             let mut st = self.lock();
@@ -492,20 +581,24 @@ impl ExpertCache {
                 let token = st.token;
                 let slot = &mut st.slots[s];
                 slot.key = key;
-                slot.status = Status::Loading;
+                Self::start_read(slot, true);
                 slot.pins = 0;
                 slot.prefetched = true;
+                slot.prefetch_dist = dist.clamp(1, MAX_DIST) as u8;
                 slot.uses = 0;
                 slot.crf = 0.0;
                 slot.crf_time = token;
                 slot.last_use = clock;
                 inner.counters.prefetch_issued.fetch_add(1, Ordering::Relaxed);
-                jobs.push(Job { slot: s as u32, key, demand: false });
+                inner.counters.prefetch_issued_by_dist[dist.clamp(1, MAX_DIST) - 1].fetch_add(1, Ordering::Relaxed);
+                jobs.push((s as u32, key));
+                started.push(e);
             }
         }
-        for j in jobs {
-            self.submit(j);
+        for (slot, key) in jobs {
+            self.submit(slot, key, false);
         }
+        started
     }
 
     /// Wait (up to `timeout`) until some in-flight read finishes, so a slot may become free.
@@ -648,6 +741,19 @@ impl ExpertCache {
         (self.inner.prefetch_limiter.rate.load(Ordering::Relaxed), self.inner.io_limiter.rate.load(Ordering::Relaxed))
     }
 
+    /// Whether every usable slot holds an expert (or is being read into).
+    pub fn is_full(&self) -> bool {
+        let st = self.lock();
+        !st.free.iter().any(|&s| st.slots[s as usize].enabled && st.slots[s as usize].status == Status::Empty)
+    }
+
+    /// For each expert of `layer`: whether it is in memory or being read.
+    pub fn cached_mask(&self, layer: usize) -> Vec<bool> {
+        let st = self.lock();
+        let n = self.inner.n_expert;
+        st.map[layer * n..(layer + 1) * n].iter().map(|&s| s != NONE).collect()
+    }
+
     /// Experts of `layer` currently in memory (ready).
     pub fn resident(&self, layer: usize) -> Vec<usize> {
         let st = self.lock();
@@ -687,6 +793,20 @@ impl ExpertCache {
             prefetch_dropped: c.prefetch_dropped.load(Ordering::Relaxed),
             bytes_read: c.bytes_read.load(Ordering::Relaxed),
             reads: c.reads.load(Ordering::Relaxed),
+            part_reads: c.part_reads.load(Ordering::Relaxed),
+            promoted: c.promoted.load(Ordering::Relaxed),
+            prefetch_by_distance: {
+                let v: Vec<(u64, u64)> = (0..MAX_DIST)
+                    .map(|d| {
+                        (
+                            c.prefetch_issued_by_dist[d].load(Ordering::Relaxed),
+                            c.prefetch_used_by_dist[d].load(Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
+                let n = v.iter().rposition(|x| x.0 > 0).map_or(0, |i| i + 1);
+                v[..n].to_vec()
+            },
             read_seconds: c.read_ns.load(Ordering::Relaxed) as f64 / 1e9,
             compute_wait_seconds: c.wait_ns.load(Ordering::Relaxed) as f64 / 1e9,
             throttle_seconds: c.throttle_ns.load(Ordering::Relaxed) as f64 / 1e9,
@@ -695,30 +815,29 @@ impl ExpertCache {
     }
 }
 
-fn read_expert(inner: &Inner, job: Job) -> std::io::Result<u64> {
+fn read_part(inner: &Inner, job: Job) -> std::io::Result<u64> {
     let key = job.key as usize;
     let layer = key / inner.n_expert;
     let e = key % inner.n_expert;
     let lay = inner.layouts[layer].as_ref().expect("layer has experts");
+    let i = job.part as usize;
+    let p = lay.parts()[i];
     let base = job.slot as usize * inner.slot_bytes;
-    let mut total = 0u64;
-    for (i, p) in lay.parts().iter().enumerate() {
-        let off = p.offset_of(e);
-        let start = off / DIRECT_ALIGN as u64 * DIRECT_ALIGN as u64;
-        let end = align_up((off + p.bytes as u64) as usize, DIRECT_ALIGN) as u64;
-        let len = (end - start) as usize;
-        // SAFETY: this slot is Loading, so only this thread writes it; the region part holds `len` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(inner.region.as_ptr().add(base + inner.part_off[i]), len) };
-        let n = inner.files[p.file].read_at(dst, start)?;
-        if (n as u64) < off + p.bytes as u64 - start {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "model file is shorter than expected"));
-        }
-        total += n as u64;
+    let off = p.offset_of(e);
+    let start = off / DIRECT_ALIGN as u64 * DIRECT_ALIGN as u64;
+    let end = align_up((off + p.bytes as u64) as usize, DIRECT_ALIGN) as u64;
+    let len = (end - start) as usize;
+    // SAFETY: this slot is Loading, so only the reader of this part writes this range of it;
+    // the region part holds `len` bytes (sized in slot_bytes_for).
+    let dst = unsafe { std::slice::from_raw_parts_mut(inner.region.as_ptr().add(base + inner.part_off[i]), len) };
+    let n = inner.files[p.file].read_at(dst, start)?;
+    if (n as u64) < off + p.bytes as u64 - start {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "model file is shorter than expected"));
     }
-    Ok(total)
+    Ok(n as u64)
 }
 
-fn reader_loop(inner: &Inner) {
+fn reader_loop(inner: &Inner, only_demand: bool) {
     loop {
         let job = {
             let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -729,43 +848,54 @@ fn reader_loop(inner: &Inner) {
                 if let Some(j) = q.demand.pop_front() {
                     break j;
                 }
-                if let Some(j) = q.prefetch.pop_front() {
-                    break j;
+                if !only_demand {
+                    if let Some(j) = q.prefetch.pop_front() {
+                        break j;
+                    }
                 }
                 q = inner.queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
         let key = job.key as usize;
         let lay = inner.layouts[key / inner.n_expert].as_ref().expect("layer has experts");
-        let bytes = lay.expert_bytes() as u64;
+        let bytes = lay.parts()[job.part as usize].bytes as u64;
         let mut throttle = inner.io_limiter.take(bytes);
         if !job.demand {
             throttle += inner.prefetch_limiter.take(bytes);
         }
         inner.counters.throttle_ns.fetch_add(throttle.as_nanos() as u64, Ordering::Relaxed);
         let t0 = Instant::now();
-        let r = read_expert(inner, job);
+        let r = read_part(inner, job);
         inner.counters.read_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        inner.counters.part_reads.fetch_add(1, Ordering::Relaxed);
         let mut st = inner.st.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &mut st.slots[job.slot as usize];
+        let s = job.slot as usize;
         match r {
             Ok(n) => {
                 inner.counters.bytes_read.fetch_add(n, Ordering::Relaxed);
-                inner.counters.reads.fetch_add(1, Ordering::Relaxed);
-                slot.status = Status::Ready;
             }
             Err(e) => {
                 inner.counters.failures.fetch_add(1, Ordering::Relaxed);
                 if !inner.stopped.load(Ordering::Relaxed) {
                     eprintln!("tubali: expert read failed: {e}");
                 }
-                slot.status = Status::Failed;
+                st.slots[s].part_failed = true;
             }
         }
-        if !job.demand {
+        st.slots[s].parts_left = st.slots[s].parts_left.saturating_sub(1);
+        if st.slots[s].parts_left > 0 {
+            continue;
+        }
+        // the whole expert is in
+        let failed = st.slots[s].part_failed;
+        st.slots[s].status = if failed { Status::Failed } else { Status::Ready };
+        if !failed {
+            inner.counters.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        if st.slots[s].prefetch_read {
+            st.slots[s].prefetch_read = false;
             st.prefetch_inflight = st.prefetch_inflight.saturating_sub(1);
         }
-        let s = job.slot as usize;
         if st.slots[s].disable_pending && st.slots[s].pins == 0 {
             if st.slots[s].prefetched {
                 st.prefetch_unused = st.prefetch_unused.saturating_sub(1);

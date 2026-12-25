@@ -81,9 +81,12 @@ pub struct EngineSection {
     pub kv_tokens: Option<usize>,
     pub max_batch: Option<usize>,
     pub io_threads: Option<usize>,
+    pub demand_threads: Option<usize>,
     pub direct_io: Option<bool>,
     pub policy: Option<String>,
     pub prefetch: Option<bool>,
+    pub prefetch_depth: Option<usize>,
+    pub prefetch_threshold: Option<f32>,
     pub prefetch_inflight: Option<usize>,
     #[serde(default, deserialize_with = "size")]
     pub prefetch_rate: Option<u64>,
@@ -121,6 +124,9 @@ impl EngineSection {
         if let Some(v) = self.io_threads {
             o.io_threads = v.max(1);
         }
+        if let Some(v) = self.demand_threads {
+            o.demand_threads = v;
+        }
         if let Some(v) = self.direct_io {
             o.direct_io = v;
         }
@@ -129,6 +135,15 @@ impl EngineSection {
         }
         if let Some(v) = self.prefetch {
             o.prefetch = v;
+        }
+        if let Some(v) = self.prefetch_depth {
+            o.prefetch_depth = v.max(1);
+        }
+        if let Some(v) = self.prefetch_threshold {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(format!("engine.prefetch_threshold must be between 0 and 1, not {v}"));
+            }
+            o.prefetch_threshold = v;
         }
         if let Some(v) = self.prefetch_inflight {
             o.prefetch_inflight = v;

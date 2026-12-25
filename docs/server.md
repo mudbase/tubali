@@ -33,10 +33,12 @@
 | `kv_tokens` | 4096 | KV cache tokens shared by all running requests |
 | `max_batch` | 256 | Most tokens in one step |
 | `io_threads` | 8 | Expert reader threads |
-| `direct_io` | true | Read experts with `O_DIRECT` |
-| `policy` | `lru` | Expert eviction: `lru`, `lfu` or `crf` |
-| `prefetch` | true | Read the next layer's likely experts ahead |
-| `prefetch_inflight` | 16 | Most prefetch reads in flight |
+| `demand_threads` | 3 | Of those, threads kept for reads compute is waiting for |
+| `policy` | `crf` | Expert eviction: `crf` (a use count that fades with a half-life of 128 tokens), `lru` or `lfu` |
+| `prefetch` | true | Read experts ahead for coming layers |
+| `prefetch_depth` | 3 | Layers ahead to predict |
+| `prefetch_threshold` | 0.8 | Read an expert ahead when the learned chance it is needed is at least this |
+| `prefetch_inflight` | 16 | Most experts being read ahead at once |
 | `prefetch_rate`, `io_rate` | unlimited | Read rate caps (`"200M"` per second) |
 | `io_priority` | `low` | `normal`, `low` or `idle` |
 | `nice` | 0 | CPU nice value for compute threads |
