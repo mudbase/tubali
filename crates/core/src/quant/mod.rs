@@ -388,7 +388,7 @@ fn prefetch_distance() -> usize {
 }
 
 /// Software prefetch of a byte range read front to back, a fixed distance ahead.
-struct Prefetch {
+pub(super) struct Prefetch {
     base: *const u8,
     next: usize,
     end: usize,
@@ -396,12 +396,12 @@ struct Prefetch {
 }
 
 impl Prefetch {
-    fn new(base: *const u8, start: usize, end: usize) -> Prefetch {
+    pub(super) fn new(base: *const u8, start: usize, end: usize) -> Prefetch {
         Prefetch { base, next: start & !63, end, dist: prefetch_distance() }
     }
     /// Make sure everything up to `pos + distance` has been asked for.
     #[inline(always)]
-    fn up_to(&mut self, pos: usize) {
+    pub(super) fn up_to(&mut self, pos: usize) {
         let want = (pos + self.dist).min(self.end);
         while self.next < want {
             #[cfg(target_arch = "x86_64")]

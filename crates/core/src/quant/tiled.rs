@@ -38,7 +38,9 @@ pub unsafe fn gemm_q4_k(
     let mut qh = [_mm256_setzero_si256(); 4];
     let mut sl = [_mm256_setzero_si256(); 4];
     let mut sh = [_mm256_setzero_si256(); 4];
+    let mut ahead = super::Prefetch::new(w, r0 * rb, r1 * rb);
     for r in r0..r1 {
+        ahead.up_to((r + 1) * rb);
         let wr = w.add(r * rb);
         let mut t0 = a0;
         while t0 < a1 {
@@ -114,7 +116,9 @@ pub unsafe fn gemm_q6_k(
     let mut acc = [_mm256_setzero_ps(); TMAX];
     let mut q = [_mm256_setzero_si256(); 8];
     let mut sc = [_mm256_setzero_si256(); 8];
+    let mut ahead = super::Prefetch::new(w, r0 * rb, r1 * rb);
     for r in r0..r1 {
+        ahead.up_to((r + 1) * rb);
         let wr = w.add(r * rb);
         let mut t0 = a0;
         while t0 < a1 {
@@ -210,7 +214,9 @@ pub unsafe fn gemm_q4_k_512(
     let mut acc_m = [_mm_setzero_ps(); TMAX];
     let mut q = [_mm512_setzero_si512(); 4];
     let mut s = [_mm512_setzero_si512(); 4];
+    let mut ahead = super::Prefetch::new(w, r0 * rb, r1 * rb);
     for r in r0..r1 {
+        ahead.up_to((r + 1) * rb);
         let wr = w.add(r * rb);
         let mut t0 = a0;
         while t0 < a1 {
@@ -283,7 +289,9 @@ pub unsafe fn gemm_q6_k_512(
     let mut acc = [_mm256_setzero_ps(); TMAX];
     let mut q = [_mm512_setzero_si512(); 4];
     let mut sc = [_mm512_setzero_si512(); 4];
+    let mut ahead = super::Prefetch::new(w, r0 * rb, r1 * rb);
     for r in r0..r1 {
+        ahead.up_to((r + 1) * rb);
         let wr = w.add(r * rb);
         let mut t0 = a0;
         while t0 < a1 {
