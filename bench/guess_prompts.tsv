@@ -1,0 +1,4 @@
+rewrite	Original: Our bakery opend in 2019 on Allen Avenue in Ikeja. We bake fresh bread evry morning at five, and we sell agege bread, meat pies, doughnuts and birthday cakes. Most of our customers are workers who buy breakfast on there way to the office, and on weekends familys order cakes for parties.\nCorrected:
+json	Invoice: customer Adaeze Okafor, 3 bags of flour at 25000 naira each, 2 crates of eggs at 4500 naira each, 1 tin of butter at 7000 naira. Deliver to 14 Admiralty Way, Lekki Phase 1 on 12 January.\nThe same invoice as JSON with fields customer, items (name, quantity, unit_price) and delivery_address:\n
+code	def total(items):\n    s = 0\n    for item in items:\n        s += item["price"] * item["quantity"]\n    return s\n\n\n# The same function with type hints and a docstring:\n
+story	Write a short story about a boy who sells bread in Lagos.\n

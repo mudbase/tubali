@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tubali_core::sys::IoPriority;
 use tubali_engine::{
-    fmt_bytes, parse_size, BatchItem, Engine, EngineOptions, GovernorOptions, LoadMode, Policy, Sampler, SamplingParams,
+    fmt_bytes, parse_size, BatchItem, Engine, EngineOptions, GovernorOptions, LoadMode, Logits, Policy, Sampler,
+    SamplingParams,
 };
 
 #[derive(Parser)]
@@ -163,6 +164,12 @@ struct EngineArgs {
     policy: String,
     #[arg(long)]
     no_prefetch: bool,
+    /// Most tokens to guess per step from earlier text (speculative decoding); 0 turns it off.
+    #[arg(long, default_value_t = 8)]
+    draft: usize,
+    /// Shortest repeated run of tokens whose continuation is used as a guess.
+    #[arg(long, default_value_t = 3)]
+    draft_min_ngram: usize,
     /// Layers ahead to read experts for.
     #[arg(long, default_value_t = 3)]
     prefetch_depth: usize,
@@ -227,6 +234,11 @@ impl EngineArgs {
             policy,
             io_priority,
             prefetch: !self.no_prefetch,
+            spec: tubali_engine::SpecOptions {
+                max_draft: self.draft,
+                min_ngram: self.draft_min_ngram.max(1),
+                max_ngram: self.draft_min_ngram.max(4),
+            },
             prefetch_depth: self.prefetch_depth.max(1),
             prefetch_threshold: self.prefetch_threshold.clamp(0.0, 1.0),
             prefetch_inflight: self.prefetch_inflight,
@@ -401,7 +413,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if all {
                 for &t in &ids {
                     let o = e
-                        .forward(&mut [BatchItem { seq: &mut seq, tokens: &[t], logits: true }])
+                        .forward(&mut [BatchItem { seq: &mut seq, tokens: &[t], logits: Logits::Last }])
                         .map_err(|e| e.to_string())?;
                     write(&o[0])?;
                 }
@@ -411,7 +423,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 while i < ids.len() {
                     let j = (i + mb).min(ids.len());
                     let o = e
-                        .forward(&mut [BatchItem { seq: &mut seq, tokens: &ids[i..j], logits: j == ids.len() }])
+                        .forward(&mut [BatchItem {
+                            seq: &mut seq,
+                            tokens: &ids[i..j],
+                            logits: Logits::last_if(j == ids.len()),
+                        }])
                         .map_err(|e| e.to_string())?;
                     if j == ids.len() {
                         write(&o[0])?;
@@ -442,6 +458,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 st.generated_tokens,
                 st.decode_tps()
             );
+            if st.drafted > 0 {
+                eprintln!(
+                    "guessed {} tokens from earlier text and kept {} ({:.0}%): {} model steps for {} tokens",
+                    st.drafted,
+                    st.accepted,
+                    100.0 * st.accepted as f64 / st.drafted as f64,
+                    st.decode_steps,
+                    st.generated_tokens
+                );
+            }
             if stats {
                 print_stats(&e);
             }
@@ -523,7 +549,11 @@ fn bench_random(
     let mut i = 0;
     while i < prompt.len() {
         let j = (i + mb).min(prompt.len());
-        e.forward(&mut [BatchItem { seq: &mut seq, tokens: &prompt[i..j], logits: j == prompt.len() }])?;
+        e.forward(&mut [BatchItem {
+            seq: &mut seq,
+            tokens: &prompt[i..j],
+            logits: Logits::last_if(j == prompt.len()),
+        }])?;
         i = j;
     }
     st.prefill_seconds = t0.elapsed().as_secs_f64();
@@ -532,7 +562,7 @@ fn bench_random(
     for _ in 0..gen {
         x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
         let tok = (x >> 1) % n_vocab;
-        e.forward(&mut [BatchItem { seq: &mut seq, tokens: &[tok], logits: true }])?;
+        e.forward(&mut [BatchItem { seq: &mut seq, tokens: &[tok], logits: Logits::Last }])?;
         st.generated_tokens += 1;
     }
     st.decode_seconds = t1.elapsed().as_secs_f64();

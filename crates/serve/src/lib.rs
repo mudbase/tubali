@@ -124,6 +124,7 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
             max_running: s.max_running,
             prefill_chunk: s.prefill_chunk,
             model_name: model_name.clone(),
+            spec_max_running: 1,
         },
     ));
     let state = Arc::new(api::AppState {

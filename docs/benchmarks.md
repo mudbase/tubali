@@ -90,6 +90,21 @@ With everything in memory (the 1200 MiB rows), the engines are close: Tubali rea
 
 The model file (784 MiB) and the database (490 MB) do not both fit in 1200 MiB. llama.cpp leaves the choice of what stays in memory to the kernel, which evicts the database's pages: the slowest lookups (p99.9) get 10 to 41 times slower and the database answers 17% to 37% as many. Tubali keeps to its budget and reads experts with direct I/O, so the database keeps its pages. On the fast disk it runs as if alone and Tubali generates faster than llama.cpp; on the slow disk the database loses about a tenth of its throughput to Tubali's disk reads, and the two engines generate at about the same speed.
 
+## Guessing ahead
+
+Granite 3.1 1B-A400M in memory, 2 threads, greedy, 160 tokens per prompt, medians of 5 runs with guessing off and on taken in turn (`bench/guess.sh`). The prompts are in `bench/guess_prompts.tsv`: fix the spelling in a paragraph, turn an invoice into JSON, add type hints to a function, and write a story.
+
+| prompt | off (tokens/s) | on (tokens/s) | change | guesses kept | model steps for 160 tokens |
+|---|---|---|---|---|---|
+| rewrite | 38.7 | 45.2 | +16.9% | 66% | 106 |
+| json | 38.7 | 46.9 | +21.1% | 74% | 105 |
+| code | 38.8 | 39.4 | +1.7% | 39% | 139 |
+| story | 39.1 | 39.1 | +0.1% | no guesses | 160 |
+
+The text is identical with guessing on and off for every prompt, through `tubali run` and through the server. Through the server, with one request at a time and the time including the prompt, rewrite went from 34.2 to 37.9 tokens/s and JSON from 33.3 to 38.0.
+
+The gain is held back by what bigger steps cost on a mixture-of-experts model: every token in a step brings its own 8 experts, so a step of 2 tokens took 1.65 times as long as a step of 1 here, and 4 tokens 2.2 times. A dense model, where the extra tokens share every weight, gains more from the same guesses.
+
 ## Correctness
 
 `tools/check_matrix.sh` runs 64 small test models (8 architectures × 8 quantization types, made with `tools/make_model.py` and llama.cpp's quantizer) through both engines:
@@ -107,6 +122,7 @@ cargo build --release
 bench/limit.sh model.gguf 400                       # needs root, cgroup v1, llama-bench on the PATH
 tools/make_big_model.py --routing uniform --out big.gguf && bench/limit.sh big.gguf 4096 2 16 16
 bench/make_db.py && bench/cotenant.sh model.gguf 1200 560
+bench/guess.sh model.gguf 5 2                       # guessing ahead off and on, 5 runs each, 2 threads
 TUBALI_PROFILE=1 target/release/tubali bench model.gguf --json   # where the time goes, routing spread, and
                                                                  # how often each read-ahead guess was right
 gcc -O2 -pthread -o dread tools/dread.c && ./dread model.gguf 8 300 5   # the disk's random-read speed

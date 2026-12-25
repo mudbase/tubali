@@ -85,6 +85,9 @@ pub struct EngineSection {
     pub direct_io: Option<bool>,
     pub policy: Option<String>,
     pub prefetch: Option<bool>,
+    /// Most tokens guessed per step from earlier text; 0 turns guessing off.
+    pub draft: Option<usize>,
+    pub draft_min_ngram: Option<usize>,
     pub prefetch_depth: Option<usize>,
     pub prefetch_threshold: Option<f32>,
     pub prefetch_inflight: Option<usize>,
@@ -135,6 +138,13 @@ impl EngineSection {
         }
         if let Some(v) = self.prefetch {
             o.prefetch = v;
+        }
+        if let Some(v) = self.draft {
+            o.spec.max_draft = v;
+        }
+        if let Some(v) = self.draft_min_ngram {
+            o.spec.min_ngram = v.max(1);
+            o.spec.max_ngram = o.spec.max_ngram.max(o.spec.min_ngram);
         }
         if let Some(v) = self.prefetch_depth {
             o.prefetch_depth = v.max(1);

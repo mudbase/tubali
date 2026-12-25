@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Guessing ahead (speculative decoding from earlier text): when the last 3 or 4 tokens appeared before, what followed them is guessed and checked in the same step. Greedy output is identical; sampling keeps its distribution. The engine times steps by size and guesses only as many tokens as pay off, and it learns how often guesses would be kept even while not guessing. On Granite in memory: 17% faster on a rewrite, 21% faster on JSON extraction, unchanged on free text
+- `--draft` and `--draft-min-ngram` for `tubali run`, `bench` and `serve`; `draft` and `draft_min_ngram` in the `[engine]` config
+- `bench/guess.sh` measures guessing ahead on and off
+
 ## 0.1.0 (25 December 2026)
 
 First public version.

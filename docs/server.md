@@ -39,6 +39,8 @@
 | `prefetch_depth` | 3 | Layers ahead to predict |
 | `prefetch_threshold` | 0.8 | Read an expert ahead when the learned chance it is needed is at least this |
 | `prefetch_inflight` | 16 | Most experts being read ahead at once |
+| `draft` | 8 | Most tokens to guess per step from earlier text (speculative decoding); 0 turns it off |
+| `draft_min_ngram` | 3 | Shortest run of repeated tokens whose continuation is guessed |
 | `prefetch_rate`, `io_rate` | unlimited | Read rate caps (`"200M"` per second) |
 | `io_priority` | `low` | `normal`, `low` or `idle` |
 | `nice` | 0 | CPU nice value for compute threads |

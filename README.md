@@ -27,6 +27,8 @@ On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, bot
 
 With llama.cpp the kernel pushes the database's data out of memory to make room for the model: the slowest lookups get 10 to 14 times slower and the database answers 18% to 37% as many. Tubali never goes past its budget and reads experts without the page cache, so the database runs as if alone, and Tubali still generates faster. On a slow disk (0.8 GB/s), next to Tubali the database keeps 90% of its throughput, and both engines generate at 15 to 18 tokens/s.
 
+**Answers that reuse the prompt.** When an answer copies from its input (a corrected paragraph, an invoice turned into JSON), Tubali guesses the next tokens from the text so far and checks them all in one step. On Granite in memory this generates 17% faster on a rewrite and 21% faster on JSON, with exactly the same output. It measures as it runs how often guesses are kept and what bigger steps cost, so on free text it doesn't guess and isn't slower.
+
 **Correctness.**
 
 - Logits match llama.cpp on 8 architectures and 8 quantization types (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
@@ -136,6 +138,7 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 - **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status`.
 - **Expert cache.** A fixed number of slots in one anonymous memory region. Experts are read with `O_DIRECT` (no page cache) by a pool of reader threads with low I/O priority, optional rate limits, and LRU, LFU or CRF eviction. Computation starts on each expert as soon as it arrives.
 - **Reading ahead.** The routers of the next 3 layers, applied to the current hidden state, guess which experts come next. The engine learns while it runs how often each guess turns out right, and reads ahead only experts likely to be needed, so wrong guesses don't waste the disk or push out experts in use. An expert's three matrices are read in parallel, and a few reader threads are kept for reads compute is waiting on.
+- **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing.
 - **Adaptive mode.** A governor watches available memory and the kernel's pressure-stall information. Under memory pressure it gives expert slots back; under I/O pressure it slows prefetching.
 - **Kernels.** AVX2 and AVX-512 versions of ggml's quantized dot products (Q4_0 to Q8_0, Q2_K to Q6_K, F16, BF16, F32), with tiled versions for batches. Scalar versions run anywhere.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.

@@ -40,6 +40,8 @@ pub struct EngineOptions {
     pub policy: Policy,
     pub io_priority: IoPriority,
     pub prefetch: bool,
+    /// Guessing several tokens per step from earlier text (speculative decoding).
+    pub spec: crate::spec::SpecOptions,
     /// Layers ahead to predict and read experts for.
     pub prefetch_depth: usize,
     /// Read an expert ahead when the learned chance that it is needed is at least this.
@@ -70,6 +72,7 @@ impl Default for EngineOptions {
             policy: Policy::Crf,
             io_priority: IoPriority::Low,
             prefetch: true,
+            spec: crate::spec::SpecOptions::default(),
             prefetch_depth: 3,
             prefetch_threshold: 0.8,
             prefetch_inflight: 16,
@@ -147,6 +150,11 @@ pub struct GenerationStats {
     pub generated_tokens: usize,
     pub prefill_seconds: f64,
     pub decode_seconds: f64,
+    /// Model steps after the prompt (each emits one token, or several when guesses are kept).
+    pub decode_steps: usize,
+    /// Guessed tokens checked, and how many of them the model agreed with.
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 impl GenerationStats {
@@ -176,6 +184,35 @@ impl Sequence {
     pub fn remaining(&self) -> usize {
         self.kv.max_tokens - self.pos
     }
+    /// Forget everything after the first `len` tokens (for example guessed tokens the model
+    /// rejected). Their KV entries are overwritten by the next tokens run.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.pos {
+            self.pos = len;
+            self.tokens.truncate(len);
+        }
+    }
+}
+
+/// Which logits a batch item wants back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Logits {
+    None,
+    /// After the last of its tokens.
+    Last,
+    /// After each of its tokens, in order (to check guessed tokens).
+    All,
+}
+
+impl Logits {
+    /// `Last` when `b`, else `None`.
+    pub fn last_if(b: bool) -> Logits {
+        if b {
+            Logits::Last
+        } else {
+            Logits::None
+        }
+    }
 }
 
 impl Drop for Sequence {
@@ -188,8 +225,7 @@ impl Drop for Sequence {
 pub struct BatchItem<'a> {
     pub seq: &'a mut Sequence,
     pub tokens: &'a [u32],
-    /// Return the logits after the last of these tokens.
-    pub logits: bool,
+    pub logits: Logits,
 }
 
 struct Scratch {
@@ -702,12 +738,13 @@ impl Engine {
         })
     }
 
-    /// Run `items` through the model. Returns the logits of the items that asked for them, in order.
+    /// Run `items` through the model. Returns the logits the items asked for, in item order:
+    /// one vector for `Logits::Last`, one per token for `Logits::All`.
     pub fn forward(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
         let t0 = Instant::now();
         let n: usize = items.iter().map(|i| i.tokens.len()).sum();
         if n == 0 {
-            return Ok(items.iter().filter(|i| i.logits).map(|_| Vec::new()).collect());
+            return Ok(items.iter().filter(|i| i.logits == Logits::Last).map(|_| Vec::new()).collect());
         }
         if n > self.opts.max_batch {
             return Err(Error::Format(format!("{n} tokens is more than the batch limit of {}", self.opts.max_batch)));
@@ -716,7 +753,7 @@ impl Engine {
             if it.seq.pos + it.tokens.len() > it.seq.kv.max_tokens {
                 return Err(Error::ContextFull);
             }
-            if it.logits && it.tokens.is_empty() {
+            if it.logits != Logits::None && it.tokens.is_empty() {
                 return Err(Error::Format("asked for logits without tokens".into()));
             }
             if let Some(&bad) = it.tokens.iter().find(|&&t| t as usize >= self.w.token_embd.rows()) {
@@ -1175,13 +1212,16 @@ impl Engine {
             lap!(11);
         }
 
-        // Logits for the last token of each item that wants them
+        // Logits for the rows the items asked for
         let mut out_rows = Vec::new();
         let mut acc = 0;
         for it in items.iter() {
+            let start = acc;
             acc += it.tokens.len();
-            if it.logits {
-                out_rows.push(acc - 1);
+            match it.logits {
+                Logits::None => {}
+                Logits::Last => out_rows.push(acc - 1),
+                Logits::All => out_rows.extend(start..acc),
             }
         }
         if out_rows.is_empty() {
@@ -1234,30 +1274,98 @@ impl Engine {
         while i < prompt.len() {
             let j = (i + mb).min(prompt.len());
             let last = j == prompt.len();
-            let mut out = self.forward(&mut [BatchItem { seq: &mut seq, tokens: &prompt[i..j], logits: last }])?;
+            let mut out =
+                self.forward(&mut [BatchItem { seq: &mut seq, tokens: &prompt[i..j], logits: Logits::last_if(last) }])?;
             if last {
                 logits = out.pop().unwrap_or_default();
             }
             i = j;
         }
         st.prefill_seconds = t0.elapsed().as_secs_f64();
-        let t1 = Instant::now();
+        if max_new == 0 {
+            return Ok(st);
+        }
+        let spec = self.opts.spec.clone();
+        let mut planner = crate::spec::DraftPlanner::new(spec.max_draft);
+        let mut costs = crate::spec::StepCosts::new(spec.max_draft);
         let mut first_token_at = None;
-        for _ in 0..max_new {
-            let tok = sampler.sample(&mut logits, &seq.tokens);
+        let mut next = sampler.sample(&mut logits, &seq.tokens);
+        'gen: loop {
+            // emit `next`, the token chosen but not yet run through the model
             st.generated_tokens += 1;
-            if first_token_at.is_none() {
-                first_token_at = Some(Instant::now());
-            }
-            if !on_token(tok) || (!ignore_eog && self.tokenizer.is_eog(tok)) || seq.remaining() == 0 {
+            first_token_at.get_or_insert_with(Instant::now);
+            if !on_token(next)
+                || (!ignore_eog && self.tokenizer.is_eog(next))
+                || st.generated_tokens >= max_new
+                || seq.remaining() == 0
+            {
                 break;
             }
-            let mut out = self.forward(&mut [BatchItem { seq: &mut seq, tokens: &[tok], logits: true }])?;
-            logits = out.pop().unwrap_or_default();
+            // Guess what follows from earlier text, as many tokens as pays on this machine,
+            // leaving room for the token chosen after the guesses.
+            let room = (max_new - st.generated_tokens).min(seq.remaining()).saturating_sub(1);
+            let want = planner.plan(&costs).min(room);
+            let draft = if room > 0 && spec.max_draft > 0 && (want > 0 || !planner.watching()) {
+                let mut text = Vec::with_capacity(seq.tokens.len() + 1);
+                text.extend_from_slice(&seq.tokens);
+                text.push(next);
+                if want > 0 {
+                    crate::spec::lookup(&text, &spec, want)
+                } else {
+                    // not worth guessing now: still check what the guesses would have been
+                    planner.watch(crate::spec::lookup(&text, &spec, spec.max_draft.min(room)));
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            st.decode_steps += 1;
+            let ts = Instant::now();
+            if draft.is_empty() {
+                let mut out =
+                    self.forward(&mut [BatchItem { seq: &mut seq, tokens: &[next], logits: Logits::Last }])?;
+                costs.record(1, ts.elapsed().as_secs_f64());
+                logits = out.pop().unwrap_or_default();
+                next = sampler.sample(&mut logits, &seq.tokens);
+                planner.observe(next);
+                continue;
+            }
+            // Run `next` and the guesses in one step; logits after each of them.
+            let base = seq.pos;
+            let mut toks = Vec::with_capacity(draft.len() + 1);
+            toks.push(next);
+            toks.extend_from_slice(&draft);
+            let mut out = self.forward(&mut [BatchItem { seq: &mut seq, tokens: &toks, logits: Logits::All }])?;
+            costs.record(toks.len(), ts.elapsed().as_secs_f64());
+            st.drafted += draft.len();
+            let mut kept = 0;
+            let mut chosen = None;
+            for (i, &g) in draft.iter().enumerate() {
+                let (tok, ok) = sampler.verify(&mut out[i], &seq.tokens[..base + 1 + i], g);
+                if !ok {
+                    chosen = Some(tok);
+                    break;
+                }
+                kept += 1;
+            }
+            planner.record(draft.len(), kept);
+            for &g in &draft[..kept] {
+                st.accepted += 1;
+                st.generated_tokens += 1;
+                if !on_token(g) || (!ignore_eog && self.tokenizer.is_eog(g)) || st.generated_tokens >= max_new {
+                    break 'gen;
+                }
+            }
+            next = match chosen {
+                Some(t) => t,
+                // every guess kept: the logits after the last one give the next token
+                None => sampler.sample(&mut out[draft.len()], &seq.tokens[..base + 1 + draft.len()]),
+            };
+            // keep `next`'s predecessor and the kept guesses; forget the rejected ones
+            seq.truncate(base + 1 + kept);
         }
         // decode speed counts the time between the first and the last generated token
         st.decode_seconds = first_token_at.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0);
-        let _ = t1;
         Ok(st)
     }
 }

@@ -64,8 +64,10 @@ impl Sampler {
         (z >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
-        let p = self.params.clone();
+    /// The distribution the next token is drawn from: penalties, temperature, top-k, min-p
+    /// and top-p applied, in that order.
+    fn dist(&self, logits: &mut [f32], history: &[u32]) -> Dist {
+        let p = &self.params;
         if p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 {
             let start = history.len().saturating_sub(p.repeat_last_n);
             let mut counts: std::collections::HashMap<u32, u32> = Default::default();
@@ -82,7 +84,7 @@ impl Sampler {
             }
         }
         if p.temperature <= 0.0 {
-            return argmax(logits);
+            return Dist::Greedy(argmax(logits));
         }
         let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &l)| (i as u32, l)).collect();
         let k = if p.top_k == 0 { cand.len() } else { p.top_k.min(cand.len()) };
@@ -114,16 +116,63 @@ impl Sampler {
             probs.truncate(n);
             cand.truncate(n);
         }
+        Dist::Probs { tokens: cand.into_iter().map(|c| c.0).collect(), probs }
+    }
+
+    /// Draw from `probs` (not necessarily summing to 1); entries of 0 are never drawn.
+    fn draw(&mut self, tokens: &[u32], probs: &[f32]) -> u32 {
         let total: f32 = probs.iter().sum();
         let mut r = self.next_f32() * total;
+        let mut last = tokens[0];
         for (i, &x) in probs.iter().enumerate() {
-            r -= x;
-            if r <= 0.0 {
-                return cand[i].0;
+            if x > 0.0 {
+                last = tokens[i];
+                r -= x;
+                if r <= 0.0 {
+                    return tokens[i];
+                }
             }
         }
-        cand[cand.len() - 1].0
+        last
     }
+
+    pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
+        match self.dist(logits, history) {
+            Dist::Greedy(t) => t,
+            Dist::Probs { tokens, probs } => self.draw(&tokens, &probs),
+        }
+    }
+
+    /// Check a guessed next token against the model's logits. Returns the token to emit and
+    /// whether it is the guess. Greedy: the guess is kept when it is the most likely token.
+    /// Sampling: it is kept with its probability; if not, the token is drawn from the other
+    /// tokens' probabilities. Either way the emitted token has exactly the distribution that
+    /// [`Sampler::sample`] would give, so guessing changes speed, not output.
+    pub fn verify(&mut self, logits: &mut [f32], history: &[u32], guess: u32) -> (u32, bool) {
+        match self.dist(logits, history) {
+            Dist::Greedy(t) => (t, t == guess),
+            Dist::Probs { tokens, mut probs } => {
+                let total: f32 = probs.iter().sum();
+                let gi = tokens.iter().position(|&t| t == guess);
+                let pg = gi.map(|i| probs[i] / total).unwrap_or(0.0);
+                if pg > 0.0 && self.next_f32() < pg {
+                    return (guess, true);
+                }
+                if let Some(i) = gi {
+                    probs[i] = 0.0;
+                }
+                if probs.iter().all(|&x| x <= 0.0) {
+                    return (guess, true);
+                }
+                (self.draw(&tokens, &probs), false)
+            }
+        }
+    }
+}
+
+enum Dist {
+    Greedy(u32),
+    Probs { tokens: Vec<u32>, probs: Vec<f32> },
 }
 
 pub fn argmax(v: &[f32]) -> u32 {
@@ -157,5 +206,36 @@ mod tests {
         };
         assert_eq!(a, b);
         assert!(a.iter().any(|&x| x != a[0]));
+    }
+
+    #[test]
+    fn verify_keeps_the_distribution() {
+        // Whatever is guessed, the emitted tokens follow the sampling distribution.
+        let params =
+            SamplingParams { seed: 11, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        let logits = [0.0f32, 1.0, 2.0, 0.5];
+        let z: f32 = logits.iter().map(|l| l.exp()).sum();
+        let want: Vec<f32> = logits.iter().map(|l| l.exp() / z).collect();
+        for guess in 0..4u32 {
+            let mut s = Sampler::new(params.clone());
+            let n = 200_000;
+            let mut counts = [0usize; 4];
+            let mut kept = 0;
+            for _ in 0..n {
+                let (t, ok) = s.verify(&mut logits.clone(), &[], guess);
+                counts[t as usize] += 1;
+                kept += ok as usize;
+                assert_eq!(ok, t == guess);
+            }
+            for i in 0..4 {
+                let got = counts[i] as f32 / n as f32;
+                assert!((got - want[i]).abs() < 0.005, "guess {guess}: token {i} {got} vs {}", want[i]);
+            }
+            assert!((kept as f32 / n as f32 - want[guess as usize]).abs() < 0.005);
+        }
+        // greedy: kept only when it is the argmax
+        let mut g = Sampler::new(SamplingParams::greedy());
+        assert_eq!(g.verify(&mut logits.clone(), &[], 2), (2, true));
+        assert_eq!(g.verify(&mut logits.clone(), &[], 1), (2, false));
     }
 }

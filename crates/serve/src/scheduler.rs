@@ -15,7 +15,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
-use tubali_engine::{BatchItem, Engine, Sampler, SamplingParams, Sequence};
+use tubali_engine::spec::{lookup, DraftPlanner, StepCosts};
+use tubali_engine::{BatchItem, Engine, Logits, Sampler, SamplingParams, Sequence};
 use tubali_tokenizer::{StreamDecoder, Tokenizer};
 
 pub struct Job {
@@ -55,6 +56,10 @@ pub struct SchedulerOptions {
     /// Largest piece of a prompt read in one step.
     pub prefill_chunk: usize,
     pub model_name: String,
+    /// Guess tokens from earlier text (speculative decoding) only while at most this many
+    /// requests are running and none is reading its prompt. With more, the batch already
+    /// shares the weights, and guesses would take room from other requests.
+    pub spec_max_running: usize,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -89,7 +94,10 @@ struct Running {
     compute_s: f64,
     io_bytes: f64,
     step_tokens: Vec<u32>,
-    step_logits: bool,
+    step_logits: Logits,
+    /// Tokens guessed for this step, after `next`.
+    draft: Vec<u32>,
+    planner: DraftPlanner,
     finished: Option<&'static str>,
 }
 
@@ -158,6 +166,32 @@ fn flush_text(r: &mut Running, final_flush: bool) -> bool {
     false
 }
 
+/// Send a newly chosen token. Returns false when the request is finished. `last` marks the
+/// token that will be run next, which needs room in the sequence.
+fn emit(r: &mut Running, t: u32, last: bool, tok: &Tokenizer, ledger: &Ledger, model: &str) -> bool {
+    if r.first_token.is_none() {
+        r.first_token = Some(Instant::now());
+    }
+    r.generated += 1;
+    if tok.is_eog(t) {
+        finish(r, "stop", ledger, model);
+        return false;
+    }
+    let piece = r.decoder.push(tok, t);
+    r.text.push_str(&piece);
+    if flush_text(r, false) {
+        finish(r, "stop", ledger, model);
+        return false;
+    }
+    if r.generated >= r.job.max_tokens || (last && r.seq.remaining() == 0) {
+        let rest = r.decoder.finish();
+        r.text.push_str(&rest);
+        finish(r, "length", ledger, model);
+        return false;
+    }
+    true
+}
+
 fn finish(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) {
     if reason != "cancelled" {
         flush_text(r, true);
@@ -209,6 +243,7 @@ fn run(
     let mut waiting: HashMap<String, VecDeque<Job>> = HashMap::new();
     let mut vtime: HashMap<String, f64> = HashMap::new();
     let mut running: Vec<Running> = Vec::new();
+    let mut step_costs = StepCosts::new(engine.opts.spec.max_draft);
     let mut open = true;
     let max_batch = engine.max_batch();
     loop {
@@ -299,7 +334,9 @@ fn run(
                         compute_s: 0.0,
                         io_bytes: 0.0,
                         step_tokens: Vec::new(),
-                        step_logits: false,
+                        step_logits: Logits::None,
+                        draft: Vec::new(),
+                        planner: DraftPlanner::new(engine.opts.spec.max_draft),
                         finished: None,
                     });
                 }
@@ -339,12 +376,44 @@ fn run(
         for &i in &order {
             let r = &mut running[i];
             r.step_tokens.clear();
-            r.step_logits = false;
+            r.draft.clear();
+            r.step_logits = Logits::None;
             if let Some(t) = r.next {
                 if budget > 0 {
                     r.step_tokens.push(t);
-                    r.step_logits = true;
+                    r.step_logits = Logits::Last;
                     budget -= 1;
+                }
+            }
+        }
+        // Guesses from earlier text, when few requests are running and none is reading a prompt.
+        let spec = &engine.opts.spec;
+        if spec.max_draft > 0
+            && running.len() <= opts.spec_max_running
+            && running.iter().all(|r| r.next.is_some() && !r.step_tokens.is_empty())
+        {
+            for &i in &order {
+                let r = &mut running[i];
+                let room =
+                    (r.job.max_tokens.saturating_sub(r.generated)).min(r.seq.remaining()).saturating_sub(2).min(budget);
+                let want = r.planner.plan(&step_costs).min(room);
+                if room == 0 || (want == 0 && r.planner.watching()) {
+                    continue;
+                }
+                let mut text = Vec::with_capacity(r.seq.tokens.len() + 1);
+                text.extend_from_slice(&r.seq.tokens);
+                text.push(r.step_tokens[0]);
+                if want == 0 {
+                    // not worth guessing now: still check what the guesses would have been
+                    r.planner.watch(lookup(&text, spec, spec.max_draft.min(room)));
+                    continue;
+                }
+                let d = lookup(&text, spec, want);
+                if !d.is_empty() {
+                    budget -= d.len();
+                    r.step_tokens.extend_from_slice(&d);
+                    r.step_logits = Logits::All;
+                    r.draft = d;
                 }
             }
         }
@@ -353,7 +422,7 @@ fn run(
             if r.next.is_none() && r.prompt_done < r.job.prompt.len() && budget > 0 {
                 let n = (r.job.prompt.len() - r.prompt_done).min(budget).min(opts.prefill_chunk.max(1));
                 r.step_tokens.extend_from_slice(&r.job.prompt[r.prompt_done..r.prompt_done + n]);
-                r.step_logits = r.prompt_done + n == r.job.prompt.len();
+                r.step_logits = Logits::last_if(r.prompt_done + n == r.job.prompt.len());
                 budget -= n;
             }
         }
@@ -377,6 +446,9 @@ fn run(
             engine.forward(&mut items)
         };
         let dt = t0.elapsed().as_secs_f64();
+        if running.len() == 1 {
+            step_costs.record(step_total, dt);
+        }
         let io = engine.cache_stats().map(|c| c.bytes_read).unwrap_or(0).saturating_sub(io0) as f64;
         live.steps.fetch_add(1, Ordering::Relaxed);
         live.tokens.fetch_add(step_total as u64, Ordering::Relaxed);
@@ -406,33 +478,52 @@ fn run(
                     if r.next.is_none() {
                         r.prompt_done += r.step_tokens.len();
                     }
-                    if !r.step_logits {
-                        continue;
+                    match r.step_logits {
+                        Logits::None => {}
+                        Logits::Last => {
+                            let t = r.sampler.sample(&mut logits[li], &r.seq.tokens);
+                            r.planner.observe(t);
+                            li += 1;
+                            if emit(r, t, true, &tok, &ledger, &opts.model_name) {
+                                r.next = Some(t);
+                            }
+                        }
+                        Logits::All => {
+                            // `next` and the guesses ran; logits after each. Keep the guesses the
+                            // model agrees with, then its own choice after them.
+                            let k = r.draft.len();
+                            let base = r.seq.pos - (k + 1);
+                            let mut kept = 0;
+                            let mut chosen = None;
+                            for i in 0..k {
+                                let (t, ok) =
+                                    r.sampler.verify(&mut logits[li + i], &r.seq.tokens[..base + 1 + i], r.draft[i]);
+                                if !ok {
+                                    chosen = Some(t);
+                                    break;
+                                }
+                                kept += 1;
+                            }
+                            let last = match chosen {
+                                Some(t) => t,
+                                None => r.sampler.sample(&mut logits[li + k], &r.seq.tokens[..base + 1 + k]),
+                            };
+                            li += k + 1;
+                            r.seq.truncate(base + 1 + kept);
+                            r.planner.record(k, kept);
+                            let accepted: Vec<u32> = r.draft[..kept].to_vec();
+                            let mut alive = true;
+                            for t in accepted {
+                                if !emit(r, t, false, &tok, &ledger, &opts.model_name) {
+                                    alive = false;
+                                    break;
+                                }
+                            }
+                            if alive && emit(r, last, true, &tok, &ledger, &opts.model_name) {
+                                r.next = Some(last);
+                            }
+                        }
                     }
-                    let l = &mut logits[li];
-                    li += 1;
-                    let t = r.sampler.sample(l, &r.seq.tokens);
-                    if r.first_token.is_none() {
-                        r.first_token = Some(Instant::now());
-                    }
-                    r.generated += 1;
-                    if tok.is_eog(t) {
-                        finish(r, "stop", &ledger, &opts.model_name);
-                        continue;
-                    }
-                    let piece = r.decoder.push(&tok, t);
-                    r.text.push_str(&piece);
-                    if flush_text(r, false) {
-                        finish(r, "stop", &ledger, &opts.model_name);
-                        continue;
-                    }
-                    if r.generated >= r.job.max_tokens || r.seq.remaining() == 0 {
-                        let rest = r.decoder.finish();
-                        r.text.push_str(&rest);
-                        finish(r, "length", &ledger, &opts.model_name);
-                        continue;
-                    }
-                    r.next = Some(t);
                 }
             }
         }

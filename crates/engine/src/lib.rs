@@ -13,14 +13,16 @@ pub mod governor;
 pub mod kv;
 pub mod predict;
 pub mod sampler;
+pub mod spec;
 pub mod weights;
 
 pub use config::Config;
-pub use engine::{BatchItem, Engine, EngineOptions, EngineStats, GenerationStats, MemoryPlan, Sequence};
+pub use engine::{BatchItem, Engine, EngineOptions, EngineStats, GenerationStats, Logits, MemoryPlan, Sequence};
 pub use experts::{CacheStats, Policy};
 pub use governor::{Governor, GovernorOptions, GovernorStatus};
 pub use predict::PredictorSummary;
 pub use sampler::{Sampler, SamplingParams};
+pub use spec::SpecOptions;
 pub use weights::LoadMode;
 
 #[derive(Debug)]

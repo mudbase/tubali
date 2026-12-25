@@ -52,6 +52,15 @@ With `adaptive` on, a thread checks every 500 ms: available memory, the cgroup's
 - **Batches.** For three or more activation rows, Q4_K and Q6_K use tiled kernels: each weight block is unpacked once and used for up to 64 rows. AVX-512 versions process two 32-byte chunks per instruction and fold the integer sums back to eight lanes. They perform exactly the arithmetic of the single-row kernels, so the results are bit-identical.
 - **Batch invariance.** Every (weight row, token) product uses the same arithmetic whatever the batch, and attention, quantization and the expert combination are computed per token. So a request's results do not depend on what else is in its batch. `tools/check_matrix.sh` checks this on every test model.
 
+## Guessing ahead
+
+Generation normally runs one token per step. Answers often repeat earlier text, above all when they copy from the prompt: a corrected paragraph, JSON built from an invoice, edited code. So the engine looks up the last 4 (or 3) tokens in the text so far and, if they appeared before, guesses that what followed them then follows now. The chosen token and up to 8 guesses run in one step, which gives the model's choice after each of them. The engine keeps the guesses up to the first one the model disagrees with, then the model's own choice there.
+
+- **Exact.** With greedy decoding the output is identical to not guessing. With sampling a guess `g` is kept with probability `p(g)`, and otherwise a token is drawn from the distribution with `g` removed, which leaves the distribution of the output unchanged (`sampler.rs` has a test that draws 200,000 times).
+- **Only when it pays.** On a dense model a step of a few tokens costs little more than a step of one, because the weights are read once. On a mixture-of-experts model each token picks its own experts: on Granite a step of 2 tokens costs 1.65 times a step of 1, and 4 tokens 2.2 times. The engine times its steps by size and keeps two estimates: how often a first guess is kept, and how often a guess is kept after a kept one. Each step it guesses the number of tokens with the most expected tokens per second, which is often none.
+- **Learning without paying.** While not guessing, the engine still looks up what it would have guessed and checks it against the tokens the model picks. So on text that doesn't repeat it stops guessing without wasting steps to find out, and it starts as soon as the text starts repeating.
+- **In the server** guesses are made while one request is running. With more, the step already shares the weights between requests.
+
 ## Server scheduler
 
 - The engine runs on one thread. Each step builds one batch: one token for every request that is generating, then pieces of prompts (`prefill_chunk` tokens) for requests still reading theirs, up to `max_batch` tokens.
