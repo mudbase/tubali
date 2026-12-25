@@ -67,7 +67,8 @@ pub unsafe fn gemm_q4_k(
                     let d = yd * dw;
                     let dmin = -yd * dminw;
                     let q8sums = _mm256_loadu_si256(y.add(260) as *const __m256i);
-                    let q8s = _mm_hadd_epi16(_mm256_extracti128_si256::<0>(q8sums), _mm256_extracti128_si256::<1>(q8sums));
+                    let q8s =
+                        _mm_hadd_epi16(_mm256_extracti128_si256::<0>(q8sums), _mm256_extracti128_si256::<1>(q8sums));
                     let prod = _mm_madd_epi16(mins, q8s);
                     acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[t]);
                     let q8 = y.add(4);
@@ -239,7 +240,8 @@ pub unsafe fn gemm_q4_k_512(
                     let d = yd * dw;
                     let dmin = -yd * dminw;
                     let q8sums = _mm256_loadu_si256(y.add(260) as *const __m256i);
-                    let q8s = _mm_hadd_epi16(_mm256_extracti128_si256::<0>(q8sums), _mm256_extracti128_si256::<1>(q8sums));
+                    let q8s =
+                        _mm_hadd_epi16(_mm256_extracti128_si256::<0>(q8sums), _mm256_extracti128_si256::<1>(q8sums));
                     let prod = _mm_madd_epi16(mins, q8s);
                     acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[t]);
                     let q8 = y.add(4);

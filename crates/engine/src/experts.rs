@@ -546,12 +546,7 @@ impl ExpertCache {
                 self.inner.counters.wait_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return Ok(done);
             }
-            st = self
-                .inner
-                .ready
-                .wait_timeout(st, Duration::from_millis(500))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            st = self.inner.ready.wait_timeout(st, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -572,8 +567,9 @@ impl ExpertCache {
             let inside = (p.offset_of(e) % DIRECT_ALIGN as u64) as usize;
             // SAFETY: the slot region holds this part (sized in slot_bytes_for) and is
             // not written while the slot is pinned and ready.
-            let data =
-                unsafe { std::slice::from_raw_parts(inner.region.as_ptr().add(base + inner.part_off[i] + inside), p.bytes) };
+            let data = unsafe {
+                std::slice::from_raw_parts(inner.region.as_ptr().add(base + inner.part_off[i] + inside), p.bytes)
+            };
             QMat { ty: p.ty, rows: p.rows, cols: p.cols, data }
         };
         ExpertView { gate: mk(0), up: mk(1), down: mk(2) }
@@ -649,21 +645,19 @@ impl ExpertCache {
     }
 
     pub fn rates(&self) -> (u64, u64) {
-        (
-            self.inner.prefetch_limiter.rate.load(Ordering::Relaxed),
-            self.inner.io_limiter.rate.load(Ordering::Relaxed),
-        )
+        (self.inner.prefetch_limiter.rate.load(Ordering::Relaxed), self.inner.io_limiter.rate.load(Ordering::Relaxed))
     }
 
     /// Experts of `layer` currently in memory (ready).
     pub fn resident(&self, layer: usize) -> Vec<usize> {
         let st = self.lock();
         let n = self.inner.n_expert;
-        (0..n).filter(|&e| {
-            let s = st.map[layer * n + e];
-            s != NONE && st.slots[s as usize].status == Status::Ready
-        })
-        .collect()
+        (0..n)
+            .filter(|&e| {
+                let s = st.map[layer * n + e];
+                s != NONE && st.slots[s as usize].status == Status::Ready
+            })
+            .collect()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -682,7 +676,11 @@ impl ExpertCache {
             hits,
             misses,
             inflight_hits: inflight,
-            hit_rate: if hits + misses + inflight > 0 { (hits + inflight) as f64 / (hits + misses + inflight) as f64 } else { 0.0 },
+            hit_rate: if hits + misses + inflight > 0 {
+                (hits + inflight) as f64 / (hits + misses + inflight) as f64
+            } else {
+                0.0
+            },
             evictions: c.evictions.load(Ordering::Relaxed),
             prefetch_issued: c.prefetch_issued.load(Ordering::Relaxed),
             prefetch_used: c.prefetch_used.load(Ordering::Relaxed),

@@ -70,10 +70,8 @@ impl Governor {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(GovernorStatus::default()));
         let (s2, st2) = (stop.clone(), status.clone());
-        let handle = std::thread::Builder::new()
-            .name("tubali-governor".into())
-            .spawn(move || run(cache, opts, s2, st2))
-            .ok();
+        let handle =
+            std::thread::Builder::new().name("tubali-governor".into()).spawn(move || run(cache, opts, s2, st2)).ok();
         Governor { stop, status, handle }
     }
 
@@ -149,11 +147,13 @@ fn run(cache: Arc<ExpertCache>, o: GovernorOptions, stop: Arc<AtomicBool>, statu
             let measured = (cache.stats().bytes_read / 4).max(o.min_prefetch_rate);
             prefetch_rate = if prefetch_rate == 0 { measured } else { (prefetch_rate / 2).max(o.min_prefetch_rate) };
             cache.set_rates(prefetch_rate, io_rate);
-            st.last_action = format!("slowed prefetch to {}/s (I/O pressure {ip:.1}%)", crate::fmt_bytes(prefetch_rate));
+            st.last_action =
+                format!("slowed prefetch to {}/s (I/O pressure {ip:.1}%)", crate::fmt_bytes(prefetch_rate));
         } else if prefetch_rate != base_prefetch && ip < o.io_pressure_low {
             io_calm += 1;
             if io_calm >= 6 {
-                prefetch_rate = if base_prefetch == 0 && prefetch_rate >= 1 << 30 { 0 } else { prefetch_rate.saturating_mul(2) };
+                prefetch_rate =
+                    if base_prefetch == 0 && prefetch_rate >= 1 << 30 { 0 } else { prefetch_rate.saturating_mul(2) };
                 if base_prefetch != 0 {
                     prefetch_rate = prefetch_rate.min(base_prefetch);
                 }

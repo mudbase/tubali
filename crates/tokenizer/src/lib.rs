@@ -96,7 +96,8 @@ fn byte_encoder() -> [char; 256] {
 
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN2: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pre-tokenizer regexes for a `tokenizer.ggml.pre` value (applied one after the other).
 fn pre_regexes(pre: &str) -> Result<Vec<&'static str>, Error> {
@@ -543,7 +544,12 @@ impl Tokenizer {
             let (ls, rs) = (syms[l as usize], syms[r as usize]);
             let t = &text[ls.start..rs.start + rs.len];
             if let Some(&id) = self.to_id.get(t) {
-                heap.push(SpmBigram { score: self.scores[id as usize], left: l as usize, right: r as usize, size: t.len() });
+                heap.push(SpmBigram {
+                    score: self.scores[id as usize],
+                    left: l as usize,
+                    right: r as usize,
+                    size: t.len(),
+                });
                 rev.insert(t.to_string(), (l as usize, r as usize));
             }
         };
@@ -710,9 +716,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn vocab_dir() -> Option<PathBuf> {
-        let d = std::env::var("TUBALI_VOCAB_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../refs/llama.cpp/models")
-        });
+        let d = std::env::var("TUBALI_VOCAB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../refs/llama.cpp/models"));
         d.exists().then_some(d)
     }
 
@@ -748,7 +754,9 @@ mod tests {
     fn reference_vocabularies() {
         let mut total_ok = 0;
         let mut total = 0;
-        for name in ["qwen2", "llama-bpe", "llama-spm", "gpt-2", "refact", "starcoder", "phi-3", "falcon", "mpt", "command-r"] {
+        for name in
+            ["qwen2", "llama-bpe", "llama-spm", "gpt-2", "refact", "starcoder", "phi-3", "falcon", "mpt", "command-r"]
+        {
             let (ok, n) = check_vocab(name);
             eprintln!("{name}: {ok}/{n}");
             total_ok += ok;

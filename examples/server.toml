@@ -1,0 +1,38 @@
+# Two customers sharing one model on one server.
+# Make each key with `tubali keygen <id>` and paste the sha256 line here; give the key itself to the customer.
+#
+#   tubali serve --config examples/server.toml
+
+[server]
+listen = "127.0.0.1:8080"
+model = "granite-3.1-1b-a400m-instruct-Q4_K_M.gguf"   # relative to this file
+model_name = "granite-3.1-1b-a400m"
+# admin_key = "sha256:..."     # for /admin/usage, /admin/status and /metrics
+usage_log = "usage.jsonl"      # one JSON line per finished request; quotas are rebuilt from it at start
+max_running = 16               # requests generating at once
+max_context = 4096             # tokens per request, prompt and completion together
+default_max_tokens = 512
+
+[engine]
+threads = 4
+budget = "2G"                  # hard ceiling: weights, KV cache, buffers and expert cache
+kv_tokens = 16384              # KV cache shared by all running requests
+adaptive = true                # give expert memory back when the machine runs short
+
+[[tenant]]
+id = "acme"
+name = "Acme Ltd"
+keys = ["sha256:0000000000000000000000000000000000000000000000000000000000000000"]
+weight = 2                     # twice the share of a weight-1 customer when the server is busy
+max_concurrent = 4
+max_queue = 32
+tokens_per_minute = 20000
+monthly_tokens = 5000000
+max_tokens = 1024
+
+[[tenant]]
+id = "small-shop"
+keys = ["sha256:1111111111111111111111111111111111111111111111111111111111111111"]
+max_concurrent = 1
+tokens_per_minute = 3000
+monthly_tokens = 200000

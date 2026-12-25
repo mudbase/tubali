@@ -17,8 +17,8 @@ LIMIT_MB=$2
 THREADS=${3:-2}
 PROMPT=${4:-64}
 GEN=${5:-64}
-LLAMA_BENCH=${LLAMA_BENCH:-/home/claude/refs/llama.cpp/build/bin/llama-bench}
-TUBALI=${TUBALI:-/home/claude/tubali/target/release/tubali}
+LLAMA_BENCH=${LLAMA_BENCH:-llama-bench}
+TUBALI=${TUBALI:-$(cd "$(dirname "$0")/.." && pwd)/target/release/tubali}
 CG=/sys/fs/cgroup/memory/tbench
 OUT=/tmp/limit_out.txt
 

@@ -243,11 +243,7 @@ fn parse_file(path: &Path, file_index: usize) -> Result<ParsedFile> {
         let v = r.value(ty, 0)?;
         kv.push((key, v));
     }
-    let alignment = kv
-        .iter()
-        .find(|(k, _)| k == "general.alignment")
-        .and_then(|(_, v)| v.as_u64())
-        .unwrap_or(32);
+    let alignment = kv.iter().find(|(k, _)| k == "general.alignment").and_then(|(_, v)| v.as_u64()).unwrap_or(32);
     if alignment == 0 || !alignment.is_power_of_two() || alignment > 1 << 20 {
         return Err(Error::Format(format!("bad alignment {alignment}")));
     }
@@ -278,9 +274,10 @@ fn parse_file(path: &Path, file_index: usize) -> Result<ParsedFile> {
     let data_start = (r.pos + alignment - 1) / alignment * alignment;
     let mut tensors = Vec::with_capacity(raw.len());
     for (name, shape, ty, rel) in raw {
-        let n: u64 = shape.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).ok_or_else(|| {
-            Error::Format(format!("tensor {name} is too large"))
-        })?;
+        let n: u64 = shape
+            .iter()
+            .try_fold(1u64, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| Error::Format(format!("tensor {name} is too large")))?;
         if shape[0] % ty.block_size() as u64 != 0 {
             return Err(Error::Format(format!(
                 "tensor {name}: row of {} is not a whole number of {} blocks",
@@ -288,9 +285,8 @@ fn parse_file(path: &Path, file_index: usize) -> Result<ParsedFile> {
             )));
         }
         let nbytes = n / ty.block_size() as u64 * ty.type_size() as u64;
-        let offset = data_start
-            .checked_add(rel)
-            .ok_or_else(|| Error::Format(format!("tensor {name} offset overflows")))?;
+        let offset =
+            data_start.checked_add(rel).ok_or_else(|| Error::Format(format!("tensor {name} offset overflows")))?;
         if rel % alignment != 0 {
             return Err(Error::Format(format!("tensor {name} is not aligned")));
         }
@@ -307,10 +303,7 @@ fn parse_file(path: &Path, file_index: usize) -> Result<ParsedFile> {
 
 /// Paths of every shard of a split model, given the first shard.
 fn shard_paths(first: &Path, count: u32) -> Result<Vec<PathBuf>> {
-    let name = first
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| Error::Format("bad file name".into()))?;
+    let name = first.file_name().and_then(|s| s.to_str()).ok_or_else(|| Error::Format("bad file name".into()))?;
     let marker = format!("-00001-of-{count:05}.gguf");
     let prefix = name.strip_suffix(&marker).ok_or_else(|| {
         Error::Format(format!("{name} is part of a split model; pass the -00001-of-{count:05}.gguf file"))
@@ -323,12 +316,8 @@ impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
         let path = path.as_ref();
         let first = parse_file(path, 0)?;
-        let split_count = first
-            .kv
-            .iter()
-            .find(|(k, _)| k == "split.count")
-            .and_then(|(_, v)| v.as_u64())
-            .unwrap_or(1) as u32;
+        let split_count =
+            first.kv.iter().find(|(k, _)| k == "split.count").and_then(|(_, v)| v.as_u64()).unwrap_or(1) as u32;
         let mut paths = vec![path.to_path_buf()];
         let mut file_sizes = vec![first.file_size];
         let version = first.version;

@@ -145,7 +145,8 @@ mod tests {
         let mut s = Sampler::new(SamplingParams::greedy());
         let mut l = vec![0.1, 3.0, -1.0, 2.9];
         assert_eq!(s.sample(&mut l, &[]), 1);
-        let params = SamplingParams { seed: 7, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        let params =
+            SamplingParams { seed: 7, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, ..Default::default() };
         let a: Vec<u32> = {
             let mut s = Sampler::new(params.clone());
             (0..20).map(|_| s.sample(&mut vec![0.0, 0.5, 1.0, 0.2], &[])).collect()

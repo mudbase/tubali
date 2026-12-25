@@ -58,17 +58,24 @@ pub struct Config {
     pub logit_scale: f32,
 }
 
-const SUPPORTED: &[&str] =
-    &["llama", "mistral", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "olmoe", "granite", "granitemoe", "granitemoeshared"];
+const SUPPORTED: &[&str] = &[
+    "llama",
+    "mistral",
+    "qwen2",
+    "qwen3",
+    "qwen2moe",
+    "qwen3moe",
+    "olmoe",
+    "granite",
+    "granitemoe",
+    "granitemoeshared",
+];
 
 impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
         let arch = g.arch().to_string();
         if !SUPPORTED.contains(&arch.as_str()) {
-            return Err(Error::Unsupported(format!(
-                "architecture '{arch}' (supported: {})",
-                SUPPORTED.join(", ")
-            )));
+            return Err(Error::Unsupported(format!("architecture '{arch}' (supported: {})", SUPPORTED.join(", "))));
         }
         let k = |s: &str| format!("{arch}.{s}");
         let req = |s: &str| -> Result<usize> {
@@ -115,7 +122,8 @@ impl Config {
             "olmoe" => QkNorm::Full,
             _ => QkNorm::None,
         };
-        let default_norm = matches!(arch.as_str(), "llama" | "mistral" | "qwen3moe" | "granitemoe" | "granitemoeshared");
+        let default_norm =
+            matches!(arch.as_str(), "llama" | "mistral" | "qwen3moe" | "granitemoe" | "granitemoeshared");
         let norm_topk = g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
         let gating = match g.get_u64(&k("expert_gating_func")) {
             Some(2) => Gating::Sigmoid,

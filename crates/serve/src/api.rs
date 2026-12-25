@@ -44,7 +44,9 @@ pub fn router(state: Arc<AppState>, body_limit: usize) -> Router {
         .route("/admin/usage", get(admin_usage))
         .route("/admin/status", get(admin_status))
         .route("/metrics", get(metrics))
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "invalid_request_error", Some("not_found"), "no such endpoint") })
+        .fallback(|| async {
+            error(StatusCode::NOT_FOUND, "invalid_request_error", Some("not_found"), "no such endpoint")
+        })
         .layer(axum::extract::DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
@@ -177,7 +179,13 @@ fn new_id(st: &AppState, prefix: &str) -> String {
 }
 
 /// Validate, check the tenant's limits and hand the request to the scheduler.
-fn submit(st: &AppState, tenant: Arc<Tenant>, c: &Common, prompt: Vec<u32>, prefix: &str) -> Result<Prepared, Response> {
+fn submit(
+    st: &AppState,
+    tenant: Arc<Tenant>,
+    c: &Common,
+    prompt: Vec<u32>,
+    prefix: &str,
+) -> Result<Prepared, Response> {
     if c.n.unwrap_or(1) != 1 {
         return Err(bad("only n = 1 is supported"));
     }
@@ -258,17 +266,30 @@ fn submit(st: &AppState, tenant: Arc<Tenant>, c: &Common, prompt: Vec<u32>, pref
 
     if let Err(refusal) = tenant.admit(prompt.len()) {
         return Err(match refusal {
-            Refusal::QueueFull => error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", Some("rate_limit_exceeded"), refusal.to_string()),
+            Refusal::QueueFull => error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                Some("rate_limit_exceeded"),
+                refusal.to_string(),
+            ),
             Refusal::RateLimited { retry_after_s } => {
-                let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", Some("rate_limit_exceeded"), refusal.to_string());
+                let mut r = error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    Some("rate_limit_exceeded"),
+                    refusal.to_string(),
+                );
                 if let Ok(v) = HeaderValue::from_str(&retry_after_s.to_string()) {
                     r.headers_mut().insert(header::RETRY_AFTER, v);
                 }
                 r
             }
-            Refusal::QuotaExhausted => {
-                error(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota", Some("insufficient_quota"), refusal.to_string())
-            }
+            Refusal::QuotaExhausted => error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "insufficient_quota",
+                Some("insufficient_quota"),
+                refusal.to_string(),
+            ),
         });
     }
     let (tx, rx) = mpsc::unbounded_channel();
@@ -285,7 +306,12 @@ fn submit(st: &AppState, tenant: Arc<Tenant>, c: &Common, prompt: Vec<u32>, pref
     };
     if st.sched.submit(job).is_err() {
         tenant.finish(0, 0, 0.0, 0);
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "server_error", Some("shutting_down"), "the server is shutting down"));
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("shutting_down"),
+            "the server is shutting down",
+        ));
     }
     Ok(Prepared {
         rx,
@@ -411,11 +437,14 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
     tokio::spawn(async move {
         let chunk = |choice: Value| {
             SseEvent::default().data(
-                json!({ "id": p.id, "object": object, "created": p.created, "model": model, "choices": [choice] }).to_string(),
+                json!({ "id": p.id, "object": object, "created": p.created, "model": model, "choices": [choice] })
+                    .to_string(),
             )
         };
         if chat {
-            let first = chunk(json!({ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": Value::Null }));
+            let first = chunk(
+                json!({ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": Value::Null }),
+            );
             if tx.send(Ok(first)).await.is_err() {
                 return;
             }
@@ -426,22 +455,28 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
                     if chat {
                         vec![chunk(json!({ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }))]
                     } else {
-                        vec![chunk(json!({ "index": 0, "text": t, "logprobs": Value::Null, "finish_reason": Value::Null }))]
+                        vec![chunk(
+                            json!({ "index": 0, "text": t, "logprobs": Value::Null, "finish_reason": Value::Null }),
+                        )]
                     }
                 }
                 Event::Done(s) => {
                     let last = if chat {
                         chunk(json!({ "index": 0, "delta": {}, "finish_reason": s.finish_reason }))
                     } else {
-                        chunk(json!({ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": s.finish_reason }))
+                        chunk(
+                            json!({ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": s.finish_reason }),
+                        )
                     };
                     let mut v = vec![last];
                     if p.include_usage {
-                        v.push(SseEvent::default().data(
-                            json!({ "id": p.id, "object": object, "created": p.created, "model": model,
+                        v.push(
+                            SseEvent::default().data(
+                                json!({ "id": p.id, "object": object, "created": p.created, "model": model,
                                     "choices": [], "usage": usage(&s), "timings": timings(&s) })
-                            .to_string(),
-                        ));
+                                .to_string(),
+                            ),
+                        );
                     }
                     v.push(SseEvent::default().data("[DONE]"));
                     v
@@ -536,7 +571,9 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
         ("tubali_prompt_tokens_total", "counter", "Prompt tokens processed", |u| u.prompt_tokens as f64),
         ("tubali_completion_tokens_total", "counter", "Tokens generated", |u| u.completion_tokens as f64),
         ("tubali_compute_seconds_total", "counter", "Model time attributed to the tenant", |u| u.compute_seconds),
-        ("tubali_disk_read_bytes_total", "counter", "Expert bytes read from disk, attributed to the tenant", |u| u.disk_read_bytes as f64),
+        ("tubali_disk_read_bytes_total", "counter", "Expert bytes read from disk, attributed to the tenant", |u| {
+            u.disk_read_bytes as f64
+        }),
     ];
     for (name, kind, help, f) in per_tenant {
         family(&mut o, name, kind, help);
@@ -589,7 +626,11 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
         ("tubali_expert_misses_total", "Expert lookups read from disk", &["expert_cache", "misses"]),
         ("tubali_expert_evictions_total", "Experts evicted", &["expert_cache", "evictions"]),
         ("tubali_expert_read_bytes_total", "Expert bytes read from disk", &["expert_cache", "bytes_read"]),
-        ("tubali_expert_wait_seconds_total", "Compute time spent waiting for disk", &["expert_cache", "compute_wait_seconds"]),
+        (
+            "tubali_expert_wait_seconds_total",
+            "Compute time spent waiting for disk",
+            &["expert_cache", "compute_wait_seconds"],
+        ),
     ];
     for (name, help, path) in counters {
         if let Some(v) = num(&e, path) {

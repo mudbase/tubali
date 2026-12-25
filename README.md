@@ -6,6 +6,8 @@ Tubali is an inference engine and multi-customer server written in Rust. It keep
 
 One server process serves many customers: each gets API keys, a fair share of the model, rate limits, quotas and a usage record you can bill from.
 
+Tubali is built by [Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali), and it is going into the Mudbase backend so apps get private AI on the same server as their data. Want an app with AI, without running servers? [Build it in Mudbase Studio](https://studio.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali).
+
 ## Results
 
 Machine: cloud VM with 2 vCPUs (Intel Xeon, AVX-512), 7.8 GB RAM, virtual NVMe disk (about 2.3 GB/s). Model: IBM Granite 3.1 1B-A400M Instruct, Q4_K_M, 784 MiB file. llama.cpp built from source the same day. Each engine runs alone inside a cgroup memory limit (`bench/limit.sh`), page cache emptied before each run.
@@ -143,11 +145,27 @@ Not yet: GPUs, IQ quantization types, DeepSeek's attention (MLA), hybrid models 
 cargo test --release                 # kernels, quantizers, tokenizer (460 reference cases), server
 tools/check_matrix.sh                # every test model against llama.cpp, plus streaming and batch checks
 bench/limit.sh MODEL 400             # each engine inside a 400 MiB memory limit
+bench/make_db.py                     # the 490 MB SQLite database for the next line
 bench/cotenant.sh MODEL 1200 560     # a database and an engine sharing 1200 MiB
 TUBALI_PROFILE=1 $T bench MODEL      # time spent in each part of the model
 ```
 
-`bench/limit.sh` and `bench/cotenant.sh` set cgroup memory limits and empty the page cache: run them on a test machine.
+`bench/limit.sh` and `bench/cotenant.sh` set cgroup (v1) memory limits and empty the page cache: run them as root on a test machine, with llama.cpp's `llama-bench` on the PATH. The tokenizer and chat-template tests use llama.cpp's reference files when `TUBALI_VOCAB_DIR` and `TUBALI_TEMPLATE_DIR` point at them, and skip otherwise.
+
+## Docs
+
+- [Architecture](docs/architecture.md): memory plan, expert cache, prefetching, kernels, batch invariance
+- [Server](docs/server.md): configuration, endpoints, scheduling, limits and metering
+- [Benchmarks](docs/benchmarks.md): every number above, how it was measured and how to reproduce it
+- [Examples](examples/): the TypeScript SDK, the OpenAI Python client, a multi-customer config
+
+## Use it with Mudbase
+
+[Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali) is a backend for apps (database, auth, storage, functions and payments in one place) and [Mudbase Studio](https://studio.mudbase.dev/?utm_source=github&utm_medium=oss&utm_campaign=tubali) builds those apps from a description. We are building Tubali into the backend, so every project can call a private model that runs next to its database and is metered like the rest of the platform. Until then, any app Studio builds can call your own Tubali server with the SDK above.
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
 
 ## License
 

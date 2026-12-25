@@ -3,7 +3,12 @@
 //
 //   llama_logits <model.gguf> <out.bin> <threads> <comma-separated token ids> [all]
 //
-// Without "all" only the last position's logits are written.
+// Without "all" only the last position's logits are written. NO_REPACK=1 turns off
+// llama.cpp's repacked weight layouts. Build it against a llama.cpp checkout:
+//
+//   g++ -O2 -std=c++17 tools/llama_logits.cpp -I$LLAMA/include -I$LLAMA/ggml/include \
+//       -L$LLAMA/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$LLAMA/build/bin \
+//       -Wno-deprecated-declarations -o llama_logits
 #include "llama.h"
 #include <cstdio>
 #include <cstdlib>

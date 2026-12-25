@@ -92,8 +92,20 @@ fn strftime_now(fmt: String) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    const MONTHS: [&str; 12] =
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
     let month_name = MONTHS[(m - 1) as usize];
     let mut out = String::new();
     let mut it = fmt.chars();
@@ -164,7 +176,8 @@ impl ChatTemplate {
                     if !pending.is_empty() {
                         if m.role == "user" {
                             let c = m.content.text();
-                            m.content = Content::Text(if c.is_empty() { pending.clone() } else { format!("{pending}\n{c}") });
+                            m.content =
+                                Content::Text(if c.is_empty() { pending.clone() } else { format!("{pending}\n{c}") });
                         } else {
                             out.push(Message { role: "user".into(), content: Content::Text(pending.clone()) });
                         }
@@ -204,9 +217,7 @@ mod tests {
     #[test]
     fn chatml_fallback() {
         let t = ChatTemplate::new(None, "", "").unwrap();
-        let s = t
-            .render(&[Message { role: "user".into(), content: Content::Text("hi".into()) }], true)
-            .unwrap();
+        let s = t.render(&[Message { role: "user".into(), content: Content::Text("hi".into()) }], true).unwrap();
         assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
     }
 
@@ -229,7 +240,8 @@ mod tests {
 
     #[test]
     fn python_methods_work() {
-        let src = "{% for m in messages %}{{ m.content.strip() }}{% if m.role.startswith('u') %}!{% endif %}{% endfor %}";
+        let src =
+            "{% for m in messages %}{{ m.content.strip() }}{% if m.role.startswith('u') %}!{% endif %}{% endfor %}";
         let t = ChatTemplate::new(Some(src), "", "").unwrap();
         let s = t.render(&[Message { role: "user".into(), content: Content::Text("  x ".into()) }], false).unwrap();
         assert_eq!(s, "x!");

@@ -8,7 +8,12 @@ use tubali_engine::{
 };
 
 #[derive(Parser)]
-#[command(name = "tubali", version, about = "Run mixture-of-experts models on CPU servers within a hard memory budget")]
+#[command(
+    name = "tubali",
+    version,
+    about = "Run mixture-of-experts models on CPU servers within a hard memory budget",
+    after_help = "Docs: https://github.com/mudbase/tubali\nTubali is built by Mudbase. Build an app with private AI in Mudbase Studio: https://studio.mudbase.dev"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -251,7 +256,9 @@ fn load_with(path: &PathBuf, opts: EngineOptions, quiet: bool) -> Result<Engine,
         eprintln!("memory: {}", e.plan.describe());
         if let Some(c) = e.cache() {
             if !c.direct_io() {
-                eprintln!("note: direct I/O is not available here; reads go through the page cache and are dropped after use");
+                eprintln!(
+                    "note: direct I/O is not available here; reads go through the page cache and are dropped after use"
+                );
             }
         }
     }
@@ -273,7 +280,11 @@ fn run(cli: Cli) -> Result<(), String> {
             let msgs: Vec<tubali_serve::chat::Message> =
                 serde_json::from_str(&messages).map_err(|e| format!("messages: {e}"))?;
             let text_of = |t: Option<u32>| t.and_then(|t| tok.token_text(t)).unwrap_or("").to_string();
-            let tmpl = tubali_serve::chat::ChatTemplate::new(tok.chat_template.as_deref(), &text_of(tok.bos), &text_of(tok.eos))?;
+            let tmpl = tubali_serve::chat::ChatTemplate::new(
+                tok.chat_template.as_deref(),
+                &text_of(tok.bos),
+                &text_of(tok.eos),
+            )?;
             let text = tmpl.render(&msgs, true)?;
             println!("{text}");
             if tokens {
@@ -332,7 +343,10 @@ fn run(cli: Cli) -> Result<(), String> {
             for t in &g.tensors {
                 *types.entry(t.ty.name().to_string()).or_default() += t.nbytes;
             }
-            println!("tensor types: {}", types.iter().map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect::<Vec<_>>().join(", "));
+            println!(
+                "tensor types: {}",
+                types.iter().map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect::<Vec<_>>().join(", ")
+            );
             if let Some(b) = budget {
                 let need = trunk + cfg.kv_bytes_per_token() as u64 * ctx as u64;
                 println!(
@@ -356,8 +370,10 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Logits { model, tokens, out, all, eng } => {
             let mut e = load(&model, &eng, true)?;
-            let ids: Vec<u32> =
-                tokens.split(',').map(|s| s.trim().parse().map_err(|_| format!("bad token id '{s}'"))).collect::<Result<_, _>>()?;
+            let ids: Vec<u32> = tokens
+                .split(',')
+                .map(|s| s.trim().parse().map_err(|_| format!("bad token id '{s}'")))
+                .collect::<Result<_, _>>()?;
             let mut seq = e.new_sequence(ids.len()).map_err(|e| e.to_string())?;
             let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
             let mut write = |l: &[f32]| {
@@ -366,7 +382,9 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             if all {
                 for &t in &ids {
-                    let o = e.forward(&mut [BatchItem { seq: &mut seq, tokens: &[t], logits: true }]).map_err(|e| e.to_string())?;
+                    let o = e
+                        .forward(&mut [BatchItem { seq: &mut seq, tokens: &[t], logits: true }])
+                        .map_err(|e| e.to_string())?;
                     write(&o[0])?;
                 }
             } else {

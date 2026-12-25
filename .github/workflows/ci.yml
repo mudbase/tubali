@@ -1,0 +1,28 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # llama.cpp's reference vocabularies and chat templates, for the tokenizer and template tests
+      - run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/ggml-org/llama.cpp "$RUNNER_TEMP/llama.cpp"
+          git -C "$RUNNER_TEMP/llama.cpp" sparse-checkout set models
+      - run: cargo test --release --workspace
+        env:
+          TUBALI_VOCAB_DIR: ${{ runner.temp }}/llama.cpp/models
+          TUBALI_TEMPLATE_DIR: ${{ runner.temp }}/llama.cpp/models/templates
+  sdk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build && npm test

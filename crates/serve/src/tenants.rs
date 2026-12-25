@@ -71,7 +71,9 @@ fn parse_key_spec(spec: &str) -> Result<[u8; 32], String> {
         }
         Ok(out)
     } else {
-        eprintln!("warning: a tenant key is stored in clear in the config; use `tubali keygen` and store its sha256: digest");
+        eprintln!(
+            "warning: a tenant key is stored in clear in the config; use `tubali keygen` and store its sha256: digest"
+        );
         Ok(hash_key(spec))
     }
 }

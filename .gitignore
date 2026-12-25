@@ -5,3 +5,4 @@ node_modules
 dist
 sdk/typescript/node_modules
 sdk/typescript/dist
+bench/kv.sqlite

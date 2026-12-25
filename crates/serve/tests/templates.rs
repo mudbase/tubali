@@ -15,9 +15,11 @@ fn real_templates_render() {
         eprintln!("skipping: no templates at {dir}");
         return;
     };
-    let mut paths: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "jinja")).collect();
+    let mut paths: Vec<_> =
+        rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "jinja")).collect();
     paths.sort();
-    let convo = [msg("system", "You are terse."), msg("user", "Hi"), msg("assistant", "Hello."), msg("user", "Name a fruit.")];
+    let convo =
+        [msg("system", "You are terse."), msg("user", "Hi"), msg("assistant", "Hello."), msg("user", "Name a fruit.")];
     let mut failed = Vec::new();
     for p in &paths {
         let src = std::fs::read_to_string(p).unwrap();
@@ -33,7 +35,15 @@ fn real_templates_render() {
     for f in &failed {
         eprintln!("  {f}");
     }
-    let must = ["Qwen-Qwen3-0.6B", "meta-llama-Llama-3.1-8B-Instruct", "deepseek-ai-DeepSeek-V3.1", "mistralai-Mistral-Nemo-Instruct-2407", "ibm-granite-granite-3.3-2B-Instruct", "openai-gpt-oss-120b", "microsoft-Phi-3.5-mini-instruct"];
+    let must = [
+        "Qwen-Qwen3-0.6B",
+        "meta-llama-Llama-3.1-8B-Instruct",
+        "deepseek-ai-DeepSeek-V3.1",
+        "mistralai-Mistral-Nemo-Instruct-2407",
+        "ibm-granite-granite-3.3-2B-Instruct",
+        "openai-gpt-oss-120b",
+        "microsoft-Phi-3.5-mini-instruct",
+    ];
     for m in must {
         assert!(!failed.iter().any(|f| f.starts_with(m)), "{m} must render");
     }

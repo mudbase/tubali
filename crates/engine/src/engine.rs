@@ -256,8 +256,20 @@ impl Scratch {
 
 /// Time spent in each part of the forward pass (set TUBALI_PROFILE=1).
 pub const PHASES: [&str; 14] = [
-    "embed", "qkv", "rope_kv", "attention", "attn_out", "router", "predict", "gather", "experts_gate_up",
-    "experts_act", "experts_down", "combine_shared", "lm_head", "dense_ffn",
+    "embed",
+    "qkv",
+    "rope_kv",
+    "attention",
+    "attn_out",
+    "router",
+    "predict",
+    "gather",
+    "experts_gate_up",
+    "experts_act",
+    "experts_down",
+    "combine_shared",
+    "lm_head",
+    "dense_ffn",
 ];
 
 struct Prof {
@@ -329,7 +341,11 @@ impl Engine {
         Self::load_with_progress(path, opts, &|_, _| {})
     }
 
-    pub fn load_with_progress(path: impl AsRef<Path>, opts: EngineOptions, progress: &dyn Fn(u64, u64)) -> Result<Engine> {
+    pub fn load_with_progress(
+        path: impl AsRef<Path>,
+        opts: EngineOptions,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<Engine> {
         let path = path.as_ref().to_path_buf();
         let g = Gguf::open(&path)?;
         let cfg = Config::from_gguf(&g)?;
@@ -437,7 +453,10 @@ impl Engine {
             let mut slots = slots_with(scratch);
             if let Some(n) = opts.cache_slots {
                 if n > slots {
-                    return Err(Error::Budget(format!("{n} expert slots do not fit the budget of {}", fmt_bytes(budget))));
+                    return Err(Error::Budget(format!(
+                        "{n} expert slots do not fit the budget of {}",
+                        fmt_bytes(budget)
+                    )));
                 }
                 slots = n;
             }
@@ -882,7 +901,9 @@ impl Engine {
                             project(pool, nr, &xp, t, d, &mut s.c, &mut lg, ne)?;
                             let mut votes = vec![0f32; ne];
                             for r in 0..t {
-                                for (rank, e) in top_k(&lg[r * ne..(r + 1) * ne], (k + 2).min(ne)).into_iter().enumerate() {
+                                for (rank, e) in
+                                    top_k(&lg[r * ne..(r + 1) * ne], (k + 2).min(ne)).into_iter().enumerate()
+                                {
                                     votes[e] += 1.0 + 1.0 / (rank as f32 + 1.0);
                                 }
                             }
@@ -924,10 +945,8 @@ impl Engine {
                     };
                     match (resident, cache) {
                         (Some([tg, tu, tdn]), _) => {
-                            let views: Vec<(usize, ExpertView)> = needed
-                                .iter()
-                                .map(|&e| (e, resident_view(tg, tu, tdn, e)))
-                                .collect();
+                            let views: Vec<(usize, ExpertView)> =
+                                needed.iter().map(|&e| (e, resident_view(tg, tu, tdn, e))).collect();
                             let wt = ctx.wave(&views)?;
                             wave_t.iter_mut().zip(wt).for_each(|(a, b)| *a += b);
                         }
@@ -936,7 +955,8 @@ impl Engine {
                             pending.reverse(); // pop from the back in ascending order
                             let mut held: Vec<(usize, u32)> = Vec::new();
                             let mut prefetched = false;
-                            let next = if prefetch && l + 1 < cfg.n_layer { predicted[l + 1].clone() } else { Vec::new() };
+                            let next =
+                                if prefetch && l + 1 < cfg.n_layer { predicted[l + 1].clone() } else { Vec::new() };
                             let r = (|| -> Result<()> {
                                 let mut stalled = Instant::now();
                                 while !pending.is_empty() || !held.is_empty() {
@@ -960,7 +980,9 @@ impl Engine {
                                     if held.is_empty() {
                                         // Every slot is busy with reads in flight: wait for one to land.
                                         if stalled.elapsed().as_secs() > 60 {
-                                            return Err(Error::Budget("no expert slot became free within a minute".into()));
+                                            return Err(Error::Budget(
+                                                "no expert slot became free within a minute".into(),
+                                            ));
                                         }
                                         c.wait_progress(std::time::Duration::from_millis(50));
                                         continue;
@@ -1271,7 +1293,16 @@ fn project_many(
 }
 
 /// out[t, rows] = W . x[t, cols], quantizing x for W's type.
-fn project(pool: &ThreadPool, wt: &Tensor, x: &[f32], t: usize, cols: usize, act: &mut Act, out: &mut [f32], rows: usize) -> Result<()> {
+fn project(
+    pool: &ThreadPool,
+    wt: &Tensor,
+    x: &[f32],
+    t: usize,
+    cols: usize,
+    act: &mut Act,
+    out: &mut [f32],
+    rows: usize,
+) -> Result<()> {
     let m = wt.mat();
     if m.cols != cols || m.rows != rows {
         return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));

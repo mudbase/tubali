@@ -118,7 +118,11 @@ pub struct SharedExpert {
 }
 
 pub enum Ffn {
-    Dense { gate: Tensor, up: Tensor, down: Tensor },
+    Dense {
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+    },
     Moe {
         router: Tensor,
         shared: Option<SharedExpert>,
@@ -209,11 +213,8 @@ impl<'a> Loader<'a> {
                 }
             }
             LoadMode::Ram | LoadMode::Stream => {
-                let wanted: Vec<&TensorInfo> = g
-                    .tensors
-                    .iter()
-                    .filter(|t| mode == LoadMode::Ram || !is_expert_tensor(&t.name))
-                    .collect();
+                let wanted: Vec<&TensorInfo> =
+                    g.tensors.iter().filter(|t| mode == LoadMode::Ram || !is_expert_tensor(&t.name)).collect();
                 let mut total = 0usize;
                 for t in &wanted {
                     l.arena_off.insert(t.name.clone(), total);
@@ -295,9 +296,7 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         if !tubali_core::quant::is_supported(t.ty) && !t.name.starts_with("token_embd") {
             return Err(Error::Unsupported(format!(
                 "tensor {} is {} ({})",
-                t.name,
-                t.ty,
-                "re-quantize the model to Q4_K_M, Q5_K_M, Q6_K, Q8_0 or Q4_0"
+                t.name, t.ty, "re-quantize the model to Q4_K_M, Q5_K_M, Q6_K, Q8_0 or Q4_0"
             )));
         }
         if t.name.contains("gate_up_exps") {
@@ -318,7 +317,8 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
         let n = |s: &str| format!("blk.{i}.{s}");
-        let attn_norm = l.vec(&n("attn_norm.weight"))?.ok_or_else(|| Error::Format(format!("missing blk.{i}.attn_norm")))?;
+        let attn_norm =
+            l.vec(&n("attn_norm.weight"))?.ok_or_else(|| Error::Format(format!("missing blk.{i}.attn_norm")))?;
         let ffn_norm = l
             .vec(&n("ffn_norm.weight"))?
             .or(l.vec(&n("post_attention_norm.weight"))?)
@@ -351,7 +351,11 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
             };
             Ffn::Moe { router, shared, layout, resident }
         } else {
-            Ffn::Dense { gate: l.get(&n("ffn_gate.weight"))?, up: l.get(&n("ffn_up.weight"))?, down: l.get(&n("ffn_down.weight"))? }
+            Ffn::Dense {
+                gate: l.get(&n("ffn_gate.weight"))?,
+                up: l.get(&n("ffn_up.weight"))?,
+                down: l.get(&n("ffn_down.weight"))?,
+            }
         };
         layers.push(Layer {
             attn_norm,

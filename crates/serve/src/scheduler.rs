@@ -134,7 +134,12 @@ fn longest_stop(stop: &[String]) -> usize {
 /// Send any text that can no longer be part of a stop string. Returns true if a stop string was hit.
 fn flush_text(r: &mut Running, final_flush: bool) -> bool {
     let stop = &r.job.stop;
-    if let Some(pos) = stop.iter().filter(|s| !s.is_empty()).filter_map(|s| r.text[r.sent..].find(s.as_str()).map(|p| r.sent + p)).min() {
+    if let Some(pos) = stop
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| r.text[r.sent..].find(s.as_str()).map(|p| r.sent + p))
+        .min()
+    {
         if pos > r.sent {
             let _ = r.job.events.send(Event::Text(r.text[r.sent..pos].to_string()));
         }
@@ -157,6 +162,13 @@ fn finish(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) {
     if reason != "cancelled" {
         flush_text(r, true);
     }
+    let s = record(r, reason, ledger, model);
+    let _ = r.job.events.send(Event::Done(s));
+    r.finished = Some(reason);
+}
+
+/// Close the books on a request: tenant totals and one line in the usage log.
+fn record(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) -> Summary {
     let now = Instant::now();
     let s = Summary {
         prompt_tokens: r.job.prompt.len(),
@@ -183,11 +195,17 @@ fn finish(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) {
         compute_ms: s.compute_ms,
         disk_read_bytes: s.disk_read_bytes,
     });
-    let _ = r.job.events.send(Event::Done(s));
-    r.finished = Some(reason);
+    s
 }
 
-fn run(mut engine: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>, ledger: Arc<Ledger>, opts: SchedulerOptions, live: Arc<Live>) {
+fn run(
+    mut engine: Engine,
+    tok: Arc<Tokenizer>,
+    rx: Receiver<Job>,
+    ledger: Arc<Ledger>,
+    opts: SchedulerOptions,
+    live: Arc<Live>,
+) {
     let mut waiting: HashMap<String, VecDeque<Job>> = HashMap::new();
     let mut vtime: HashMap<String, f64> = HashMap::new();
     let mut running: Vec<Running> = Vec::new();
@@ -235,10 +253,8 @@ fn run(mut engine: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>, ledger: Arc<L
         }
 
         // ---- admit waiting requests, fairest tenant first
-        let min_active = running
-            .iter()
-            .map(|r| vtime.get(r.job.tenant.id()).copied().unwrap_or(0.0))
-            .fold(f64::INFINITY, f64::min);
+        let min_active =
+            running.iter().map(|r| vtime.get(r.job.tenant.id()).copied().unwrap_or(0.0)).fold(f64::INFINITY, f64::min);
         loop {
             if running.len() >= opts.max_running {
                 break;
@@ -379,8 +395,8 @@ fn run(mut engine: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>, ledger: Arc<L
             Err(e) => {
                 let msg = format!("inference failed: {e}");
                 for r in running.iter_mut().filter(|r| !r.step_tokens.is_empty()) {
+                    record(r, "error", &ledger, &opts.model_name);
                     let _ = r.job.events.send(Event::Error(msg.clone()));
-                    r.job.tenant.finish(r.job.prompt.len() as u64, r.generated as u64, r.compute_s, r.io_bytes as u64);
                     r.finished = Some("error");
                 }
             }

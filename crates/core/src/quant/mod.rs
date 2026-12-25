@@ -100,7 +100,8 @@ pub fn scalar_dot_fn(ty: GgmlType) -> Result<DotFn> {
 pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     use GgmlType::*;
     let n = dst.len();
-    let need = ty.row_bytes(n).ok_or_else(|| Error::Format(format!("{n} values is not a whole number of {ty} blocks")))?;
+    let need =
+        ty.row_bytes(n).ok_or_else(|| Error::Format(format!("{n} values is not a whole number of {ty} blocks")))?;
     if src.len() < need {
         return Err(Error::Format("row data too short".into()));
     }
@@ -328,7 +329,17 @@ impl<'a> QMat<'a> {
 /// Compute `out[t*ldo + r] = dot(w[r], act[t])` for weight rows `r0..r1` and activation
 /// rows `a0..a1`, on the calling thread.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_rows(w: &QMat, act: &Act, a0: usize, a1: usize, out: SyncPtr<f32>, ldo: usize, r0: usize, r1: usize, dot: DotFn) {
+pub fn gemm_rows(
+    w: &QMat,
+    act: &Act,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+    dot: DotFn,
+) {
     let rb = w.row_bytes();
     let base = w.data.as_ptr();
     // Batches: unpack each weight block once for all activations (same results bit for bit).
@@ -426,7 +437,8 @@ mod tests {
         let nb = n / ty.block_size();
         let ts = ty.type_size();
         let mut v: Vec<u8> = (0..nb * ts).map(|_| rng.next() as u8).collect();
-        let mut put = |v: &mut Vec<u8>, off: usize, x: f32| v[off..off + 2].copy_from_slice(&f32_to_f16(x).to_le_bytes());
+        let mut put =
+            |v: &mut Vec<u8>, off: usize, x: f32| v[off..off + 2].copy_from_slice(&f32_to_f16(x).to_le_bytes());
         for b in 0..nb {
             let o = b * ts;
             let s1 = 0.01 + 0.05 * rng.f().abs();
@@ -556,9 +568,35 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 if crate::simd_x86() {
                     let (b, rb, nb, o) = (data.as_ptr(), w.row_bytes(), cols / 256, &mut outs);
-                    let mut run = |f: unsafe fn(*const u8, usize, usize, *const u8, usize, usize, usize, SyncPtr<f32>, usize, usize, usize)| {
+                    let mut run = |f: unsafe fn(
+                        *const u8,
+                        usize,
+                        usize,
+                        *const u8,
+                        usize,
+                        usize,
+                        usize,
+                        SyncPtr<f32>,
+                        usize,
+                        usize,
+                        usize,
+                    )| {
                         let mut v = vec![0f32; toks * rows];
-                        unsafe { f(b, rb, nb, act.row_ptr(0), act.stride, 1, toks, SyncPtr::new(v.as_mut_ptr()), rows, 0, rows) };
+                        unsafe {
+                            f(
+                                b,
+                                rb,
+                                nb,
+                                act.row_ptr(0),
+                                act.stride,
+                                1,
+                                toks,
+                                SyncPtr::new(v.as_mut_ptr()),
+                                rows,
+                                0,
+                                rows,
+                            )
+                        };
                         // row 0 of activations was skipped on purpose: fill it from the first result
                         v[..rows].copy_from_slice(&o[0][..rows]);
                         o.push(v);

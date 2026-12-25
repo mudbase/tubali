@@ -1,0 +1,99 @@
+# Server
+
+`tubali serve MODEL` serves one model on `127.0.0.1:8080` with no keys, for development. For customers, use a config file: `tubali serve --config server.toml` (see [examples/server.toml](../examples/server.toml)). With `--config`, engine settings come from the file and engine flags on the command line are ignored; `MODEL`, `--listen`, `--model-name`, `--max-context`, `--max-running` and `--usage-log` override the file.
+
+## Configuration
+
+### `[server]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `127.0.0.1:8080` | Address to listen on |
+| `model` | | GGUF file (relative paths are relative to the config file) |
+| `model_name` | file name | Name reported by `/v1/models` and in responses |
+| `admin_key` | none | `sha256:` digest of the key for `/admin/*` and `/metrics` |
+| `usage_log` | none | File that gets one JSON line per finished request |
+| `max_running` | 16 | Requests generating at once, across all customers |
+| `prefill_chunk` | 256 | Most prompt tokens read for one request in one step |
+| `default_max_tokens` | 512 | Completion length when a request gives none |
+| `max_context` | 4096 | Longest request, prompt and completion together (also capped by the model and `kv_tokens`) |
+| `body_limit` | `4M` | Largest request body |
+| `chat_template` | from the model | A Jinja template to use instead |
+
+### `[engine]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `threads` | all CPUs | Compute threads |
+| `budget` | available memory minus `reserve` | Hard ceiling for weights, KV cache, buffers and expert cache (`"2G"`, `"512M"`) |
+| `mode` | `auto` | `auto`, `ram`, `stream` or `mmap` |
+| `kv_tokens` | 4096 | KV cache tokens shared by all running requests |
+| `max_batch` | 256 | Most tokens in one step |
+| `io_threads` | 8 | Expert reader threads |
+| `direct_io` | true | Read experts with `O_DIRECT` |
+| `policy` | `lru` | Expert eviction: `lru`, `lfu` or `crf` |
+| `prefetch` | true | Read the next layer's likely experts ahead |
+| `prefetch_inflight` | 16 | Most prefetch reads in flight |
+| `prefetch_rate`, `io_rate` | unlimited | Read rate caps (`"200M"` per second) |
+| `io_priority` | `low` | `normal`, `low` or `idle` |
+| `nice` | 0 | CPU nice value for compute threads |
+| `batch_sched` | false | Run compute threads as `SCHED_BATCH` |
+| `adaptive` | false | Give expert memory back under memory pressure |
+| `cache_slots` | from the budget | Exact number of expert slots (for experiments) |
+| `reserve` | `1G` | Memory left for other programs when the budget is automatic |
+
+### `[[tenant]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `id` | | Name used in the usage log and metrics |
+| `name` | none | Display name |
+| `keys` | | `sha256:` digests from `tubali keygen` (plain keys work, with a warning) |
+| `weight` | 1 | Share of the model when the server is busy |
+| `max_concurrent` | 4 | Requests generating at once |
+| `max_queue` | 32 | Requests waiting beyond those |
+| `tokens_per_minute` | unlimited | Prompt and completion tokens per minute |
+| `monthly_tokens` | unlimited | Tokens per calendar month (UTC) |
+| `max_tokens` | unlimited | Largest completion a request may ask for |
+
+With no `[[tenant]]` entries the server is open: no key needed, one shared customer.
+
+## Endpoints
+
+| Endpoint | Key | What it does |
+|---|---|---|
+| `POST /v1/chat/completions` | customer | Chat, OpenAI format; `"stream": true` for server-sent events; `stream_options.include_usage` adds a usage event |
+| `POST /v1/completions` | customer | Plain text completion |
+| `GET /v1/models` | customer | The served model and its memory plan |
+| `GET /v1/usage` | customer | The caller's usage this month and its limits |
+| `GET /health` | none | Liveness |
+| `GET /admin/usage` | admin | Usage of every customer |
+| `GET /admin/status` | admin | Running and waiting requests, virtual times, memory, expert cache |
+| `GET /metrics` | admin | Prometheus metrics |
+
+Keys go in `Authorization: Bearer <key>` (or `x-api-key`). Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `seed`, `stop` (up to 16 strings), `max_tokens` or `max_completion_tokens`. Not supported yet: `n` above 1, `logprobs`, `echo`, tools.
+
+Responses carry the OpenAI fields plus `timings`: `queue_ms`, `time_to_first_token_ms`, `total_ms`, `compute_ms` and `disk_read_bytes`.
+
+## Errors and limits
+
+| Status | `error.code` | When |
+|---|---|---|
+| 400 | `context_length_exceeded` | The prompt alone reaches `max_context` |
+| 400 | none | A bad request: invalid JSON, `n` above 1, empty prompt, a template error |
+| 401 | `invalid_api_key` | Missing or unknown key |
+| 429 | `rate_limit_exceeded` | Too many requests in flight, or over `tokens_per_minute` (with `Retry-After`) |
+| 429 | `insufficient_quota` | `monthly_tokens` used up |
+| 503 | `shutting_down` | The server is stopping |
+
+A client that disconnects stops its request at the next step. On `SIGTERM` or Ctrl-C the server stops taking requests and finishes the ones it has.
+
+## Usage log
+
+Each finished request appends one line:
+
+```json
+{"ts":1798197321,"tenant":"acme","request_id":"chatcmpl-...","model":"granite-3.1-1b-a400m","prompt_tokens":48,"completion_tokens":3,"finish_reason":"stop","queue_ms":0,"time_to_first_token_ms":846,"total_ms":917,"compute_ms":916,"disk_read_bytes":0}
+```
+
+`finish_reason` is `stop`, `length`, `cancelled` or `error`. `compute_ms` and `disk_read_bytes` are the request's share of each step it took part in. At start the server re-reads the log to restore each customer's monthly token count.

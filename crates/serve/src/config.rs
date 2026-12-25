@@ -23,8 +23,8 @@
 use crate::tenants::TenantConfig;
 use serde::{Deserialize, Deserializer};
 use std::path::PathBuf;
-use tubali_engine::{EngineOptions, GovernorOptions, LoadMode, Policy};
 use tubali_core::sys::IoPriority;
+use tubali_engine::{EngineOptions, GovernorOptions, LoadMode, Policy};
 
 fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]

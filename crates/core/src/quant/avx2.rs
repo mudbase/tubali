@@ -230,18 +230,12 @@ pub unsafe fn dot_q5_k(n: usize, w: *const u8, a: *const u8) -> f32 {
             let q5bits = _mm256_loadu_si256(q5 as *const __m256i);
             q5 = q5.add(32);
             let q5l_0 = _mm256_and_si256(q5bits, m4);
-            let q5h_0 = _mm256_slli_epi16(
-                _mm256_srl_epi16(_mm256_and_si256(hbits, hmask), _mm_cvtsi32_si128(bit)),
-                4,
-            );
+            let q5h_0 = _mm256_slli_epi16(_mm256_srl_epi16(_mm256_and_si256(hbits, hmask), _mm_cvtsi32_si128(bit)), 4);
             bit += 1;
             let q5_0 = _mm256_add_epi8(q5l_0, q5h_0);
             hmask = _mm256_slli_epi16(hmask, 1);
             let q5l_1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
-            let q5h_1 = _mm256_slli_epi16(
-                _mm256_srl_epi16(_mm256_and_si256(hbits, hmask), _mm_cvtsi32_si128(bit)),
-                4,
-            );
+            let q5h_1 = _mm256_slli_epi16(_mm256_srl_epi16(_mm256_and_si256(hbits, hmask), _mm_cvtsi32_si128(bit)), 4);
             bit += 1;
             let q5_1 = _mm256_add_epi8(q5l_1, q5h_1);
             hmask = _mm256_slli_epi16(hmask, 1);

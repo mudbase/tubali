@@ -133,21 +133,27 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let listen = s.listen.clone();
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(&listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+        let listener =
+            tokio::net::TcpListener::bind(&listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
         if registry.open {
             eprintln!("no tenants configured: requests need no key");
             if !is_loopback(&listen) {
                 eprintln!("warning: {listen} is reachable from other machines and no API keys are set");
             }
         } else {
-            eprintln!("{} tenants, {} with keys", registry.tenants.len(), registry.tenants.iter().filter(|t| !t.cfg.keys.is_empty()).count());
+            eprintln!(
+                "{} tenants, {} with keys",
+                registry.tenants.len(),
+                registry.tenants.iter().filter(|t| !t.cfg.keys.is_empty()).count()
+            );
         }
         eprintln!("serving {model_name} on http://{listen} ({max_context} tokens per request)");
         let shutdown = async {
             let ctrl_c = tokio::signal::ctrl_c();
             #[cfg(unix)]
             {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
                 tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
             }
             #[cfg(not(unix))]

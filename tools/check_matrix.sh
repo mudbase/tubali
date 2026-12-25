@@ -2,10 +2,12 @@
 # Compare Tubali with llama.cpp on every test model: prompt (batched) and step-by-step logits,
 # in RAM mode and in streaming mode with a cache far smaller than the experts.
 set -u
-T=${TUBALI:-/home/claude/tubali/target/release/tubali}
-LL=${LLAMA_LOGITS:-/home/claude/llama_logits}
+HERE=$(cd "$(dirname "$0")" && pwd)
+T=${TUBALI:-$HERE/../target/release/tubali}
+# llama_logits: build tools/llama_logits.cpp against llama.cpp (see the comment at its top)
+LL=${LLAMA_LOGITS:-llama_logits}
 CMP="python3 $(dirname "$0")/compare.py"
-DIR=${1:-/home/claude/models}
+DIR=${1:-models}
 fail=0
 for m in "$DIR"/t-*.gguf; do
   name=$(basename "$m" .gguf)

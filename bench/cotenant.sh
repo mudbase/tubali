@@ -13,9 +13,9 @@ set -u
 MODEL=$1
 LIMIT_MB=$2
 BUDGET_MB=$3
-DB=${DB:-/home/claude/bench_db/kv.sqlite}
-LLAMA_BENCH=${LLAMA_BENCH:-/home/claude/refs/llama.cpp/build/bin/llama-bench}
-TUBALI=${TUBALI:-/home/claude/tubali/target/release/tubali}
+DB=${DB:-$(cd "$(dirname "$0")" && pwd)/kv.sqlite}   # make it with bench/make_db.py
+LLAMA_BENCH=${LLAMA_BENCH:-llama-bench}
+TUBALI=${TUBALI:-$(cd "$(dirname "$0")/.." && pwd)/target/release/tubali}
 HERE=$(cd "$(dirname "$0")" && pwd)
 CG=/sys/fs/cgroup/memory/tbench
 DUR=${DUR:-60}
