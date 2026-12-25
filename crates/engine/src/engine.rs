@@ -254,6 +254,25 @@ impl Scratch {
     }
 }
 
+/// Time spent in each part of the forward pass (set TUBALI_PROFILE=1).
+pub const PHASES: [&str; 14] = [
+    "embed", "qkv", "rope_kv", "attention", "attn_out", "router", "predict", "gather", "experts_gate_up",
+    "experts_act", "experts_down", "combine_shared", "lm_head", "dense_ffn",
+];
+
+struct Prof {
+    t: Instant,
+    acc: [f64; 14],
+}
+
+impl Prof {
+    fn lap(&mut self, phase: usize) {
+        let now = Instant::now();
+        self.acc[phase] += now.duration_since(self.t).as_secs_f64();
+        self.t = now;
+    }
+}
+
 pub struct Engine {
     pub cfg: Config,
     pub tokenizer: Tokenizer,
@@ -266,6 +285,7 @@ pub struct Engine {
     governor: Option<Governor>,
     pool: ThreadPool,
     s: Scratch,
+    prof: Option<Box<Prof>>,
     inv_freq: Vec<f32>,
     kv_used: Arc<AtomicU64>,
     kv_limit: u64,
@@ -514,6 +534,7 @@ impl Engine {
             governor,
             pool,
             s,
+            prof: std::env::var_os("TUBALI_PROFILE").map(|_| Box::new(Prof { t: Instant::now(), acc: [0.0; 14] })),
             inv_freq,
             kv_used: Arc::new(AtomicU64::new(0)),
             kv_limit: kv_bytes,
@@ -521,6 +542,11 @@ impl Engine {
             opts,
             cfg,
         })
+    }
+
+    /// Seconds spent in each phase so far, when TUBALI_PROFILE was set at load.
+    pub fn profile(&self) -> Option<Vec<(&'static str, f64)>> {
+        self.prof.as_ref().map(|p| PHASES.iter().zip(p.acc.iter()).map(|(n, v)| (*n, *v)).collect())
     }
 
     pub fn max_batch(&self) -> usize {
@@ -621,7 +647,17 @@ impl Engine {
     }
 
     fn forward_inner(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
-        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, .. } = self;
+        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, .. } = self;
+        if let Some(p) = prof.as_mut() {
+            p.t = Instant::now();
+        }
+        macro_rules! lap {
+            ($i:expr) => {
+                if let Some(p) = prof.as_mut() {
+                    p.lap($i);
+                }
+            };
+        }
         let cache = cache.as_deref();
         let prefetch = opts.prefetch && cache.is_some();
         struct Row {
@@ -665,17 +701,24 @@ impl Engine {
         for p in predicted.iter_mut() {
             p.clear();
         }
+        lap!(0);
 
         for l in 0..cfg.n_layer {
             let lw = &w.layers[l];
             // ---------------- attention
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.attn_norm, eps, t, d);
-            project(pool, &lw.wq, &s.xn, t, d, &mut s.a, &mut s.q, nq)?;
-            project(pool, &lw.wk, &s.xn, t, d, &mut s.a, &mut s.k, nk)?;
-            project(pool, &lw.wv, &s.xn, t, d, &mut s.a, &mut s.v, nv)?;
+            project_many(
+                pool,
+                &s.xn,
+                t,
+                d,
+                &mut s.a,
+                &mut [(&lw.wq, &mut s.q[..], nq), (&lw.wk, &mut s.k[..], nk), (&lw.wv, &mut s.v[..], nv)],
+            )?;
             add_bias(&mut s.q, &lw.bq, t, nq);
             add_bias(&mut s.k, &lw.bk, t, nk);
             add_bias(&mut s.v, &lw.bv, t, nv);
+            lap!(1);
             if let (Some(qn), Some(kn)) = (&lw.q_norm, &lw.k_norm) {
                 for r in 0..t {
                     match cfg.qk_norm {
@@ -706,6 +749,7 @@ impl Engine {
             for (r, row) in rows.iter().enumerate() {
                 items[row.item].seq.kv.store(l, row.pos, &s.k[r * nk..(r + 1) * nk], &s.v[r * nv..(r + 1) * nv]);
             }
+            lap!(2);
             {
                 let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
                 let q = &s.q;
@@ -744,23 +788,25 @@ impl Engine {
                     }
                 });
             }
+            lap!(3);
             project(pool, &lw.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
             add_bias(&mut s.proj, &lw.bo, t, d);
             for i in 0..t * d {
                 s.x[i] += s.proj[i] * rscale;
             }
 
+            lap!(4);
             // ---------------- feed-forward
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.ffn_norm, eps, t, d);
             match &lw.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let ff = gate.rows();
-                    project(pool, gate, &s.xn, t, d, &mut s.a, &mut s.g, ff)?;
-                    project(pool, up, &s.xn, t, d, &mut s.a, &mut s.u, ff)?;
+                    project_many(pool, &s.xn, t, d, &mut s.a, &mut [(gate, &mut s.g[..], ff), (up, &mut s.u[..], ff)])?;
                     for i in 0..t * ff {
                         s.g[i] = silu(s.g[i]) * s.u[i];
                     }
                     project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
+                    lap!(13);
                 }
                 Ffn::Moe { router, shared, layout, resident } => {
                     let ne = cfg.n_expert;
@@ -815,6 +861,7 @@ impl Engine {
                             fill[e] += 1;
                         }
                     }
+                    lap!(5);
                     // predictor accuracy for this layer
                     if !predicted[l].is_empty() {
                         stats.predicted_needed += needed.len() as u64;
@@ -844,15 +891,21 @@ impl Engine {
                             predicted[l + 1] = want;
                         }
                     }
+                    lap!(6);
                     // quantize each assignment's input row in the formats the experts need
                     let kg = act_kind(layout.gate.ty)?;
                     let ku = act_kind(layout.up.ty)?;
                     let kd = act_kind(layout.down.ty)?;
-                    s.a.quantize_gather(kg, &s.xn, d, &order);
+                    // quantize each row once, then copy it to every expert that wants it
+                    s.c.quantize(kg, &s.xn, t, d);
+                    s.a.gather(&s.c, &order);
                     if ku != kg {
-                        s.b.quantize_gather(ku, &s.xn, d, &order);
+                        s.c.quantize(ku, &s.xn, t, d);
+                        s.b.gather(&s.c, &order);
                     }
                     s.h.prepare(kd, t * k, cfg.n_ff_exp);
+                    lap!(7);
+                    let mut wave_t = [0f64; 3];
                     let ffx = cfg.n_ff_exp;
                     let ctx = MoeCtx {
                         pool,
@@ -875,7 +928,8 @@ impl Engine {
                                 .iter()
                                 .map(|&e| (e, resident_view(tg, tu, tdn, e)))
                                 .collect();
-                            ctx.wave(&views)?;
+                            let wt = ctx.wave(&views)?;
+                            wave_t.iter_mut().zip(wt).for_each(|(a, b)| *a += b);
                         }
                         (None, Some(c)) => {
                             let mut pending = needed.clone();
@@ -916,7 +970,8 @@ impl Engine {
                                     let ready = c.wait_any(&slots)?;
                                     let views: Vec<(usize, ExpertView)> =
                                         ready.iter().map(|&i| (held[i].0, c.view(held[i].1, l))).collect();
-                                    ctx.wave(&views)?;
+                                    let wt = ctx.wave(&views)?;
+                                    wave_t.iter_mut().zip(wt).for_each(|(a, b)| *a += b);
                                     let mut keep = Vec::with_capacity(held.len());
                                     for (i, h) in held.drain(..).enumerate() {
                                         if ready.contains(&i) {
@@ -938,6 +993,14 @@ impl Engine {
                         }
                         _ => return Err(Error::Format("experts are neither loaded nor streamed".into())),
                     }
+                    if let Some(p) = prof.as_mut() {
+                        // waiting for disk counts as gate/up time
+                        let total = p.t.elapsed().as_secs_f64();
+                        p.acc[9] += wave_t[1];
+                        p.acc[10] += wave_t[2];
+                        p.acc[8] += (total - wave_t[1] - wave_t[2]).max(0.0);
+                        p.t = Instant::now();
+                    }
                     // combine in a fixed order so results do not depend on arrival order
                     for r in 0..t {
                         let out = &mut s.proj[r * d..(r + 1) * d];
@@ -952,8 +1015,14 @@ impl Engine {
                     }
                     if let Some(sh) = shared {
                         let ff = sh.gate.rows();
-                        project(pool, &sh.gate, &s.xn, t, d, &mut s.a, &mut s.g, ff)?;
-                        project(pool, &sh.up, &s.xn, t, d, &mut s.a, &mut s.u, ff)?;
+                        project_many(
+                            pool,
+                            &s.xn,
+                            t,
+                            d,
+                            &mut s.a,
+                            &mut [(&sh.gate, &mut s.g[..], ff), (&sh.up, &mut s.u[..], ff)],
+                        )?;
                         for i in 0..t * ff {
                             s.g[i] = silu(s.g[i]) * s.u[i];
                         }
@@ -977,6 +1046,7 @@ impl Engine {
             for i in 0..t * d {
                 s.x[i] += s.proj[i] * rscale;
             }
+            lap!(11);
         }
 
         // Logits for the last token of each item that wants them
@@ -1002,6 +1072,7 @@ impl Engine {
         if cfg.logit_scale != 0.0 {
             logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
         }
+        lap!(12);
         Ok(logits.chunks(nvocab).map(|c| c.to_vec()).collect())
     }
 
@@ -1092,10 +1163,12 @@ struct MoeCtx<'a> {
 
 impl MoeCtx<'_> {
     /// Run gate/up, activation and down for a set of experts whose weights are ready.
-    fn wave(&self, experts: &[(usize, ExpertView)]) -> Result<()> {
+    /// Returns seconds spent in gate/up, activation and down.
+    fn wave(&self, experts: &[(usize, ExpertView)]) -> Result<[f64; 3]> {
         if experts.is_empty() {
-            return Ok(());
+            return Ok([0.0; 3]);
         }
+        let t0 = Instant::now();
         let (ff, d) = (self.ff, self.d);
         let gate_dot = quant::dot_fn(experts[0].1.gate.ty)?;
         let up_dot = quant::dot_fn(experts[0].1.up.ty)?;
@@ -1113,6 +1186,7 @@ impl MoeCtx<'_> {
             gemm_rows(&v.gate, self.act_g, a0, a1, self.eg, ff, r0, r1, gate_dot);
             gemm_rows(&v.up, self.act_u, a0, a1, self.eu, ff, r0, r1, up_dot);
         });
+        let t1 = Instant::now();
         // activation, quantized for the down projection
         let assigned: Vec<usize> =
             experts.iter().flat_map(|(e, _)| self.start[*e]..self.start[*e] + self.count[*e]).collect();
@@ -1134,6 +1208,7 @@ impl MoeCtx<'_> {
                 quant::quantize_into(kd, &h, o);
             }
         });
+        let t2 = Instant::now();
         // down
         let chunk = ((d * experts.len()) / target).clamp(16, d.max(16));
         let nch = (d + chunk - 1) / chunk;
@@ -1145,7 +1220,8 @@ impl MoeCtx<'_> {
             let (r0, r1) = (c * chunk, ((c + 1) * chunk).min(d));
             gemm_rows(&v.down, self.act_h, a0, a1, self.ey, d, r0, r1, down_dot);
         });
-        Ok(())
+        let t3 = Instant::now();
+        Ok([(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64()])
     }
 }
 
@@ -1167,6 +1243,31 @@ fn norm_rows(pool: &ThreadPool, x: &[f32], out: &mut [f32], inv: &mut [f32], w: 
             unsafe { *ip.add(r) = iv };
         }
     });
+}
+
+/// Several projections of the same input: x is quantized once per activation format.
+fn project_many(
+    pool: &ThreadPool,
+    x: &[f32],
+    t: usize,
+    cols: usize,
+    act: &mut Act,
+    outs: &mut [(&Tensor, &mut [f32], usize)],
+) -> Result<()> {
+    let mut done: Option<quant::ActKind> = None;
+    for (wt, out, rows) in outs.iter_mut() {
+        let m = wt.mat();
+        if m.cols != cols || m.rows != *rows {
+            return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));
+        }
+        let kind = act_kind(wt.ty)?;
+        if done != Some(kind) {
+            act.quantize(kind, x, t, cols);
+            done = Some(kind);
+        }
+        gemm(pool, &m, act, out, *rows)?;
+    }
+    Ok(())
 }
 
 /// out[t, rows] = W . x[t, cols], quantizing x for W's type.

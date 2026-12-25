@@ -96,8 +96,8 @@ def main():
     w.add_block_count(a.layers)
     w.add_context_length(a.ctx)
     w.add_embedding_length(d)
-    # Mixtral and Granite MoE describe the expert width with feed_forward_length.
-    w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe") else a.ff_exp * a.used))
+    # Mixtral, Granite MoE and OLMoE describe the expert width with feed_forward_length.
+    w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe", "olmoe") else a.ff_exp * a.used))
     w.add_head_count(a.heads)
     w.add_head_count_kv(a.kv_heads)
     w.add_key_length(hd)

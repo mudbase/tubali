@@ -49,6 +49,8 @@ pub struct CpuFeatures {
     pub avx2: bool,
     pub fma: bool,
     pub f16c: bool,
+    /// AVX-512 F + BW (TUBALI_NO_AVX512=1 turns it off).
+    pub avx512bw: bool,
 }
 
 pub fn cpu_features() -> CpuFeatures {
@@ -58,15 +60,20 @@ pub fn cpu_features() -> CpuFeatures {
         #[cfg(target_arch = "x86_64")]
         {
             let disabled = std::env::var("TUBALI_NO_SIMD").map(|v| v == "1").unwrap_or(false);
+            let no512 = std::env::var("TUBALI_NO_AVX512").map(|v| v == "1").unwrap_or(false);
             CpuFeatures {
                 avx2: !disabled && std::arch::is_x86_feature_detected!("avx2"),
                 fma: !disabled && std::arch::is_x86_feature_detected!("fma"),
                 f16c: !disabled && std::arch::is_x86_feature_detected!("f16c"),
+                avx512bw: !disabled
+                    && !no512
+                    && std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            CpuFeatures { avx2: false, fma: false, f16c: false }
+            CpuFeatures { avx2: false, fma: false, f16c: false, avx512bw: false }
         }
     })
 }
@@ -75,4 +82,9 @@ pub fn cpu_features() -> CpuFeatures {
 pub fn simd_x86() -> bool {
     let f = cpu_features();
     f.avx2 && f.fma && f.f16c
+}
+
+/// True when the AVX-512 versions of the batch kernels can run as well.
+pub fn simd_x86_512() -> bool {
+    simd_x86() && cpu_features().avx512bw
 }

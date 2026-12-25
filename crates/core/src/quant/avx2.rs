@@ -8,7 +8,7 @@ use crate::f16::f16_to_f32;
 use std::arch::x86_64::*;
 
 #[inline(always)]
-unsafe fn hsum_ps(v: __m256) -> f32 {
+pub(super) unsafe fn hsum_ps(v: __m256) -> f32 {
     let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     let s = _mm_add_ss(s, _mm_movehdup_ps(s));
@@ -139,8 +139,15 @@ pub unsafe fn dot_q8_0(n: usize, w: *const u8, a: *const u8) -> f32 {
     hsum_ps(_mm256_add_ps(acc0, acc1))
 }
 
+/// Q4_K/Q5_K scales (low 128 bits) and mins (high 128 bits) as 16-bit lanes.
 #[inline(always)]
-unsafe fn shuffle_k4(i: usize) -> __m256i {
+pub(super) unsafe fn k4_unpack(sc: *const u8) -> __m256i {
+    let u = k4_scales_mins(sc);
+    _mm256_cvtepu8_epi16(_mm_set_epi32(u[3] as i32, u[2] as i32, u[1] as i32, u[0] as i32))
+}
+
+#[inline(always)]
+pub(super) unsafe fn shuffle_k4(i: usize) -> __m256i {
     _mm256_set1_epi16((((2 * i + 1) << 8) | (2 * i)) as i16)
 }
 
@@ -252,7 +259,7 @@ pub unsafe fn dot_q5_k(n: usize, w: *const u8, a: *const u8) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn scale_shuffle_q6(i: usize) -> __m128i {
+pub(super) unsafe fn scale_shuffle_q6(i: usize) -> __m128i {
     let lo = 0x0101_0101_0101_0101u64 * (2 * i) as u64;
     let hi = 0x0101_0101_0101_0101u64 * (2 * i + 1) as u64;
     _mm_set_epi64x(hi as i64, lo as i64)
@@ -317,6 +324,69 @@ pub unsafe fn dot_q6_k(n: usize, w: *const u8, a: *const u8) -> f32 {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
     hsum_ps(acc)
+}
+
+/// AVX2 version of [`super::scalar::quantize_q8k_act`] (ggml's block_q8_K), byte for byte.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn quantize_q8k_act(x: &[f32], out: &mut [u8]) {
+    let nb = x.len() / 256;
+    let sign = _mm256_set1_ps(-0.0);
+    let lim = _mm256_set1_epi32(127);
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let bias = _mm256_set1_epi8(-128);
+    for i in 0..nb {
+        let xs = x.as_ptr().add(i * 256);
+        let o = out.as_mut_ptr().add(i * 292);
+        let mut m = _mm256_setzero_ps();
+        for k in 0..32 {
+            m = _mm256_max_ps(m, _mm256_andnot_ps(sign, _mm256_loadu_ps(xs.add(8 * k))));
+        }
+        let m4 = _mm_max_ps(_mm256_extractf128_ps(m, 1), _mm256_castps256_ps128(m));
+        let m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        let m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+        let amax = _mm_cvtss_f32(m4);
+        if amax == 0.0 {
+            std::ptr::write_bytes(o, 0, 292);
+            continue;
+        }
+        // the signed value of the first element with the largest magnitude
+        let am = _mm256_set1_ps(amax);
+        let mut max = amax;
+        for k in 0..32 {
+            let v = _mm256_andnot_ps(sign, _mm256_loadu_ps(xs.add(8 * k)));
+            let msk = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(v, am));
+            if msk != 0 {
+                max = *xs.add(8 * k + msk.trailing_zeros() as usize);
+                break;
+            }
+        }
+        let iscale = -127.0 / max;
+        let mul = _mm256_set1_ps(iscale);
+        let r = |v: __m256| {
+            let q = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(v, mul));
+            _mm256_min_epi32(_mm256_cvtps_epi32(q), lim)
+        };
+        for g in 0..8 {
+            let p = xs.add(g * 32);
+            let i0 = r(_mm256_loadu_ps(p));
+            let i1 = r(_mm256_loadu_ps(p.add(8)));
+            let i2 = r(_mm256_loadu_ps(p.add(16)));
+            let i3 = r(_mm256_loadu_ps(p.add(24)));
+            let bytes = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3)),
+                perm,
+            );
+            _mm256_storeu_si256(o.add(4 + g * 32) as *mut __m256i, bytes);
+            // sums of each 16 values: bias to unsigned, sum absolute differences from 0
+            let sad = _mm256_sad_epu8(_mm256_xor_si256(bytes, bias), _mm256_setzero_si256());
+            let s = _mm256_add_epi64(sad, _mm256_shuffle_epi32::<0b01_00_11_10>(sad));
+            let s0 = (_mm256_extract_epi32::<0>(s) - 2048) as i16;
+            let s1 = (_mm256_extract_epi32::<4>(s) - 2048) as i16;
+            std::ptr::write_unaligned(o.add(260 + g * 4) as *mut i16, s0.to_le());
+            std::ptr::write_unaligned(o.add(262 + g * 4) as *mut i16, s1.to_le());
+        }
+        std::ptr::write_unaligned(o as *mut f32, 1.0 / iscale);
+    }
 }
 
 /// AVX2 quantizer for the 40-byte Q8 activation blocks.

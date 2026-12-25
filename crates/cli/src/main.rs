@@ -454,6 +454,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 "rss_bytes": rss.rss,
                 "peak_rss_bytes": rss.peak,
                 "rss_file_bytes": rss.file,
+                "profile": e.profile(),
                 "cache": e.cache_stats(),
                 "engine": e.stats,
                 "process_read_bytes": tubali_core::sys::self_read_bytes(),

@@ -8,6 +8,8 @@ pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod tiled;
 
 use crate::aligned::AlignedBuf;
 use crate::pool::{SyncPtr, ThreadPool};
@@ -219,7 +221,7 @@ impl Act {
                     }
                 }
                 ActKind::Q8 => quantize_q8(x, o),
-                ActKind::Q8K => scalar::quantize_q8k_act(x, o),
+                ActKind::Q8K => quantize_q8k(x, o),
             }
         }
     }
@@ -241,7 +243,7 @@ impl Act {
                 }
             }
             ActKind::Q8 => quantize_q8(x, o),
-            ActKind::Q8K => scalar::quantize_q8k_act(x, o),
+            ActKind::Q8K => quantize_q8k(x, o),
         }
     }
 
@@ -273,8 +275,19 @@ pub fn quantize_into(kind: ActKind, x: &[f32], o: &mut [u8]) {
             }
         }
         ActKind::Q8 => quantize_q8(x, o),
-        ActKind::Q8K => scalar::quantize_q8k_act(x, o),
+        ActKind::Q8K => quantize_q8k(x, o),
     }
+}
+
+fn quantize_q8k(x: &[f32], o: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_x86() {
+        assert!(o.len() >= x.len() / 256 * 292);
+        // SAFETY: feature checked, output size checked.
+        unsafe { avx2::quantize_q8k_act(x, o) };
+        return;
+    }
+    scalar::quantize_q8k_act(x, o)
 }
 
 fn quantize_q8(x: &[f32], o: &mut [u8]) {
@@ -318,6 +331,25 @@ impl<'a> QMat<'a> {
 pub fn gemm_rows(w: &QMat, act: &Act, a0: usize, a1: usize, out: SyncPtr<f32>, ldo: usize, r0: usize, r1: usize, dot: DotFn) {
     let rb = w.row_bytes();
     let base = w.data.as_ptr();
+    // Batches: unpack each weight block once for all activations (same results bit for bit).
+    #[cfg(target_arch = "x86_64")]
+    if a1 >= a0 + TILED_MIN && crate::simd_x86() && !scalar_forced() {
+        assert!(r1 <= w.rows && a1 <= act.rows);
+        let nb = w.cols / 256;
+        // SAFETY: features checked; rows and activations are in range; callers give each
+        // task its own (row, activation) outputs.
+        unsafe {
+            let wide = crate::simd_x86_512();
+            let (ap, st) = (act.row_ptr(0), act.stride);
+            match (w.ty, wide) {
+                (GgmlType::Q4_K, true) => return tiled::gemm_q4_k_512(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
+                (GgmlType::Q4_K, false) => return tiled::gemm_q4_k(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
+                (GgmlType::Q6_K, true) => return tiled::gemm_q6_k_512(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
+                (GgmlType::Q6_K, false) => return tiled::gemm_q6_k(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
+                _ => {}
+            }
+        }
+    }
     const TT: usize = 8;
     let mut t0 = a0;
     while t0 < a1 {
@@ -332,6 +364,15 @@ pub fn gemm_rows(w: &QMat, act: &Act, a0: usize, a1: usize, out: SyncPtr<f32>, l
         }
         t0 = t1;
     }
+}
+
+/// Fewest activations for which the tiled kernels are used.
+pub const TILED_MIN: usize = 3;
+
+/// TUBALI_NO_TILED=1 turns the tiled kernels off (for comparisons).
+fn scalar_forced() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("TUBALI_NO_TILED").is_some())
 }
 
 /// `out[t*ldo + r] = dot(w[r], act[t])` for every row and activation, using the pool.
@@ -495,6 +536,77 @@ mod tests {
         let mut b = vec![0u8; 128 * 40];
         scalar::quantize_q8_0_act(&x, &mut a);
         quantize_q8(&x, &mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn tiled_kernels_match_single_row_kernels_exactly() {
+        let mut rng = Rng(11);
+        for &ty in &[GgmlType::Q4_K, GgmlType::Q6_K] {
+            for &(rows, cols, toks) in &[(37usize, 512usize, 70usize), (9, 1024, 3), (16, 256, 5)] {
+                let data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
+                let w = QMat::new(ty, rows, cols, &data).unwrap();
+                let x: Vec<f32> = (0..toks * cols).map(|_| rng.f() * 2.0).collect();
+                let mut act = Act::new();
+                act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
+                let mut out = vec![0f32; toks * rows];
+                let dot = dot_fn(ty).unwrap();
+                gemm_rows(&w, &act, 0, toks, SyncPtr::new(out.as_mut_ptr()), rows, 0, rows, dot);
+                let mut outs = vec![out];
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd_x86() {
+                    let (b, rb, nb, o) = (data.as_ptr(), w.row_bytes(), cols / 256, &mut outs);
+                    let mut run = |f: unsafe fn(*const u8, usize, usize, *const u8, usize, usize, usize, SyncPtr<f32>, usize, usize, usize)| {
+                        let mut v = vec![0f32; toks * rows];
+                        unsafe { f(b, rb, nb, act.row_ptr(0), act.stride, 1, toks, SyncPtr::new(v.as_mut_ptr()), rows, 0, rows) };
+                        // row 0 of activations was skipped on purpose: fill it from the first result
+                        v[..rows].copy_from_slice(&o[0][..rows]);
+                        o.push(v);
+                    };
+                    match ty {
+                        GgmlType::Q4_K => {
+                            run(tiled::gemm_q4_k);
+                            if crate::simd_x86_512() {
+                                run(tiled::gemm_q4_k_512);
+                            }
+                        }
+                        _ => {
+                            run(tiled::gemm_q6_k);
+                            if crate::simd_x86_512() {
+                                run(tiled::gemm_q6_k_512);
+                            }
+                        }
+                    }
+                }
+                for out in &outs {
+                    for t in 0..toks {
+                        for r in 0..rows {
+                            let e = unsafe { dot(cols, data.as_ptr().add(r * w.row_bytes()), act.row_ptr(t)) };
+                            assert_eq!(out[t * rows + r].to_bits(), e.to_bits(), "{ty:?} row {r} token {t}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8k_quantizers_agree() {
+        let mut rng = Rng(43);
+        let mut x: Vec<f32> = (0..8192).map(|_| rng.f() * 3.0).collect();
+        // exact ties, repeated magnitudes of both signs, a zero block
+        for i in 0..256 {
+            x[i] = (i as f32 - 128.0) * 0.5;
+        }
+        x[300] = 5.0;
+        x[301] = -5.0;
+        for v in &mut x[512..768] {
+            *v = 0.0;
+        }
+        let mut a = vec![0u8; 32 * 292];
+        let mut b = vec![0u8; 32 * 292];
+        scalar::quantize_q8k_act(&x, &mut a);
+        quantize_q8k(&x, &mut b);
         assert_eq!(a, b);
     }
 
