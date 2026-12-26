@@ -35,8 +35,8 @@ say() { printf '%s\n' "$*" | tee -a "$RESULTS"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "this script needs $1" >&2; exit 1; }; }
 need curl; need tar; need awk; need xargs
 
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-  echo "Tubali's prebuilt binary is for Linux on x86-64 (Intel or AMD); this is $(uname -s) $(uname -m)." >&2
+if [ "$(uname -s)" != Linux ]; then
+  echo "Tubali's prebuilt binaries are for Linux (x86-64 and ARM64); this is $(uname -s) $(uname -m)." >&2
   exit 1
 fi
 
@@ -47,7 +47,13 @@ RESULTS="$DIR/results.txt"
 
 # --- the machine -----------------------------------------------------------------------
 cpu=$(awk -F: '/model name/ {sub(/^ +/, "", $2); print $2; exit}' /proc/cpuinfo)
-feats=$( (grep -o -wE 'avx2|avx512f|avx512bw|avx512_vnni|amx_int8' /proc/cpuinfo || true) | sort -u | tr '\n' ' ')
+# ARM boards (Raspberry Pi, Graviton, Ampere) have no "model name" line; lscpu knows the core
+[ -n "$cpu" ] || cpu=$( (lscpu 2>/dev/null || true) | awk -F: '/^Model name/ {sub(/^ +/, "", $2); print $2; exit}')
+if [ -r /proc/device-tree/model ]; then
+  board=$(tr -d '\0' < /proc/device-tree/model)
+  [ -n "$board" ] && cpu="$board, $cpu"
+fi
+feats=$( (grep -o -wE 'avx2|avx512f|avx512bw|avx512_vnni|amx_int8|asimddp|i8mm|sve|sve2' /proc/cpuinfo || true) | sort -u | tr '\n' ' ')
 mem_total=$(awk '/MemTotal/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)
 mem_avail_mib=$(awk '/MemAvailable/ {printf "%d", $2 / 1024}' /proc/meminfo)
 disk_free=$(df -h "$DIR" | awk 'NR == 2 {print $4}')
@@ -173,4 +179,9 @@ EOF
 fi
 
 say ""
-say "Saved to $RESULTS. Paste it in an issue or send it to whoever asked you to run this."
+echo "Saved to $RESULTS."
+echo
+echo "Please share it: copy everything from the '== Tubali quick benchmark' line down and post it at"
+echo "  https://github.com/mudbase/tubali/discussions/9"
+echo "Numbers from machines we have not seen (AMD EPYC and Ryzen, Graviton, Ampere, Raspberry Pi,"
+echo "older Intel) are the most useful. Thank you."

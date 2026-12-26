@@ -210,6 +210,12 @@ TUBALI_PROFILE=1 $T bench MODEL      # time spent in each part of the model
 
 ## Contributing
 
+The quickest way to help takes one command and no Rust: run the benchmark on your machine and post what it prints in [Share your numbers](https://github.com/mudbase/tubali/discussions/9). Results from AMD, ARM boards and older Intel chips help most, and they go into the benchmarks with credit to you. You can also vote on [which model Tubali supports next](https://github.com/mudbase/tubali/discussions/10).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh | bash
+```
+
 Issues and pull requests are welcome. Start with the [good first issues](https://github.com/mudbase/tubali/labels/good%20first%20issue) or the bigger [help wanted](https://github.com/mudbase/tubali/labels/help%20wanted) ones, and see [CONTRIBUTING.md](CONTRIBUTING.md) for the rules (kernels must be exact, memory is a contract, measure). Questions and results from your own hardware go in [Discussions](https://github.com/mudbase/tubali/discussions). Security reports: [SECURITY.md](SECURITY.md).
 
 If Tubali is useful to you, a star helps other people find it.

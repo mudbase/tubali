@@ -2,6 +2,12 @@
 
 Thanks for helping. Tubali is young, so issues describing what you tried to run (model, quantization, CPU, memory budget, what happened) are as useful as code.
 
+## Help without writing code
+
+- Run `curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh | bash` and post the output in [Share your numbers](https://github.com/mudbase/tubali/discussions/9). AMD, ARM and older Intel machines help most.
+- Ask for a model with the model request issue template, or vote in [which model comes next](https://github.com/mudbase/tubali/discussions/10).
+- Write a guide for a tool you already use with Tubali's OpenAI-compatible API (Open WebUI, a coding assistant, LangChain): issues labelled `documentation` list the ones we want.
+
 ## Build and test
 
 ```sh
