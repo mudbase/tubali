@@ -453,6 +453,9 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("file size:    {}", fmt_bytes(g.total_bytes()));
             println!("trunk:        {} (always in memory)", fmt_bytes(trunk));
             println!("experts:      {} (streamable)", fmt_bytes(experts));
+            if let Some(t) = g.tensors.iter().find(|t| t.name == tubali_engine::weights::ROW_TABLE) {
+                println!("on disk:      {} (per-layer embeddings, read a row per token)", fmt_bytes(t.nbytes));
+            }
             println!("KV per token: {}", fmt_bytes(cfg.kv_bytes_per_token() as u64));
             let mut types: std::collections::BTreeMap<String, u64> = Default::default();
             for t in &g.tensors {

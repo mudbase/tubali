@@ -43,6 +43,10 @@ ARCHES = {
     # fourth, partial M-RoPE, optional multi-token prediction layer; MoE with a gated shared expert
     "qwen35": ("qwen2", False, "head", False, False, False),
     "qwen35moe": ("qwen2", True, "head", False, True, False),
+    # Gemma 4: sliding-window layers with small heads and full layers with large ones (fewer
+    # KV heads, keys as values, proportional rope), V norm, output scale per layer; optional
+    # MoE beside the dense MLP, per-layer token embeddings and layers sharing KV
+    "gemma4": ("qwen2", False, "head", False, False, False),
 }
 
 
@@ -104,12 +108,21 @@ def main():
     ap.add_argument("--recurrent-array", action="store_true", help="list recurrent layers in the file")
     ap.add_argument("--fused", action="store_true", help="fused attn_qkv_gate and ssm_beta_alpha tensors")
     ap.add_argument("--mtp", type=int, default=0, help="multi-token prediction layers after the main ones")
+    # Gemma 4
+    ap.add_argument("--moe", action="store_true", help="gemma4: experts beside the dense MLP")
+    ap.add_argument("--ple", type=int, default=0, help="gemma4: width of the per-layer token embeddings")
+    ap.add_argument("--shared-kv", type=int, default=0, help="gemma4: last layers reading earlier layers' KV")
+    ap.add_argument("--swa-pattern", default="1,1,0", help="gemma4: repeating sliding-window (1) / full (0) layers")
+    ap.add_argument("--qk-scale", type=float, default=0.25,
+                    help="gemma4: query and key norm weights (unscaled attention gets sharp with 1)")
     a = ap.parse_args()
 
     vocab_name, moe, qk_norm, biases, shared, granite = ARCHES[a.arch]
+    if a.arch == "gemma4":
+        moe = a.moe
     if a.arch == "olmoe":
         a.kv_heads = a.heads  # OLMoE has no grouped-query attention
-    if a.arch in ("gemma3", "muse-glimmer"):
+    if a.arch in ("gemma3", "muse-glimmer", "gemma4"):
         a.layers = max(a.layers, 4)
     gguf_arch = "llama" if a.arch == "mixtral" else a.arch
     rng = np.random.default_rng(a.seed)
@@ -126,12 +139,29 @@ def main():
     w.add_context_length(a.ctx)
     w.add_embedding_length(d)
     # Mixtral, Granite MoE and OLMoE describe the expert width with feed_forward_length.
-    w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe", "olmoe", "gpt-oss") else a.ff_exp * a.used))
+    if a.arch == "gemma4":
+        w.add_feed_forward_length(a.ff)
+    else:
+        w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe", "olmoe", "gpt-oss") else a.ff_exp * a.used))
     w.add_head_count(a.heads)
-    w.add_head_count_kv(a.kv_heads)
-    w.add_key_length(hd)
-    w.add_value_length(hd)
+    # gemma4: sliding-window layers (pattern below) have heads of hd and kv-heads KV heads, full
+    # layers heads of 2*hd and one KV head
+    pat = [x == "1" for x in a.swa_pattern.split(",")]
+    g4_swa = [pat[i % len(pat)] for i in range(a.layers)]
+    if a.arch == "gemma4":
+        w.add_head_count_kv([a.kv_heads if sw else 1 for sw in g4_swa])
+        w.add_key_length(2 * hd)
+        w.add_value_length(2 * hd)
+        w.add_uint32(f"{gguf_arch}.attention.key_length_swa", hd)
+        w.add_uint32(f"{gguf_arch}.attention.value_length_swa", hd)
+    else:
+        w.add_head_count_kv(a.kv_heads)
+        w.add_key_length(hd)
+        w.add_value_length(hd)
     rope_dim = a.rope_dim or (hd * 3 // 4 if a.arch == "phi3" else hd)
+    if a.arch == "gemma4":
+        rope_dim = 2 * hd  # full layers rotate their whole (larger) head; rope_freqs stops most pairs
+        w.add_uint32(f"{gguf_arch}.rope.dimension_count_swa", hd)
     w.add_rope_dimension_count(rope_dim)
     base = {"llama": 10000.0, "mixtral": 10000.0, "gpt-oss": 150000.0, "phi3": 10000.0,
             "muse-glimmer": 500000.0}.get(a.arch, 1000000.0)
@@ -156,6 +186,13 @@ def main():
         w.add_string(arch_key("rope.scaling.type"), "yarn")
         w.add_float32(arch_key("rope.scaling.factor"), 32.0)
         w.add_uint32(arch_key("rope.scaling.original_context_length"), 64)
+    if a.arch == "gemma4":
+        w.add_uint32(arch_key("attention.sliding_window"), 5)
+        w.add_array(arch_key("attention.sliding_window_pattern"), g4_swa)
+        w.add_float32(arch_key("rope.freq_base_swa"), 10000.0)
+        w.add_float32(arch_key("final_logit_softcapping"), 30.0)
+        w.add_uint32(arch_key("attention.shared_kv_layers"), a.shared_kv)
+        w.add_uint32(arch_key("embedding_length_per_layer_input"), a.ple)
     if a.arch == "muse-glimmer":
         # three sliding-window layers, then one full-attention layer with no rope
         w.add_uint32(arch_key("attention.sliding_window"), 5)
@@ -199,14 +236,59 @@ def main():
     def norm(n):
         return (1.0 + rng.standard_normal(n) * 0.05).astype(np.float32)
 
-    w.add_tensor("token_embd.weight", rnd(n_vocab, d, std=0.05 if a.arch == "gemma3" else 0.5))
+    w.add_tensor("token_embd.weight", rnd(n_vocab, d, std=0.05 if a.arch in ("gemma3", "gemma4") else 0.5))
     # (Muse Glimmer normalizes the embeddings, so their scale does not matter there)
     w.add_tensor("output_norm.weight", norm(d))
-    if a.arch != "gemma3":  # Gemma ties the output to the embeddings
+    if a.arch not in ("gemma3", "gemma4"):  # Gemma ties the output to the embeddings
         w.add_tensor("output.weight", rnd(n_vocab, d, std=0.05))
     if a.arch == "phi3":
         w.add_tensor("rope_factors_long.weight", (1.0 + np.arange(rope_dim // 2) * 0.5).astype(np.float32))
         w.add_tensor("rope_factors_short.weight", (1.0 + np.arange(rope_dim // 2) * 0.1).astype(np.float32))
+    if a.arch == "gemma4":
+        # proportional rope: a quarter of the full layers' pairs turn, the rest are held still
+        n_rot = hd // 4
+        if not all(g4_swa):
+            w.add_tensor("rope_freqs.weight", np.array([1.0] * n_rot + [1e30] * (hd - n_rot), dtype=np.float32))
+        if a.ple:
+            w.add_tensor("per_layer_token_embd.weight", rnd(n_vocab, a.layers * a.ple, std=0.5))
+            w.add_tensor("per_layer_model_proj.weight", rnd(a.layers * a.ple, d, std=0.05))
+            w.add_tensor("per_layer_proj_norm.weight", norm(a.ple))
+
+    def gemma4_layer(p, i):
+        sw = g4_swa[i]
+        h = hd if sw else 2 * hd
+        nkv = a.kv_heads if sw else 1
+        own_kv = i < a.layers - a.shared_kv
+        w.add_tensor(p + "attn_norm.weight", norm(d))
+        w.add_tensor(p + "attn_q.weight", rnd(a.heads * h, d, std=0.05))
+        if own_kv:
+            w.add_tensor(p + "attn_k.weight", rnd(nkv * h, d, std=0.05))
+            if sw:  # full layers take the keys as values
+                w.add_tensor(p + "attn_v.weight", rnd(nkv * h, d, std=0.05))
+            w.add_tensor(p + "attn_k_norm.weight", norm(h) * a.qk_scale)
+        w.add_tensor(p + "attn_q_norm.weight", norm(h) * a.qk_scale)
+        w.add_tensor(p + "attn_output.weight", rnd(d, a.heads * h, std=0.05))
+        w.add_tensor(p + "post_attention_norm.weight", norm(d))
+        w.add_tensor(p + "ffn_norm.weight", norm(d))
+        w.add_tensor(p + "ffn_gate.weight", rnd(a.ff, d, std=0.05))
+        w.add_tensor(p + "ffn_up.weight", rnd(a.ff, d, std=0.05))
+        w.add_tensor(p + "ffn_down.weight", rnd(d, a.ff, std=0.05))
+        w.add_tensor(p + "post_ffw_norm.weight", norm(d))
+        w.add_tensor(p + "layer_output_scale.weight", np.array([0.5 + 0.1 * i], dtype=np.float32))
+        if moe:
+            w.add_tensor(p + "ffn_gate_inp.weight", rnd(a.experts, d, std=a.router_std).astype(np.float32))
+            w.add_tensor(p + "ffn_gate_inp.scale", norm(d))
+            w.add_tensor(p + "pre_ffw_norm_2.weight", norm(d))
+            w.add_tensor(p + "post_ffw_norm_1.weight", norm(d))
+            w.add_tensor(p + "post_ffw_norm_2.weight", norm(d))
+            w.add_tensor(p + "ffn_gate_up_exps.weight", rnd(a.experts, 2 * a.ff_exp, d, std=0.05))
+            w.add_tensor(p + "ffn_down_exps.weight", rnd(a.experts, d, a.ff_exp, std=0.05))
+            w.add_tensor(p + "ffn_down_exps.scale", (0.5 + rng.random(a.experts)).astype(np.float32))
+        if a.ple:
+            w.add_tensor(p + "inp_gate.weight", rnd(a.ple, d, std=0.1))
+            w.add_tensor(p + "proj.weight", rnd(d, a.ple, std=0.1))
+            w.add_tensor(p + "post_norm.weight", norm(d))
+
     def qwen35_layer(p, rec, mtp):
         S, nkh, nvh = a.ssm_state, a.ssm_k_heads, a.ssm_v_heads
         kd, vd = S * nkh, S * nvh
@@ -261,6 +343,9 @@ def main():
         p = f"blk.{i}."
         if qwen35:
             qwen35_layer(p, i < a.layers and (i + 1) % a.interval != 0, i >= a.layers)
+            continue
+        if a.arch == "gemma4":
+            gemma4_layer(p, i)
             continue
         w.add_tensor(p + "attn_norm.weight", norm(d))
         if a.arch == "phi3":

@@ -62,6 +62,10 @@ pub struct Tokenizer {
     ranks: HashMap<(String, String), u32>,
     pre: Vec<Regex>,
     ignore_merges: bool,
+    /// Byte-level BPE maps each byte to a printable character first; Gemma 4's BPE works on
+    /// the UTF-8 text itself, with spaces written as U+2581 and `<0xXX>` tokens for bytes
+    /// no merge covers.
+    byte_level: bool,
     /// Special tokens to split on, longest first: (text, id, always_parsed)
     specials: Vec<(String, Token, bool)>,
     pub bos: Option<Token>,
@@ -109,6 +113,8 @@ fn pre_regexes(pre: &str) -> Result<Vec<&'static str>, Error> {
         "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" | "chatglm-bpe" | "falcon3" => vec![LLAMA3],
         "qwen2" | "qwen35" | "stablelm2" | "hunyuan" | "megrez" | "deepseek-r1-qwen" => vec![QWEN2],
         "gpt-4o" | "llama4" => vec![O200K],
+        // SentencePiece-style BPE: only runs of newlines are split off
+        "gemma4" => vec![r"[^\n]+|\n+"],
         "gpt-2" | "gpt2" | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling" | "phi-2" => vec![GPT2],
         "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b" => {
             vec![r"\p{N}", GPT2]
@@ -220,15 +226,20 @@ const EOG_NAMES: &[&str] = &[
     "<|end_of_text|>",
     "<end_of_utterance>",
     "<｜end▁of▁sentence｜>",
+    // Gemma 4: the end of a turn, and the model waiting for a tool's answer after a call
+    "<turn|>",
+    "<|tool_response>",
 ];
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, Error> {
-        let model = match g.get_str("tokenizer.ggml.model").unwrap_or("") {
-            "gpt2" => Model::Bpe,
+        let model_name = g.get_str("tokenizer.ggml.model").unwrap_or("");
+        let model = match model_name {
+            "gpt2" | "gemma4" => Model::Bpe,
             "llama" => Model::Spm,
             other => return Err(Error(format!("tokenizer model '{other}' is not supported yet"))),
         };
+        let byte_level = model_name != "gemma4";
         let tokens: Vec<String> = g
             .get_arr("tokenizer.ggml.tokens")
             .ok_or_else(|| Error("the model has no vocabulary".into()))?
@@ -273,7 +284,11 @@ impl Tokenizer {
                 ranks.entry((l, r)).or_insert(i as u32);
             }
         }
-        let pre_name = g.get_str("tokenizer.ggml.pre").unwrap_or("default").to_string();
+        let pre_name = if byte_level {
+            g.get_str("tokenizer.ggml.pre").unwrap_or("default").to_string()
+        } else {
+            "gemma4".to_string()
+        };
         let pre = if model == Model::Bpe {
             pre_regexes(&pre_name)?
                 .into_iter()
@@ -286,7 +301,8 @@ impl Tokenizer {
         let get_id = |k: &str| g.get_u64(k).map(|v| v as Token).filter(|&v| (v as usize) < n);
         let bos = get_id("tokenizer.ggml.bos_token_id");
         let eos = get_id("tokenizer.ggml.eos_token_id");
-        let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(model == Model::Spm);
+        // llama.cpp always adds Gemma 4's BOS, whatever the file says
+        let add_bos = !byte_level || g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(model == Model::Spm);
         let add_eos = g.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false);
         let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(model == Model::Spm);
 
@@ -324,7 +340,7 @@ impl Tokenizer {
         let byte_enc = byte_encoder();
         let byte_dec = byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let mut spm_byte_tokens = [None; 256];
-        if model == Model::Spm {
+        if model == Model::Spm || !byte_level {
             for (b, slot) in spm_byte_tokens.iter_mut().enumerate() {
                 *slot = to_id.get(&format!("<0x{b:02X}>")).copied();
             }
@@ -339,6 +355,7 @@ impl Tokenizer {
             ranks,
             pre,
             ignore_merges,
+            byte_level,
             specials,
             bos,
             eos,
@@ -462,6 +479,21 @@ impl Tokenizer {
     }
 
     fn bpe_encode(&self, text: &str, out: &mut Vec<Token>) {
+        if !self.byte_level {
+            let text = text.replace(' ', "\u{2581}");
+            for (a, b) in regex_split(&text, &self.pre) {
+                let word = &text[a..b];
+                // a run of newlines that is a token stays whole (llama.cpp's Gemma 4 fix)
+                if word.bytes().all(|c| c == b'\n') {
+                    if let Some(&t) = self.to_id.get(word) {
+                        out.push(t);
+                        continue;
+                    }
+                }
+                self.bpe_word(word, out);
+            }
+            return;
+        }
         for (a, b) in regex_split(text, &self.pre) {
             let word: String = text[a..b].bytes().map(|x| self.byte_enc[x as usize]).collect();
             self.bpe_word(&word, out);
@@ -528,6 +560,14 @@ impl Tokenizer {
                 let t = &word[s.start..s.start + s.len];
                 match self.to_id.get(t) {
                     Some(&id) => out.push(id),
+                    None if !self.byte_level => {
+                        // no token for it: its bytes as <0xXX> tokens
+                        for b in t.bytes() {
+                            if let Some(id) = self.spm_byte_tokens[b as usize] {
+                                out.push(id);
+                            }
+                        }
+                    }
                     None => {
                         // unknown merge result: fall back to single characters
                         for c in t.chars() {
@@ -647,13 +687,13 @@ impl Tokenizer {
                 }
             }
             TokenType::UserDefined => text.as_bytes().to_vec(),
-            TokenType::Byte if self.model == Model::Spm => {
+            TokenType::Byte if self.model == Model::Spm || !self.byte_level => {
                 let hex = text.trim_start_matches("<0x").trim_end_matches('>');
                 u8::from_str_radix(hex, 16).map(|b| vec![b]).unwrap_or_default()
             }
             _ => match self.model {
-                Model::Bpe => text.chars().filter_map(|c| self.byte_dec.get(&c).copied()).collect(),
-                Model::Spm => text.replace('\u{2581}', " ").into_bytes(),
+                Model::Bpe if self.byte_level => text.chars().filter_map(|c| self.byte_dec.get(&c).copied()).collect(),
+                _ => text.replace('\u{2581}', " ").into_bytes(),
             },
         }
     }

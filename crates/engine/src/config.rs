@@ -146,6 +146,20 @@ pub struct Config {
     pub nope: Vec<bool>,
     /// Rotated pairs that M-RoPE turns by a position text tokens leave at 0 (its fourth section).
     pub rope_fixed: Vec<bool>,
+    /// Per layer, for models whose layers differ (Gemma 4): query heads, KV heads, key and
+    /// value head sizes, rotated dimensions. Empty: every layer uses the scalar fields, which
+    /// otherwise hold the largest value.
+    pub heads: Vec<usize>,
+    pub kv_heads: Vec<usize>,
+    pub head_dims: Vec<usize>,
+    pub head_dims_v: Vec<usize>,
+    pub rope_dims: Vec<usize>,
+    /// Layers that attend over another layer's KV instead of keeping their own (Gemma 4).
+    pub kv_source: Vec<Option<usize>>,
+    /// Values go through a weightless RMS norm (Gemma 4).
+    pub v_norm: bool,
+    /// Width of each layer's slice of the per-layer token embeddings (Gemma 4 E2B and E4B).
+    pub n_embd_per_layer: usize,
     /// Gated DeltaNet layers (recurrent state, no KV cache).
     pub recurrent: Vec<bool>,
     pub ssm: Option<Ssm>,
@@ -204,6 +218,14 @@ impl Default for Config {
             swa: vec![false],
             nope: vec![false],
             rope_fixed: Vec::new(),
+            heads: Vec::new(),
+            kv_heads: Vec::new(),
+            head_dims: Vec::new(),
+            head_dims_v: Vec::new(),
+            rope_dims: Vec::new(),
+            kv_source: Vec::new(),
+            v_norm: false,
+            n_embd_per_layer: 0,
             recurrent: vec![false],
             ssm: None,
             n_nextn: 0,
@@ -248,6 +270,7 @@ const SUPPORTED: &[&str] = &[
     "muse-glimmer",
     "qwen35",
     "qwen35moe",
+    "gemma4",
 ];
 
 impl Config {
@@ -260,17 +283,6 @@ impl Config {
         let req = |s: &str| -> Result<usize> {
             g.get_u64(&k(s)).map(|v| v as usize).ok_or_else(|| Error::Format(format!("missing {arch}.{s}")))
         };
-        // head_count_kv can be a per-layer array; we need it uniform.
-        let per_layer = |s: &str| -> Option<usize> {
-            match g.get(&k(s))? {
-                tubali_core::gguf::Value::Arr(a) => {
-                    let v: Vec<u64> = a.iter().filter_map(|x| x.as_u64()).collect();
-                    let first = *v.first()?;
-                    v.iter().all(|&x| x == first).then_some(first as usize)
-                }
-                v => v.as_u64().map(|x| x as usize),
-            }
-        };
         let n_embd = req("embedding_length")?;
         let qwen35 = matches!(arch.as_str(), "qwen35" | "qwen35moe");
         let block_count = req("block_count")?;
@@ -280,16 +292,39 @@ impl Config {
             return Err(Error::Format("no layers left after the multi-token prediction layers".into()));
         }
         let n_layer = block_count - n_nextn;
-        let n_head = per_layer("attention.head_count").ok_or_else(|| Error::Format("missing head count".into()))?;
-        let n_head_kv = per_layer("attention.head_count_kv").unwrap_or(n_head);
-        let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
-        let head_dim_v = g.get_u64(&k("attention.value_length")).map(|v| v as usize).unwrap_or(head_dim);
+        let gemma4 = arch == "gemma4";
+        // a value per layer, from an array or one number for all
+        let layer_vals = |s: &str| -> Option<Vec<usize>> {
+            let mut v: Vec<usize> = match g.get(&k(s))? {
+                tubali_core::gguf::Value::Arr(a) => a.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect(),
+                v => vec![v.as_u64()? as usize; n_layer],
+            };
+            v.resize(n_layer, *v.last().unwrap_or(&0));
+            Some(v)
+        };
+        let heads = layer_vals("attention.head_count").ok_or_else(|| Error::Format("missing head count".into()))?;
+        let kv_heads = layer_vals("attention.head_count_kv").unwrap_or_else(|| heads.clone());
+        let n_head = *heads.iter().max().unwrap_or(&0);
+        let n_head_kv = *kv_heads.iter().max().unwrap_or(&0);
+        if n_head == 0 || n_head_kv == 0 {
+            return Err(Error::Format("bad head counts".into()));
+        }
+        if !gemma4 && (heads.iter().any(|&h| h != n_head) || kv_heads.iter().any(|&h| h != n_head_kv)) {
+            return Err(Error::Unsupported("head counts that differ between layers".into()));
+        }
+        let head_dim_full = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
+        let head_dim_v_full = g.get_u64(&k("attention.value_length")).map(|v| v as usize).unwrap_or(head_dim_full);
+        let head_dim_swa = g.get_u64(&k("attention.key_length_swa")).map(|v| v as usize).unwrap_or(head_dim_full);
+        let head_dim_v_swa = g.get_u64(&k("attention.value_length_swa")).map(|v| v as usize).unwrap_or(head_dim_v_full);
+        let head_dim = head_dim_full.max(head_dim_swa);
+        let head_dim_v = head_dim_v_full.max(head_dim_v_swa);
         let n_vocab = g
             .get_u64(&k("vocab_size"))
             .map(|v| v as usize)
             .or_else(|| g.get_arr("tokenizer.ggml.tokens").map(|a| a.len()))
             .ok_or_else(|| Error::Format("unknown vocabulary size".into()))?;
-        let n_ff = per_layer("feed_forward_length").unwrap_or(0);
+        // the widest dense feed-forward (Gemma 4 E2B doubles some layers')
+        let n_ff = layer_vals("feed_forward_length").and_then(|v| v.into_iter().max()).unwrap_or(0);
         let n_expert = g.get_u64(&k("expert_count")).unwrap_or(0) as usize;
         let n_expert_used = g.get_u64(&k("expert_used_count")).unwrap_or(0) as usize;
         // The expert width is not always in the metadata (Mixtral and Granite use
@@ -301,18 +336,19 @@ impl Config {
         let n_ff_shexp = g.get_u64(&k("expert_shared_feed_forward_length")).unwrap_or(0) as usize;
         let rope_style = match arch.as_str() {
             "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "gemma3" | "phi3" | "gpt-oss" | "qwen35"
-            | "qwen35moe" => RopeStyle::Halves,
+            | "qwen35moe" | "gemma4" => RopeStyle::Halves,
             _ => RopeStyle::Interleaved,
         };
         let qk_norm = match arch.as_str() {
-            "qwen3" | "qwen3moe" | "gemma3" | "muse-glimmer" | "qwen35" | "qwen35moe" => QkNorm::PerHead,
+            "qwen3" | "qwen3moe" | "gemma3" | "muse-glimmer" | "qwen35" | "qwen35moe" | "gemma4" => QkNorm::PerHead,
             "olmoe" => QkNorm::Full,
             _ => QkNorm::None,
         };
         let default_norm =
             matches!(arch.as_str(), "llama" | "mistral" | "qwen3moe" | "granitemoe" | "granitemoeshared");
         // llama.cpp always normalizes Qwen3.5's expert weights, whatever the file says
-        let norm_topk = arch == "qwen35moe" || g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
+        let norm_topk = matches!(arch.as_str(), "qwen35moe" | "gemma4")
+            || g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
         let gating = match g.get_u64(&k("expert_gating_func")) {
             _ if arch == "gpt-oss" => Gating::SoftmaxWeight,
             Some(2) => Gating::Sigmoid,
@@ -371,7 +407,9 @@ impl Config {
         // Sliding-window layers: gpt-oss alternates (even layers slide); Gemma 3 slides five
         // layers in six. A per-layer array in the file overrides the pattern.
         let n_swa = match arch.as_str() {
-            "gemma3" | "gpt-oss" | "muse-glimmer" => g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize,
+            "gemma3" | "gpt-oss" | "muse-glimmer" | "gemma4" => {
+                g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize
+            }
             // llama.cpp turns Phi-3's window off (the converted files describe it wrongly)
             _ => 0,
         };
@@ -405,6 +443,29 @@ impl Config {
             } else {
                 rope_swa.base = f32k("rope.freq_base_swa").unwrap_or(rope.base);
             }
+        }
+        // Per-layer attention shapes: Gemma 4's sliding-window layers have smaller heads (and
+        // more KV heads) than its full-attention layers, and its last layers can reuse the KV
+        // of the last layer of the same kind that keeps its own.
+        let rope_dim_full = g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim_full);
+        let rope_dim_swa = g.get_u64(&k("rope.dimension_count_swa")).map(|v| v as usize).unwrap_or(rope_dim_full);
+        let (head_dims, head_dims_v, rope_dims, kv_source) = if gemma4 {
+            let shared = g.get_u64(&k("attention.shared_kv_layers")).unwrap_or(0) as usize;
+            let own = n_layer.saturating_sub(shared);
+            if shared > 0 && own < 2 {
+                return Err(Error::Format("too many layers share KV".into()));
+            }
+            (
+                swa.iter().map(|&w| if w { head_dim_swa } else { head_dim_full }).collect(),
+                swa.iter().map(|&w| if w { head_dim_v_swa } else { head_dim_v_full }).collect(),
+                swa.iter().map(|&w| if w { rope_dim_swa } else { rope_dim_full }).collect::<Vec<usize>>(),
+                (0..n_layer).map(|l| (l >= own).then(|| own - if swa[l] { 2 } else { 1 })).collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+        if kv_source.iter().enumerate().any(|(l, s)| s.is_some_and(|s| swa[s] != swa[l])) {
+            return Err(Error::Format("a layer shares the KV of a layer of the other kind".into()));
         }
         // Muse Glimmer rotates positions only in its sliding-window layers
         let nope: Vec<bool> = match arch.as_str() {
@@ -466,13 +527,16 @@ impl Config {
         };
         let rope_fixed = if rope_fixed.iter().any(|&f| f) { rope_fixed } else { Vec::new() };
         let (glu, glu_exp) = match arch.as_str() {
-            "gemma3" => (Glu::Gelu, Glu::Gelu),
+            "gemma3" | "gemma4" => (Glu::Gelu, Glu::Gelu),
             "gpt-oss" => (Glu::Silu, Glu::SwigluOai { alpha: 1.702, limit: 7.0 }),
             _ => (Glu::Silu, Glu::Silu),
         };
         let attn_scale_meta = f32k("attention.scale").unwrap_or(0.0);
         let attn_scale = if attn_scale_meta != 0.0 {
             attn_scale_meta
+        } else if gemma4 {
+            // queries and keys are normalized; Gemma 4 does not scale the scores
+            1.0
         } else if arch == "gemma3" && n_layer == 62 {
             // Gemma 3 27B scales queries by 1/sqrt(n_embd / n_head) rather than the head size
             1.0 / ((n_embd / n_head) as f32).sqrt()
@@ -491,11 +555,19 @@ impl Config {
             n_ff,
             ctx_train,
             rms_eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6) as f32,
-            rope_dim,
+            rope_dim: if gemma4 { rope_dim_full.max(rope_dim_swa) } else { rope_dim },
             rope_style,
             rope,
             rope_swa,
             n_swa,
+            heads: if gemma4 { heads } else { Vec::new() },
+            kv_heads: if gemma4 { kv_heads } else { Vec::new() },
+            head_dims,
+            head_dims_v,
+            rope_dims,
+            kv_source,
+            v_norm: gemma4,
+            n_embd_per_layer: g.get_u64(&k("embedding_length_per_layer_input")).unwrap_or(0) as usize,
             swa,
             nope,
             rope_fixed,
@@ -515,7 +587,7 @@ impl Config {
             glu_exp,
             final_softcap: f32k("final_logit_softcapping").unwrap_or(0.0),
             embed_scale: match arch.as_str() {
-                "gemma3" => (n_embd as f32).sqrt(),
+                "gemma3" | "gemma4" => (n_embd as f32).sqrt(),
                 _ => f32k("embedding_scale").unwrap_or(0.0),
             },
             embed_norm: arch == "muse-glimmer",
@@ -540,8 +612,14 @@ impl Config {
         if cfg.n_head % cfg.n_head_kv != 0 {
             return Err(Error::Format("head count is not a multiple of the KV head count".into()));
         }
-        if cfg.rope_dim > cfg.head_dim || cfg.rope_dim % 2 != 0 {
-            return Err(Error::Format("bad rope dimension".into()));
+        for l in 0..cfg.n_layer {
+            let (rd, hd) = (cfg.rope_dim_of(l), cfg.hd_of(l));
+            if rd > hd || rd % 2 != 0 {
+                return Err(Error::Format("bad rope dimension".into()));
+            }
+            if cfg.heads_of(l) % cfg.kv_heads_of(l) != 0 {
+                return Err(Error::Format("head count is not a multiple of the KV head count".into()));
+            }
         }
         if cfg.n_expert > 0 && (cfg.n_expert_used == 0 || cfg.n_expert_used > cfg.n_expert) {
             return Err(Error::Format("bad expert counts".into()));
@@ -551,6 +629,35 @@ impl Config {
 
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0
+    }
+
+    /// Query heads of layer `l`.
+    pub fn heads_of(&self, l: usize) -> usize {
+        self.heads.get(l).copied().unwrap_or(self.n_head)
+    }
+    /// KV heads of layer `l`.
+    pub fn kv_heads_of(&self, l: usize) -> usize {
+        self.kv_heads.get(l).copied().unwrap_or(self.n_head_kv)
+    }
+    /// Key (and query) head size of layer `l`.
+    pub fn hd_of(&self, l: usize) -> usize {
+        self.head_dims.get(l).copied().unwrap_or(self.head_dim)
+    }
+    /// Value head size of layer `l`.
+    pub fn hdv_of(&self, l: usize) -> usize {
+        self.head_dims_v.get(l).copied().unwrap_or(self.head_dim_v)
+    }
+    /// Rotated dimensions of layer `l`'s queries and keys.
+    pub fn rope_dim_of(&self, l: usize) -> usize {
+        self.rope_dims.get(l).copied().unwrap_or(self.rope_dim)
+    }
+    /// The layer whose KV layer `l` attends over (itself, or the layer it shares with).
+    pub fn kv_layer(&self, l: usize) -> usize {
+        self.kv_source.get(l).copied().flatten().unwrap_or(l)
+    }
+    /// Whether layer `l` keeps KV of its own (not recurrent, not shared).
+    pub fn has_kv(&self, l: usize) -> bool {
+        !self.is_recurrent(l) && self.kv_layer(l) == l
     }
 
     /// Whether layer `l` is a Gated DeltaNet layer (a recurrent state, no KV cache).
@@ -591,9 +698,11 @@ impl Config {
         }
     }
 
-    /// KV cache bytes per token (f16 keys and values, all attention layers).
+    /// KV cache bytes per token (f16 keys and values, all layers that keep KV).
     pub fn kv_bytes_per_token(&self) -> usize {
-        let attn = (0..self.n_layer).filter(|&l| !self.is_recurrent(l)).count();
-        attn * self.n_head_kv * (self.head_dim + self.head_dim_v) * 2
+        (0..self.n_layer)
+            .filter(|&l| self.has_kv(l))
+            .map(|l| self.kv_heads_of(l) * (self.hd_of(l) + self.hdv_of(l)) * 2)
+            .sum()
     }
 }

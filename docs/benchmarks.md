@@ -119,7 +119,7 @@ The gain is small on a mixture-of-experts model because every token in a step br
 
 ## Correctness
 
-`tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 14 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5, Qwen3.5-MoE, OLMoE, Granite MoE, Gemma 3, Phi-3, gpt-oss, Muse Glimmer) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
+`tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 15 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5, Qwen3.5-MoE, OLMoE, Granite MoE, Gemma 3, Gemma 4 (dense, MoE, and with per-layer embeddings and shared KV), Phi-3, gpt-oss, Muse Glimmer) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
 
 - relative difference of the logits from llama.cpp's: 1e-5 to 6e-4 in F32 (Gemma 3's upper end comes from llama.cpp computing GELU through an f16 table), up to about 3% in quantized formats where llama.cpp rounds activations and probabilities through f16; the top token agrees on almost every position. The test models' sliding windows are 5 tokens, so the 15-token checks cross them; over 200 tokens the differences stay the same
 - streaming experts with only 6 slots gives bit-identical logits to holding the model in memory
@@ -134,8 +134,9 @@ Real models from Hugging Face, against llama.cpp on the same text (the first par
 | Gemma 3 1B instruct | 600 | 0.0062 | 96.3% | 0.0049 | 46.2 / 46.7 |
 | Phi-4-mini instruct | 400 | 0.0059 | 96.8% | 0.0065 | 29.1 / 29.0 |
 | Qwen3.5 0.8B (Q8_0, ggml-org) | 600 | 0.0009 | 98.3% | 0.0007 | 26.30 / 26.26 |
+| Gemma 4 E2B instruct (bartowski) | 400 | 0.026 | 92.5% | 0.027 | 160.7 / 156.3 (160.6 without flash attention) |
 
-Both tokenize the text exactly as llama.cpp does. The differences from llama.cpp are the size of llama.cpp's own differences between its two attention paths, which round through f16 in different places.
+All tokenize the text exactly as llama.cpp does. Gemma 4 does not scale its attention scores, so small rounding differences move its outputs more than other models': llama.cpp's own two attention paths differ by as much as Tubali differs from either. On the synthetic Gemma 4 models, with llama.cpp's GELU imitated (`TUBALI_GELU_F16=1`: llama.cpp looks GELU up in a table of f16 values, Tubali computes it in f32), the mixture-of-experts model in Q8_0 matches llama.cpp to 1e-7. The differences from llama.cpp are the size of llama.cpp's own differences between its two attention paths, which round through f16 in different places.
 
 Across CPUs: for K-quant and i-quant models the logits are bit-identical between the AVX-512 VNNI, AVX2-only (`TUBALI_NO_VNNI=1`) and ARM NEON paths (checked under qemu), including mixtures of experts with float routers and Qwen3.5's recurrent layers. Sliding-window rings give bit-identical logits to keeping every position, and a draft model gives the same greedy text as running without one.
 

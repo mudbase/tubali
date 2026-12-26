@@ -10,7 +10,7 @@ use crate::math;
 use crate::predict::{Predictor, PredictorSummary};
 use crate::rope::{self, RopeTable};
 use crate::sampler::Sampler;
-use crate::weights::{self, ExpertBias, ExpertLayout, Ffn, LoadMode, Mixer, Tensor, Weights};
+use crate::weights::{self, ExpertBias, Ffn, LoadMode, Mixer, Tensor, Weights};
 use crate::{fmt_bytes, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,13 +135,23 @@ impl MemoryPlan {
                 100.0 * self.slots as f64 / self.experts_total.max(1) as f64,
                 self.experts_total
             ),
-            LoadMode::Ram => format!(
-                "all {} of weights in RAM, KV {}, buffers {} (budget {})",
-                fmt_bytes(self.model_bytes),
-                fmt_bytes(self.kv_bytes),
-                fmt_bytes(self.scratch_bytes + self.overhead_bytes),
-                fmt_bytes(self.budget)
-            ),
+            LoadMode::Ram => {
+                let in_ram = self.trunk_bytes + self.expert_bytes;
+                // Gemma 4's per-layer embeddings stay on disk, a row per token
+                let on_disk = self.model_bytes.saturating_sub(in_ram);
+                let disk = if on_disk > (16 << 20) {
+                    format!(" ({} of per-layer embeddings read from disk as needed)", fmt_bytes(on_disk))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "all {} of weights in RAM{disk}, KV {}, buffers {} (budget {})",
+                    fmt_bytes(if on_disk > (16 << 20) { in_ram } else { self.model_bytes }),
+                    fmt_bytes(self.kv_bytes),
+                    fmt_bytes(self.scratch_bytes + self.overhead_bytes),
+                    fmt_bytes(self.budget)
+                )
+            }
             LoadMode::Mmap => format!(
                 "{} of weights mapped from disk (the OS decides what stays in memory), KV {}",
                 fmt_bytes(self.model_bytes),
@@ -320,6 +330,11 @@ struct Scratch {
     gate: Vec<f32>,
     /// Queries and gates as projected, interleaved per head (t * 2 * nq; Qwen3.5).
     qg: Vec<f32>,
+    /// Gemma 4: the router's and the experts' inputs (t * d), the per-layer inputs
+    /// (t * n_layer * width) and one layer's slice of them at work (t * width).
+    xr: Vec<f32>,
+    pl: Vec<f32>,
+    pe: Vec<f32>,
     /// Gated DeltaNet: Q, K and V before and after the convolution (t * conv channels),
     /// the gate z and the output (t * d_inner), beta and the log decay (t * value heads).
     dqkv: Vec<f32>,
@@ -363,6 +378,9 @@ impl Scratch {
             att: vec![0.0; t * natt],
             gate: if cfg.arch == "muse-glimmer" || cfg.q_gate { vec![0.0; t * natt] } else { Vec::new() },
             qg: if cfg.q_gate { vec![0.0; t * 2 * nq] } else { Vec::new() },
+            xr: if cfg.arch == "gemma4" && cfg.is_moe() { vec![0.0; t * d] } else { Vec::new() },
+            pl: vec![0.0; t * cfg.n_layer * cfg.n_embd_per_layer],
+            pe: vec![0.0; t * cfg.n_embd_per_layer],
             dqkv: vec![0.0; t * cd],
             dconv: vec![0.0; t * cd],
             dz: vec![0.0; t * vd],
@@ -399,7 +417,9 @@ impl Scratch {
                 + k * d
                 + 2 * cfg.rope_dim
                 + if cfg.q_gate { 3 * cfg.n_head * cfg.head_dim } else { 0 }
-                + cfg.ssm.as_ref().map_or(0, |s| 2 * s.conv_dim() + 2 * s.d_inner + 2 * s.n_v_heads));
+                + cfg.ssm.as_ref().map_or(0, |s| 2 * s.conv_dim() + 2 * s.d_inner + 2 * s.n_v_heads)
+                + d
+                + (cfg.n_layer + 1) * cfg.n_embd_per_layer);
         // activations quantized (at most f32-sized) for a few of those buffers
         (floats * 4 + t * (2 * d + k * cfg.n_ff_exp.max(ff)) * 4) as u64
     }
@@ -551,14 +571,12 @@ impl Engine {
         // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
         let overhead = 48 * cfg.n_vocab as u64 + (40 << 20);
         let fixed = kv_bytes + scratch + overhead;
+        let layouts = weights::expert_layouts(&g, &cfg)?;
         let slot_bytes_probe = {
             let mut part = [0usize; 3];
-            for i in 0..cfg.n_layer {
-                for (j, name) in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().enumerate() {
-                    if let Some(t) = g.tensor(&format!("blk.{i}.{name}.weight")) {
-                        let b = (t.nbytes / t.shape[2]) as usize;
-                        part[j] = part[j].max((b + 4095) / 4096 * 4096 + 4096);
-                    }
+            for lay in layouts.iter().flatten() {
+                for (j, p) in lay.parts().iter().enumerate() {
+                    part[j] = part[j].max((p.bytes + 4095) / 4096 * 4096 + 4096);
                 }
             }
             part.iter().sum::<usize>() as u64
@@ -589,30 +607,6 @@ impl Engine {
         if mode == LoadMode::Stream && experts == 0 {
             return Err(Error::Unsupported("streaming needs a mixture-of-experts model".into()));
         }
-        let layouts: Vec<Option<ExpertLayout>> = (0..cfg.n_layer)
-            .map(|i| {
-                let n = |s: &str| format!("blk.{i}.{s}");
-                if g.tensor(&n("ffn_gate_exps.weight")).is_none() {
-                    return Ok(None);
-                }
-                let part = |name: String, rows: usize, cols: usize| -> Result<weights::ExpertPart> {
-                    let t = g.tensor(&name).ok_or_else(|| Error::Format(format!("missing {name}")))?;
-                    Ok(weights::ExpertPart {
-                        ty: t.ty,
-                        rows,
-                        cols,
-                        file: t.file,
-                        offset: t.offset,
-                        bytes: (t.nbytes / t.shape[2]) as usize,
-                    })
-                };
-                Ok(Some(ExpertLayout {
-                    gate: part(n("ffn_gate_exps.weight"), cfg.n_ff_exp, cfg.n_embd)?,
-                    up: part(n("ffn_up_exps.weight"), cfg.n_ff_exp, cfg.n_embd)?,
-                    down: part(n("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff_exp)?,
-                }))
-            })
-            .collect::<Result<_>>()?;
         let experts_total = layouts.iter().filter(|l| l.is_some()).count() * cfg.n_expert;
         let (slot_bytes, _) = ExpertCache::slot_bytes_for(&layouts);
         let mut plan = MemoryPlan {
@@ -729,11 +723,20 @@ impl Engine {
                 w.rope_short.clone()
             }
         });
-        let mut ropes = vec![RopeTable::new(&cfg.rope, cfg.rope_dim, factors.clone()).with_fixed(&cfg.rope_fixed)];
-        let layer_rope: Vec<usize> =
-            (0..cfg.n_layer).map(|l| if cfg.window(l) > 0 && cfg.rope_swa != cfg.rope { 1 } else { 0 }).collect();
+        // One table for full-attention layers and, when they rotate differently, one for
+        // sliding-window layers (another base; Gemma 4: smaller heads, and its divisors only
+        // for the full layers)
+        let dim_of = |swa: bool| {
+            (0..cfg.n_layer).find(|&l| (cfg.window(l) > 0) == swa).map_or(cfg.rope_dim, |l| cfg.rope_dim_of(l))
+        };
+        let (full_dim, swa_dim) = (dim_of(false), dim_of(true));
+        let gemma4 = cfg.arch == "gemma4";
+        let mut ropes = vec![RopeTable::new(&cfg.rope, full_dim, factors.clone()).with_fixed(&cfg.rope_fixed)];
+        let swa_differs = cfg.rope_swa != cfg.rope || swa_dim != full_dim || (gemma4 && factors.is_some());
+        let layer_rope: Vec<usize> = (0..cfg.n_layer).map(|l| usize::from(cfg.window(l) > 0 && swa_differs)).collect();
         if layer_rope.contains(&1) {
-            ropes.push(RopeTable::new(&cfg.rope_swa, cfg.rope_dim, factors).with_fixed(&cfg.rope_fixed));
+            let f = if gemma4 { None } else { factors };
+            ropes.push(RopeTable::new(&cfg.rope_swa, swa_dim, f).with_fixed(&cfg.rope_fixed));
         }
         let s = Scratch::new(&cfg, max_batch);
         let n_layer = cfg.n_layer;
@@ -961,8 +964,6 @@ impl Engine {
         }
         let t = rows.len();
         let d = cfg.n_embd;
-        let (nh, nkv, hd, hdv) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.head_dim_v);
-        let (nq, nk, nv, natt) = (nh * hd, nkv * hd, nkv * hdv, nh * hdv);
         let eps = cfg.rms_eps;
         let rscale = if cfg.residual_scale != 0.0 { cfg.residual_scale } else { 1.0 };
         let threads = pool.active();
@@ -980,12 +981,16 @@ impl Engine {
                 rmsnorm_plain(&mut s.x[r * d..(r + 1) * d], eps);
             }
         }
-        // Rotary tables for each row's position (one set per rope table)
-        let half = cfg.rope_dim / 2;
+        // Per-layer token embeddings (Gemma 4 E2B, E4B): each layer's slice for each row
+        if let Some(pli) = &w.per_layer_inputs {
+            per_layer_inputs(cfg, pool, pli, &rows.iter().map(|r| r.tok).collect::<Vec<_>>(), s)?;
+        }
+        // Rotary tables for each row's position (one set per rope table; rows `max_half` apart)
+        let max_half = cfg.rope_dim / 2;
         for (ti, table) in ropes.iter().enumerate() {
-            let base = ti * t * half;
+            let half = table.half;
             for (r, row) in rows.iter().enumerate() {
-                let o = base + r * half;
+                let o = (ti * t + r) * max_half;
                 table.fill(row.pos, &mut s.cos[o..o + half], &mut s.sin[o..o + half]);
             }
         }
@@ -996,11 +1001,13 @@ impl Engine {
             pr.begin();
         }
 
-        // Attention work: per sequence and KV head, blocks of rows with their GQA heads.
-        let group = nh / nkv;
-        let mut atasks: Vec<(usize, usize, Vec<QVec>)> = Vec::new();
-        {
+        // Attention work: per sequence and KV head, blocks of rows with their GQA heads (one
+        // list per head layout; Gemma 4's layers differ).
+        let mut task_lists: Vec<((usize, usize, usize, usize), Vec<(usize, usize, Vec<QVec>)>)> = Vec::new();
+        let tasks_for = |nh: usize, nkv: usize, hd: usize, hdv: usize| -> Vec<(usize, usize, Vec<QVec>)> {
             const ROWS: usize = 8;
+            let (group, nq, natt) = (nh / nkv, nh * hd, nh * hdv);
+            let mut atasks = Vec::new();
             let mut r0 = 0;
             for (i, it) in items.iter().enumerate() {
                 let len = it.tokens.len();
@@ -1025,6 +1032,13 @@ impl Engine {
                 }
                 r0 += len;
             }
+            atasks
+        };
+        for l in 0..cfg.n_layer {
+            let key = (cfg.heads_of(l), cfg.kv_heads_of(l), cfg.hd_of(l), cfg.hdv_of(l));
+            if !cfg.is_recurrent(l) && !task_lists.iter().any(|(k, _)| *k == key) {
+                task_lists.push((key, tasks_for(key.0, key.1, key.2, key.3)));
+            }
         }
 
         lap!(0);
@@ -1035,20 +1049,26 @@ impl Engine {
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.attn_norm, eps, t, d);
             match &lw.mixer {
                 Mixer::Attn(at) => {
+                    let (nh, nkv, hd, hdv) = (cfg.heads_of(l), cfg.kv_heads_of(l), cfg.hd_of(l), cfg.hdv_of(l));
+                    let (nq, nk, nv, natt) = (nh * hd, nkv * hd, nkv * hdv, nh * hdv);
+                    // queries (with Qwen3.5's gate), and keys and values unless this layer reads
+                    // another's; Gemma 4's full-attention layers take the keys as values
+                    {
+                        let mut mats: Vec<(&Tensor, &mut [f32], usize)> = Vec::with_capacity(3);
+                        if cfg.q_gate {
+                            mats.push((&at.wq, &mut s.qg[..], 2 * nq));
+                        } else {
+                            mats.push((&at.wq, &mut s.q[..], nq));
+                        }
+                        if let Some(wk) = &at.wk {
+                            mats.push((wk, &mut s.k[..], nk));
+                        }
+                        if let Some(wv) = &at.wv {
+                            mats.push((wv, &mut s.v[..], nv));
+                        }
+                        project_many(pool, &s.xn, t, d, &mut s.a, &mut mats)?;
+                    }
                     if cfg.q_gate {
-                        // one projection gives each head's query, then its output gate
-                        project_many(
-                            pool,
-                            &s.xn,
-                            t,
-                            d,
-                            &mut s.a,
-                            &mut [
-                                (&at.wq, &mut s.qg[..], 2 * nq),
-                                (&at.wk, &mut s.k[..], nk),
-                                (&at.wv, &mut s.v[..], nv),
-                            ],
-                        )?;
                         for r in 0..t {
                             for h in 0..nh {
                                 let src = r * 2 * nq + h * 2 * hd;
@@ -1057,57 +1077,69 @@ impl Engine {
                                     .copy_from_slice(&s.qg[src + hd..src + hd + hdv]);
                             }
                         }
-                    } else {
-                        project_many(
-                            pool,
-                            &s.xn,
-                            t,
-                            d,
-                            &mut s.a,
-                            &mut [(&at.wq, &mut s.q[..], nq), (&at.wk, &mut s.k[..], nk), (&at.wv, &mut s.v[..], nv)],
-                        )?;
+                    }
+                    let own_kv = at.wk.is_some();
+                    if own_kv && at.wv.is_none() {
+                        s.v[..t * nv].copy_from_slice(&s.k[..t * nk]);
                     }
                     add_bias(&mut s.q, &at.bq, t, nq);
                     add_bias(&mut s.k, &at.bk, t, nk);
                     add_bias(&mut s.v, &at.bv, t, nv);
                     lap!(1);
-                    if let (Some(qn), Some(kn)) = (&at.q_norm, &at.k_norm) {
+                    if let Some(qn) = &at.q_norm {
                         for r in 0..t {
                             match cfg.qk_norm {
                                 QkNorm::PerHead | QkNorm::None if qn.len() == hd => {
                                     for h in 0..nh {
                                         rmsnorm_inplace(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], qn, eps);
                                     }
+                                }
+                                _ => rmsnorm_inplace(&mut s.q[r * nq..(r + 1) * nq], qn, eps),
+                            }
+                        }
+                    }
+                    if let (Some(kn), true) = (&at.k_norm, own_kv) {
+                        for r in 0..t {
+                            match cfg.qk_norm {
+                                QkNorm::PerHead | QkNorm::None if kn.len() == hd => {
                                     for h in 0..nkv {
                                         rmsnorm_inplace(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], kn, eps);
                                     }
                                 }
-                                _ => {
-                                    rmsnorm_inplace(&mut s.q[r * nq..(r + 1) * nq], qn, eps);
-                                    rmsnorm_inplace(&mut s.k[r * nk..(r + 1) * nk], kn, eps);
-                                }
+                                _ => rmsnorm_inplace(&mut s.k[r * nk..(r + 1) * nk], kn, eps),
                             }
                         }
                     }
-                    let rbase = layer_rope[l] * t * half;
+                    if cfg.v_norm && own_kv {
+                        for r in 0..t {
+                            for h in 0..nkv {
+                                rmsnorm_plain(&mut s.v[r * nv + h * hdv..r * nv + (h + 1) * hdv], eps);
+                            }
+                        }
+                    }
                     let nope = cfg.nope.get(l).copied().unwrap_or(false);
+                    let half = ropes[layer_rope[l]].half;
                     for r in (0..t).filter(|_| !nope) {
-                        let o = rbase + r * half;
+                        let o = (layer_rope[l] * t + r) * max_half;
                         let (c, sn) = (&s.cos[o..o + half], &s.sin[o..o + half]);
                         for h in 0..nh {
                             rope::apply(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
                         }
-                        for h in 0..nkv {
-                            rope::apply(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
+                        if own_kv {
+                            for h in 0..nkv {
+                                rope::apply(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
+                            }
                         }
                     }
-                    for (r, row) in rows.iter().enumerate() {
-                        items[row.item].seq.kv.store(
-                            l,
-                            row.pos,
-                            &s.k[r * nk..(r + 1) * nk],
-                            &s.v[r * nv..(r + 1) * nv],
-                        );
+                    if own_kv {
+                        for (r, row) in rows.iter().enumerate() {
+                            items[row.item].seq.kv.store(
+                                l,
+                                row.pos,
+                                &s.k[r * nk..(r + 1) * nk],
+                                &s.v[r * nv..(r + 1) * nv],
+                            );
+                        }
                     }
                     lap!(2);
                     {
@@ -1115,11 +1147,13 @@ impl Engine {
                         let q = &s.q;
                         let att = SyncPtr::new(s.att.as_mut_ptr());
                         let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: cfg.window(l) };
-                        let atasks = &atasks;
+                        let key = (nh, nkv, hd, hdv);
+                        let atasks = &task_lists.iter().find(|(k, _)| *k == key).unwrap().1;
                         let sinks = at.sinks.as_deref();
+                        let kvl = cfg.kv_layer(l);
                         pool.run(atasks.len(), &|ti| {
                             let (it, kvh, qv) = &atasks[ti];
-                            attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, sinks);
+                            attn::attend(kvs[*it], kvl, *kvh, q, att, qv, &sh, sinks);
                         });
                     }
                     lap!(3);
@@ -1160,10 +1194,26 @@ impl Engine {
                     project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
                     lap!(13);
                 }
-                Ffn::Moe { router, router_b, shared, layout, resident, bias } => {
+                Ffn::Moe { router, router_b, shared, layout, resident, bias, exp_scale, norms } => {
                     let ne = cfg.n_expert;
                     let k = cfg.n_expert_used;
-                    project(pool, router, &s.xn, t, d, &mut s.a, &mut s.router, ne)?;
+                    if let Some(nm) = norms {
+                        // Gemma 4: the router reads the unweighted norm of x, scaled per input,
+                        // and the experts their own norm of x (s.xn stays the dense MLP's input)
+                        let sc = 1.0 / (d as f32).sqrt();
+                        for r in 0..t {
+                            let inv = s.inv[r];
+                            for i in 0..d {
+                                s.xr[r * d + i] = ((s.x[r * d + i] * inv) * sc) * nm.router_scale[i];
+                            }
+                        }
+                        project(pool, router, &s.xr, t, d, &mut s.a, &mut s.router, ne)?;
+                        norm_rows(pool, &s.x, &mut s.xr, &mut s.inv, &nm.pre_experts, eps, t, d);
+                    } else {
+                        project(pool, router, &s.xn, t, d, &mut s.a, &mut s.router, ne)?;
+                    }
+                    // the experts' input
+                    let xin: &[f32] = if norms.is_some() { &s.xr } else { &s.xn };
                     add_bias(&mut s.router, router_b, t, ne);
                     // routing
                     let mut sel = vec![(0usize, 0f32); t * k];
@@ -1243,11 +1293,18 @@ impl Engine {
                             if tl >= cfg.n_layer {
                                 break;
                             }
-                            let Ffn::Moe { router: nr, router_b: nrb, .. } = &w.layers[tl].ffn else { continue };
-                            let nw = &w.layers[tl].ffn_norm;
+                            let Ffn::Moe { router: nr, router_b: nrb, norms: nn, .. } = &w.layers[tl].ffn else {
+                                continue;
+                            };
+                            // that router's input, from this layer's hidden state
+                            let nw = match nn {
+                                Some(m) => &m.router_scale,
+                                None => &w.layers[tl].ffn_norm,
+                            };
+                            let sc = if nn.is_some() { 1.0 / (d as f32).sqrt() } else { 1.0 };
                             let mut xp = vec![0f32; t * d];
                             for r in 0..t {
-                                let inv = s.inv[r];
+                                let inv = s.inv[r] * sc;
                                 for i in 0..d {
                                     xp[r * d + i] = s.x[r * d + i] * inv * nw[i];
                                 }
@@ -1288,10 +1345,10 @@ impl Engine {
                     let ku = act_kind(layout.up.ty)?;
                     let kd = act_kind(layout.down.ty)?;
                     // quantize each row once, then copy it to every expert that wants it
-                    s.c.quantize(kg, &s.xn, t, d);
+                    s.c.quantize(kg, xin, t, d);
                     s.a.gather(&s.c, &order);
                     if ku != kg {
-                        s.c.quantize(ku, &s.xn, t, d);
+                        s.c.quantize(ku, xin, t, d);
                         s.b.gather(&s.c, &order);
                     }
                     s.h.prepare(kd, t * k, cfg.n_ff_exp);
@@ -1314,11 +1371,12 @@ impl Engine {
                         ff: ffx,
                         d,
                         kd,
+                        exp_scale: exp_scale.as_deref(),
                     };
                     match (resident, cache) {
-                        (Some([tg, tu, tdn]), _) => {
+                        (Some(res), _) => {
                             let views: Vec<(usize, ExpertView)> =
-                                needed.iter().map(|&e| (e, resident_view(tg, tu, tdn, e))).collect();
+                                needed.iter().map(|&e| (e, resident_view(res, ffx, e))).collect();
                             let wt = ctx.wave(&views)?;
                             wave_t.iter_mut().zip(wt).for_each(|(a, b)| *a += b);
                         }
@@ -1407,6 +1465,11 @@ impl Engine {
                             }
                         }
                     }
+                    if let Some(nm) = norms {
+                        for r in 0..t {
+                            rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], &nm.post_experts, eps);
+                        }
+                    }
                     if let Some(sh) = shared {
                         let ff = sh.gate.rows();
                         project_many(
@@ -1420,6 +1483,11 @@ impl Engine {
                         crate::attn::glu_mul_inplace(cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                         let mut so = vec![0f32; t * d];
                         project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
+                        if let Some(nm) = norms {
+                            for r in 0..t {
+                                rmsnorm_inplace(&mut so[r * d..(r + 1) * d], &nm.post_shared, eps);
+                            }
+                        }
                         for r in 0..t {
                             let gate = match &sh.gate_inp {
                                 Some(gi) => {
@@ -1442,6 +1510,25 @@ impl Engine {
             }
             for i in 0..t * d {
                 s.x[i] += s.proj[i] * rscale;
+            }
+            if let Some(pe) = &lw.per_layer {
+                // x += norm(proj(gelu(gate . x) * this layer's slice of the token's embedding))
+                let n = cfg.n_embd_per_layer;
+                project(pool, &pe.gate, &s.x, t, d, &mut s.a, &mut s.pe, n)?;
+                for r in 0..t {
+                    let off = (r * cfg.n_layer + l) * n;
+                    crate::attn::glu_mul_inplace(Glu::Gelu, &mut s.pe[r * n..(r + 1) * n], &s.pl[off..off + n]);
+                }
+                project(pool, &pe.proj, &s.pe, t, n, &mut s.a, &mut s.proj, d)?;
+                for r in 0..t {
+                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], &pe.post_norm, eps);
+                }
+                for i in 0..t * d {
+                    s.x[i] += s.proj[i];
+                }
+            }
+            if let Some(sc) = lw.out_scale {
+                s.x[..t * d].iter_mut().for_each(|v| *v *= sc);
             }
             lap!(11);
         }
@@ -1697,13 +1784,27 @@ impl Engine {
     }
 }
 
-fn resident_view<'a>(tg: &'a Tensor, tu: &'a Tensor, tdn: &'a Tensor, e: usize) -> ExpertView<'a> {
+/// Expert `e`'s matrices among experts held in memory (`ff` rows each in gate and up).
+fn resident_view<'a>(res: &'a weights::Resident, ff: usize, e: usize) -> ExpertView<'a> {
     let one = |t: &'a Tensor| {
         let (cols, rows) = (t.shape[0], t.shape[1]);
         let bytes = t.ty.row_bytes(cols).unwrap() * rows;
         QMat { ty: t.ty, rows, cols, data: &t.data()[e * bytes..(e + 1) * bytes] }
     };
-    ExpertView { gate: one(tg), up: one(tu), down: one(tdn) }
+    match (&res.gate_up, &res.gate, &res.up) {
+        (Some(gu), _, _) => {
+            // gate rows, then up rows
+            let both = one(gu);
+            let half = both.data.len() / 2;
+            ExpertView {
+                gate: QMat { rows: ff, data: &both.data[..half], ..both },
+                up: QMat { rows: ff, data: &both.data[half..], ..both },
+                down: one(&res.down),
+            }
+        }
+        (None, Some(g), Some(u)) => ExpertView { gate: one(g), up: one(u), down: one(&res.down) },
+        _ => unreachable!("resident experts without gate and up"),
+    }
 }
 
 struct MoeCtx<'a> {
@@ -1722,6 +1823,8 @@ struct MoeCtx<'a> {
     ff: usize,
     d: usize,
     kd: ActKind,
+    /// Multiplies each expert's output (Gemma 4).
+    exp_scale: Option<&'a [f32]>,
 }
 
 impl MoeCtx<'_> {
@@ -1796,12 +1899,53 @@ impl MoeCtx<'_> {
                 y.iter_mut().zip(&bias.down[e * d..(e + 1) * d]).for_each(|(x, b)| *x += b);
             }
         }
+        if let Some(sc) = self.exp_scale {
+            for &(slot, e) in &assigned {
+                // SAFETY: as above.
+                let y = unsafe { std::slice::from_raw_parts_mut(self.ey.add(slot * d), d) };
+                y.iter_mut().for_each(|x| *x *= sc[e]);
+            }
+        }
         let t3 = Instant::now();
         Ok([(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64()])
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Gemma 4's per-layer inputs for `toks` (rows of `s.x`, the scaled embeddings), into
+/// `s.pl` (`[row][layer][width]`): each token's slices of the table, scaled by
+/// `sqrt(width / 2)`, plus a normalized projection of its embedding, as llama.cpp folds the
+/// scales.
+fn per_layer_inputs(
+    cfg: &Config,
+    pool: &ThreadPool,
+    pli: &weights::PerLayerInputs,
+    toks: &[u32],
+    s: &mut Scratch,
+) -> Result<()> {
+    let (t, d, n, nl) = (toks.len(), cfg.n_embd, cfg.n_embd_per_layer, cfg.n_layer);
+    let all = n * nl;
+    project(pool, &pli.model_proj, &s.x, t, d, &mut s.a, &mut s.pl, all)?;
+    // norm(proj * 1/sqrt(d)) == norm(proj) with eps * d; the 1/sqrt(2) goes into the weights
+    let eps = cfg.rms_eps / ((1.0 / (d as f32).sqrt()) * (1.0 / (d as f32).sqrt()));
+    let w: Vec<f32> = pli.proj_norm.iter().map(|v| v * (1.0 / 2f32.sqrt())).collect();
+    let tsc = (n as f32).sqrt() / 2f32.sqrt();
+    let mut row = vec![0f32; all];
+    let mut raw = Vec::new();
+    for (r, &tok) in toks.iter().enumerate() {
+        pli.table.read_row(tok as usize, &mut raw)?;
+        quant::dequantize_row(pli.table.ty(), &raw, &mut row)?;
+        for l in 0..nl {
+            let o = r * all + l * n;
+            rmsnorm_inplace(&mut s.pl[o..o + n], &w, eps);
+            for i in 0..n {
+                s.pl[o + i] += row[l * n + i] * tsc;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A Gated DeltaNet layer over the normalized rows `s.xn` (`t` rows of `items`, in order),
 /// into `s.proj`; each item's recurrent state moves on by its tokens.
 fn delta_layer(

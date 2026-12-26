@@ -22,6 +22,8 @@ pub enum Style {
     /// The text is the answer.
     Plain,
     Think,
+    /// Gemma 4: reasoning in `<|channel>thought ... <channel|>` before the answer.
+    Gemma4,
     Harmony,
     Muse,
 }
@@ -33,6 +35,8 @@ pub fn style_for(template: &str) -> Style {
         Style::Muse
     } else if template.contains("<|channel|>") && template.contains("<|message|>") {
         Style::Harmony
+    } else if template.contains("<|channel>thought") && template.contains("<channel|>") {
+        Style::Gemma4
     } else if template.contains("</think>") {
         Style::Think
     } else {
@@ -40,10 +44,10 @@ pub fn style_for(template: &str) -> Style {
     }
 }
 
-/// Whether a rendered prompt leaves a `<think>` block open for the model to continue.
+/// Whether a rendered prompt leaves a reasoning block open for the model to continue.
 pub fn opens_thinking(prompt: &str) -> bool {
     let t = prompt.trim_end();
-    t.ends_with("<think>")
+    t.ends_with("<think>") || t.ends_with(G4_OPEN)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,10 +76,14 @@ pub struct ReplyStream {
     channel: Channel,
     args: String,
     calls: Vec<Call>,
+    /// Think, Gemma4: the reasoning block has just opened (drop the space at its start).
+    fresh: bool,
 }
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+const G4_OPEN: &str = "<|channel>thought";
+const G4_CLOSE: &str = "<channel|>";
 const H_START: &str = "<|start|>";
 const H_CHANNEL: &str = "<|channel|>";
 const H_MESSAGE: &str = "<|message|>";
@@ -107,6 +115,24 @@ impl ReplyStream {
             channel: Channel::Content,
             args: String::new(),
             calls: Vec::new(),
+            fresh: style == Style::Gemma4 && thinking_open,
+        }
+    }
+
+    fn markers(&self) -> (&'static str, &'static str) {
+        if self.style == Style::Gemma4 {
+            (G4_OPEN, G4_CLOSE)
+        } else {
+            (THINK_OPEN, THINK_CLOSE)
+        }
+    }
+
+    /// Reasoning text; Gemma 4's starts after the line naming its channel.
+    fn reason(&mut self, r: String, out: &mut Vec<Piece>) {
+        let r = if self.fresh { r.trim_start().to_string() } else { r };
+        if !r.is_empty() {
+            self.fresh = false;
+            out.push(Piece::Reasoning(r));
         }
     }
 
@@ -125,7 +151,7 @@ impl ReplyStream {
                     out.push(Piece::Content(s));
                 }
             }
-            Style::Think => self.think(&mut out, false),
+            Style::Think | Style::Gemma4 => self.think(&mut out, false),
             Style::Harmony | Style::Muse => self.harmony(&mut out, false),
         }
         out
@@ -140,7 +166,7 @@ impl ReplyStream {
                     out.push(Piece::Content(std::mem::take(&mut self.buf)));
                 }
             }
-            Style::Think => self.think(&mut out, true),
+            Style::Think | Style::Gemma4 => self.think(&mut out, true),
             Style::Harmony | Style::Muse => {
                 self.harmony(&mut out, true);
                 self.end_message();
@@ -150,15 +176,14 @@ impl ReplyStream {
     }
 
     fn think(&mut self, out: &mut Vec<Piece>, last: bool) {
+        let (open_m, close_m) = self.markers();
         loop {
             if self.open {
-                match self.buf.find(THINK_CLOSE) {
+                match self.buf.find(close_m) {
                     Some(i) => {
                         let r: String = self.buf[..i].to_string();
-                        if !r.is_empty() {
-                            out.push(Piece::Reasoning(r));
-                        }
-                        self.buf.drain(..i + THINK_CLOSE.len());
+                        self.reason(r, out);
+                        self.buf.drain(..i + close_m.len());
                         self.open = false;
                         self.at_start = false;
                         // the answer usually starts after a blank line
@@ -166,10 +191,11 @@ impl ReplyStream {
                         continue;
                     }
                     None => {
-                        let keep = if last { 0 } else { partial_suffix(&self.buf, &[THINK_CLOSE]) };
+                        let keep = if last { 0 } else { partial_suffix(&self.buf, &[close_m]) };
                         let n = self.buf.len() - keep;
                         if n > 0 {
-                            out.push(Piece::Reasoning(self.buf[..n].to_string()));
+                            let r = self.buf[..n].to_string();
+                            self.reason(r, out);
                             self.buf.drain(..n);
                         }
                         return;
@@ -178,14 +204,15 @@ impl ReplyStream {
             }
             if self.at_start {
                 let t = self.buf.trim_start();
-                if t.starts_with(THINK_OPEN) {
-                    let skip = self.buf.len() - t.len() + THINK_OPEN.len();
+                if t.starts_with(open_m) {
+                    let skip = self.buf.len() - t.len() + open_m.len();
                     self.buf.drain(..skip);
                     self.open = true;
                     self.at_start = false;
+                    self.fresh = self.style == Style::Gemma4;
                     continue;
                 }
-                if !last && (t.is_empty() || THINK_OPEN.starts_with(t)) {
+                if !last && (t.is_empty() || open_m.starts_with(t)) {
                     return; // may still open a block
                 }
                 self.at_start = false;
@@ -413,6 +440,9 @@ mod tests {
         check(Style::Think, true, "so 4\n</think>\n\n4", ("so 4\n", "4", vec![]));
         // no closing tag: all reasoning
         check(Style::Think, false, "<think>still thinking", ("still thinking", "", vec![]));
+        check(Style::Gemma4, false, "<|channel>thought\nhmm, 2+2<channel|>It is 4.", ("hmm, 2+2", "It is 4.", vec![]));
+        check(Style::Gemma4, false, "It is 4.", ("", "It is 4.", vec![]));
+        check(Style::Gemma4, true, "\nso 4<channel|>4", ("so 4", "4", vec![]));
         assert!(opens_thinking("<|im_start|>assistant\n<think>\n"));
         assert!(!opens_thinking("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     }
@@ -441,6 +471,7 @@ mod tests {
         check(Style::Harmony, false, "Hello there", ("", "Hello there", vec![]));
         assert_eq!(style_for("<|start|>{{ x }}<|channel|>final<|message|>"), Style::Harmony);
         assert_eq!(style_for("{% if x %}<think>\n\n</think>{% endif %}"), Style::Think);
+        assert_eq!(style_for("{{- '<|channel>thought\\n' + t + '\\n<channel|>' -}}"), Style::Gemma4);
         assert_eq!(style_for("<|im_start|>"), Style::Plain);
     }
 

@@ -30,6 +30,8 @@ pub enum Format {
     Granite,
     Mistral,
     Llama3,
+    /// Gemma 4: `<|tool_call>call:NAME{key:value,...}<tool_call|>`, strings in `<|"|>`.
+    Gemma4,
     Generic,
 }
 
@@ -39,6 +41,8 @@ pub fn detect(template: &str) -> Format {
         Format::Muse
     } else if template.contains("<|channel|>") && template.contains("functions.") {
         Format::Harmony
+    } else if template.contains("<|tool_call>call:") {
+        Format::Gemma4
     } else if template.contains("<tool_call>") {
         Format::Hermes
     } else if template.contains("<|tool_call|>") {
@@ -105,6 +109,7 @@ pub fn markers(f: Format) -> &'static [&'static str] {
         Format::Granite => &["<|tool_call|>", "<tool_call>"],
         Format::Mistral => &["[TOOL_CALLS]"],
         Format::Llama3 => &["<|python_tag|>"],
+        Format::Gemma4 => &[G4_CALL],
         Format::Generic | Format::Harmony | Format::Muse => &[],
     }
 }
@@ -180,8 +185,89 @@ fn parse_marked<'a>(text: &'a str, marker: &str, args_key: &str) -> Option<(&'a 
     (!calls.is_empty()).then_some((content, calls))
 }
 
+const G4_CALL: &str = "<|tool_call>";
+const G4_CALL_END: &str = "<tool_call|>";
+const G4_QUOTE: &str = "<|\"|>";
+
+/// One value in Gemma 4's argument syntax (`<|"|>text<|"|>`, numbers, `true`, `false`,
+/// `null`, `[...]`, `{key:value,...}` with bare or quoted keys) as JSON, and the rest.
+fn g4_value(s: &str) -> Option<(Value, &str)> {
+    let s = s.trim_start();
+    if let Some(r) = s.strip_prefix(G4_QUOTE) {
+        let end = r.find(G4_QUOTE)?;
+        return Some((Value::String(r[..end].to_string()), &r[end + G4_QUOTE.len()..]));
+    }
+    if let Some(mut r) = s.strip_prefix('{') {
+        let mut obj = serde_json::Map::new();
+        loop {
+            r = r.trim_start();
+            if let Some(after) = r.strip_prefix('}') {
+                return Some((Value::Object(obj), after));
+            }
+            let (key, after) = match r.strip_prefix(G4_QUOTE) {
+                Some(q) => {
+                    let end = q.find(G4_QUOTE)?;
+                    (q[..end].to_string(), &q[end + G4_QUOTE.len()..])
+                }
+                None => {
+                    let end = r.find(':')?;
+                    (r[..end].trim().to_string(), &r[end..])
+                }
+            };
+            let after = after.trim_start().strip_prefix(':')?;
+            let (v, after) = g4_value(after)?;
+            obj.insert(key, v);
+            r = after.trim_start();
+            r = r.strip_prefix(',').unwrap_or(r);
+        }
+    }
+    if let Some(mut r) = s.strip_prefix('[') {
+        let mut arr = Vec::new();
+        loop {
+            r = r.trim_start();
+            if let Some(after) = r.strip_prefix(']') {
+                return Some((Value::Array(arr), after));
+            }
+            let (v, after) = g4_value(r)?;
+            arr.push(v);
+            r = after.trim_start();
+            r = r.strip_prefix(',').unwrap_or(r);
+        }
+    }
+    // a number, true, false, null, or bare text up to the next separator
+    let end = s.find([',', '}', ']']).unwrap_or(s.len());
+    let word = s[..end].trim();
+    if word.is_empty() {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(word).unwrap_or_else(|_| Value::String(word.to_string()));
+    Some((v, &s[end..]))
+}
+
+/// Gemma 4's calls in `text`, and the text before the first one.
+fn parse_gemma4(text: &str) -> Option<(&str, Vec<Call>)> {
+    let i = text.find(G4_CALL)?;
+    let mut calls = Vec::new();
+    let mut rest = &text[i..];
+    while let Some(r) = rest.trim_start().strip_prefix(G4_CALL) {
+        let r = r.trim_start().strip_prefix("call:").unwrap_or(r);
+        let brace = r.find('{')?;
+        let name = r[..brace].trim().to_string();
+        let (args, after) = g4_value(&r[brace..])?;
+        calls.push(Call { name, arguments: args.to_string() });
+        let after = after.trim_start();
+        rest = after.strip_prefix(G4_CALL_END).unwrap_or(after);
+    }
+    (!calls.is_empty()).then_some((&text[..i], calls))
+}
+
 /// Split generated text into the reply text and the tool calls in it.
 pub fn parse(f: Format, text: &str) -> (String, Vec<Call>) {
+    if f == Format::Gemma4 {
+        if let Some((content, calls)) = parse_gemma4(text) {
+            return (content.trim().to_string(), calls);
+        }
+    }
     let args_key = if f == Format::Llama3 { "parameters" } else { "arguments" };
     // the format's own markers first, then the others
     let mut order: Vec<&str> = markers(f).to_vec();
@@ -259,7 +345,7 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         _ => None,
     };
     let forced = matches!(choice, Choice::Required | Choice::Named(_));
-    if (!forced && f != Format::Generic) || matches!(f, Format::Harmony | Format::Muse) {
+    if (!forced && f != Format::Generic) || matches!(f, Format::Harmony | Format::Muse | Format::Gemma4) {
         // a harmony or Muse reply reasons first; its calls are read from the message headers
         return Ok(None);
     }
@@ -272,7 +358,7 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         Format::Granite => schema_grammar_wrapped(&many, "<|tool_call|>", "", 1, "")?,
         Format::Mistral => schema_grammar_wrapped(&many, "[TOOL_CALLS]", "", 1, "")?,
         Format::Llama3 => schema_grammar(&one)?,
-        Format::Harmony | Format::Muse => unreachable!(),
+        Format::Harmony | Format::Muse | Format::Gemma4 => unreachable!(),
         Format::Generic => {
             let calls = json!({"type": "object", "properties": {"tool_calls": many}, "required": ["tool_calls"], "additionalProperties": false});
             let schema = if forced {
@@ -364,6 +450,40 @@ pub fn render_calls(f: Format, calls: &[Value]) -> String {
             })
             .collect::<Vec<_>>()
             .join(""),
+        Format::Gemma4 => parsed
+            .iter()
+            .map(|c| {
+                format!(
+                    "{G4_CALL}call:{}{}{G4_CALL_END}",
+                    c["name"].as_str().unwrap_or(""),
+                    g4_text(&c["arguments"], false)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+    }
+}
+
+/// A JSON value in Gemma 4's argument syntax (keys quoted only inside nested values when
+/// `quote_keys`, as its template writes them).
+fn g4_text(v: &Value, quote_keys: bool) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::String(s) => format!("{G4_QUOTE}{s}{G4_QUOTE}"),
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    let key = if quote_keys { format!("{G4_QUOTE}{k}{G4_QUOTE}") } else { k.to_string() };
+                    format!("{key}:{}", g4_text(&m[*k], quote_keys))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(|x| g4_text(x, quote_keys)).collect::<Vec<_>>().join(",")),
+        o => o.to_string(),
     }
 }
 
@@ -446,6 +566,34 @@ pub fn polyfill(f: Format, template: &str, messages: &[Message]) -> Vec<Message>
             m
         })
         .collect()
+}
+
+#[cfg(test)]
+mod gemma4_tests {
+    use super::*;
+
+    #[test]
+    fn gemma4_calls_parse_and_render() {
+        let text = "Let me check.<|tool_call>call:get_weather{city:<|\"|>Lagos, NG<|\"|>,days:3,metric:true,tags:[<|\"|>a<|\"|>,2],opts:{x:null}}<tool_call|><|tool_call>call:now{}<tool_call|>";
+        let (content, calls) = parse(Format::Gemma4, text);
+        assert_eq!(content, "Let me check.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(
+            args,
+            json!({"city": "Lagos, NG", "days": 3, "metric": true, "tags": ["a", 2], "opts": {"x": null}})
+        );
+        assert_eq!(calls[1].name, "now");
+        assert_eq!(calls[1].arguments, "{}");
+        let back = render_calls(
+            Format::Gemma4,
+            &[json!({"function": {"name": "get_weather", "arguments": args.to_string()}})],
+        );
+        let (_, again) = parse(Format::Gemma4, &back);
+        assert_eq!(serde_json::from_str::<Value>(&again[0].arguments).unwrap(), args);
+        assert_eq!(detect("{{- '<|tool_call>call:' + function['name'] + '{' -}}"), Format::Gemma4);
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +702,7 @@ mod tests {
             ("meta-llama-Llama-3.1-8B-Instruct", Format::Llama3),
             ("mistralai-Mistral-Nemo-Instruct-2407", Format::Mistral),
             ("microsoft-Phi-3.5-mini-instruct", Format::Generic),
+            ("google-gemma-4-31B-it", Format::Gemma4),
         ] {
             if let Some(t) = read(name) {
                 assert_eq!(detect(&t), want, "{name}");

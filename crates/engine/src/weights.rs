@@ -99,13 +99,15 @@ pub struct ExpertPart {
     pub file: usize,
     /// Absolute offset of expert 0.
     pub offset: u64,
-    /// Bytes of one expert's matrix (also the distance between experts).
+    /// Bytes of one expert's matrix.
     pub bytes: usize,
+    /// Distance between experts: `bytes`, or twice that when gate and up share a tensor.
+    pub stride: usize,
 }
 
 impl ExpertPart {
     pub fn offset_of(&self, e: usize) -> u64 {
-        self.offset + (e * self.bytes) as u64
+        self.offset + (e * self.stride) as u64
     }
 }
 
@@ -140,6 +142,27 @@ pub struct ExpertBias {
     pub down: Vec<f32>,
 }
 
+/// Gemma 4's mixture of experts: a dense MLP and the routed experts side by side, each
+/// with its own norms, and a router that reads the unweighted, scaled hidden state.
+pub struct MoeNorms {
+    /// Norm of the routed experts' input (the dense MLP's is the layer's `ffn_norm`).
+    pub pre_experts: Vec<f32>,
+    /// Norms of the dense MLP's output and of the experts' output.
+    pub post_shared: Vec<f32>,
+    pub post_experts: Vec<f32>,
+    /// Per input dimension, applied with `1/sqrt(n_embd)` to the RMS-normalized router input.
+    pub router_scale: Vec<f32>,
+}
+
+/// Routed experts held in memory: gate, up and down for all experts. When gate and up share
+/// one tensor (`gate_up_exps`), an expert's gate rows come first, then its up rows.
+pub struct Resident {
+    pub gate_up: Option<Tensor>,
+    pub gate: Option<Tensor>,
+    pub up: Option<Tensor>,
+    pub down: Tensor,
+}
+
 pub enum Ffn {
     Dense {
         gate: Tensor,
@@ -152,9 +175,12 @@ pub enum Ffn {
         router_b: Option<Vec<f32>>,
         shared: Option<SharedExpert>,
         layout: ExpertLayout,
-        /// Present when the experts are held in memory: gate, up, down tensors for all experts.
-        resident: Option<[Tensor; 3]>,
+        /// Present when the experts are held in memory.
+        resident: Option<Resident>,
         bias: Option<ExpertBias>,
+        /// Multiplies each expert's output (Gemma 4's `ffn_down_exps.scale`).
+        exp_scale: Option<Vec<f32>>,
+        norms: Option<MoeNorms>,
     },
 }
 
@@ -162,8 +188,10 @@ pub enum Ffn {
 pub struct Attn {
     /// Queries; with [`crate::config::Config::q_gate`], a query then an output gate per head.
     pub wq: Tensor,
-    pub wk: Tensor,
-    pub wv: Tensor,
+    /// Keys and values; none in a layer that reads another layer's KV (Gemma 4), and no
+    /// value matrix where the values are the keys before their norm and rope (Gemma 4).
+    pub wk: Option<Tensor>,
+    pub wv: Option<Tensor>,
     pub wo: Tensor,
     pub bq: Option<Vec<f32>>,
     pub bk: Option<Vec<f32>>,
@@ -202,6 +230,15 @@ pub enum Mixer {
     Delta(DeltaNet),
 }
 
+/// A layer's share of the per-layer token embeddings (Gemma 4 E2B and E4B).
+pub struct LayerEmbedding {
+    /// Hidden state to the layer's slice width, through GELU, times the token's slice.
+    pub gate: Tensor,
+    /// Back to the hidden width, then the norm, added to the hidden state.
+    pub proj: Tensor,
+    pub post_norm: Vec<f32>,
+}
+
 pub struct Layer {
     pub attn_norm: Vec<f32>,
     pub mixer: Mixer,
@@ -211,6 +248,54 @@ pub struct Layer {
     /// Norm of the feed-forward output before the residual add (Gemma 3).
     pub ffn_post_norm: Option<Vec<f32>>,
     pub ffn: Ffn,
+    pub per_layer: Option<LayerEmbedding>,
+    /// Multiplies the layer's output (Gemma 4's `layer_output_scale`).
+    pub out_scale: Option<f32>,
+}
+
+/// A table read one row at a time: mapped, or left on disk.
+pub enum RowTable {
+    Mapped(Tensor),
+    OnDisk { file: std::fs::File, offset: u64, ty: GgmlType, row_bytes: usize, rows: usize },
+}
+
+impl RowTable {
+    /// Row `i`'s bytes into `buf`.
+    pub fn read_row(&self, i: usize, buf: &mut Vec<u8>) -> Result<()> {
+        match self {
+            RowTable::Mapped(t) => {
+                let rb = t.ty.row_bytes(t.cols()).ok_or_else(|| Error::Format("bad table row".into()))?;
+                let src =
+                    t.data().get(i * rb..(i + 1) * rb).ok_or_else(|| Error::Format("row outside the table".into()))?;
+                buf.clear();
+                buf.extend_from_slice(src);
+            }
+            RowTable::OnDisk { file, offset, row_bytes, rows, .. } => {
+                if i >= *rows {
+                    return Err(Error::Format("row outside the table".into()));
+                }
+                use std::os::unix::fs::FileExt;
+                buf.resize(*row_bytes, 0);
+                file.read_exact_at(buf, offset + (i * row_bytes) as u64)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn ty(&self) -> GgmlType {
+        match self {
+            RowTable::Mapped(t) => t.ty,
+            RowTable::OnDisk { ty, .. } => *ty,
+        }
+    }
+}
+
+/// Gemma 4 E2B and E4B: each token also looks up a slice of a large table for every layer
+/// (read from disk, one row per token), mixed with a projection of its embedding.
+pub struct PerLayerInputs {
+    /// `[vocab][n_layer * width]`.
+    pub table: RowTable,
+    pub model_proj: Tensor,
+    pub proj_norm: Vec<f32>,
 }
 
 pub struct Weights {
@@ -224,6 +309,7 @@ pub struct Weights {
     pub rope_freqs: Option<Vec<f32>>,
     pub rope_long: Option<Vec<f32>>,
     pub rope_short: Option<Vec<f32>>,
+    pub per_layer_inputs: Option<PerLayerInputs>,
     pub layers: Vec<Layer>,
     /// Bytes of weights held in memory (trunk, plus experts when resident).
     pub resident_bytes: u64,
@@ -241,15 +327,54 @@ pub enum LoadMode {
     Stream,
 }
 
+/// Where each layer's routed experts sit in the file (`None` for layers without experts).
+pub fn expert_layouts(g: &Gguf, cfg: &Config) -> Result<Vec<Option<ExpertLayout>>> {
+    let part = |name: &str, rows: usize, cols: usize| -> Result<ExpertPart> {
+        let t = g.tensor(name).ok_or_else(|| Error::Format(format!("missing {name}")))?;
+        if t.shape.len() != 3 || t.shape[0] as usize != cols || t.shape[1] as usize != rows {
+            return Err(Error::Format(format!("{name} has shape {:?}, expected [{cols}, {rows}, n_expert]", t.shape)));
+        }
+        let bytes = (t.nbytes / t.shape[2]) as usize;
+        Ok(ExpertPart { ty: t.ty, rows, cols, file: t.file, offset: t.offset, bytes, stride: bytes })
+    };
+    let (d, ff) = (cfg.n_embd, cfg.n_ff_exp.max(1));
+    (0..cfg.n_layer)
+        .map(|i| {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let (gate, up) = if g.tensor(&n("ffn_gate_up_exps.weight")).is_some() {
+                // one tensor: each expert's gate rows, then its up rows
+                let both = part(&n("ffn_gate_up_exps.weight"), 2 * ff, d)?;
+                let half = both.bytes / 2;
+                let gate = ExpertPart { rows: ff, bytes: half, stride: both.bytes, ..both.clone() };
+                let up = ExpertPart { offset: both.offset + half as u64, ..gate.clone() };
+                (gate, up)
+            } else if g.tensor(&n("ffn_gate_exps.weight")).is_some() {
+                (part(&n("ffn_gate_exps.weight"), ff, d)?, part(&n("ffn_up_exps.weight"), ff, d)?)
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(ExpertLayout { gate, up, down: part(&n("ffn_down_exps.weight"), d, ff)? }))
+        })
+        .collect()
+}
+
 /// Routed-expert weight matrices (streamed in [`LoadMode::Stream`]); their biases are small
 /// and stay with the trunk.
 pub fn is_expert_tensor(name: &str) -> bool {
     name.contains("_exps.") && name.ends_with(".weight")
 }
 
+/// Tensors read from disk a row at a time in every mode but [`LoadMode::Mmap`]: Gemma 4's
+/// per-layer token embeddings (gigabytes, of which a token needs a few kilobytes).
+pub const ROW_TABLE: &str = "per_layer_token_embd.weight";
+
 /// Total bytes of the tensors that stay in memory in [`LoadMode::Stream`].
 pub fn trunk_bytes(g: &Gguf) -> u64 {
-    g.tensors.iter().filter(|t| !is_expert_tensor(&t.name)).map(|t| (t.nbytes + 63) / 64 * 64).sum()
+    g.tensors
+        .iter()
+        .filter(|t| !is_expert_tensor(&t.name) && t.name != ROW_TABLE)
+        .map(|t| (t.nbytes + 63) / 64 * 64)
+        .sum()
 }
 
 pub fn expert_bytes(g: &Gguf) -> u64 {
@@ -286,8 +411,11 @@ impl<'a> Loader<'a> {
                 }
             }
             LoadMode::Ram | LoadMode::Stream => {
-                let wanted: Vec<&TensorInfo> =
-                    g.tensors.iter().filter(|t| mode == LoadMode::Ram || !is_expert_tensor(&t.name)).collect();
+                let wanted: Vec<&TensorInfo> = g
+                    .tensors
+                    .iter()
+                    .filter(|t| (mode == LoadMode::Ram || !is_expert_tensor(&t.name)) && t.name != ROW_TABLE)
+                    .collect();
                 let mut total = 0usize;
                 for t in &wanted {
                     l.arena_off.insert(t.name.clone(), total);
@@ -353,15 +481,6 @@ impl<'a> Loader<'a> {
             None => Ok(None),
         }
     }
-
-    fn expert_part(&self, name: &str, rows: usize, cols: usize) -> Result<ExpertPart> {
-        let t = self.info(name).ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-        if t.shape.len() != 3 || t.shape[0] as usize != cols || t.shape[1] as usize != rows {
-            return Err(Error::Format(format!("{name} has shape {:?}, expected [{cols}, {rows}, n_expert]", t.shape)));
-        }
-        let bytes = t.nbytes as usize / t.shape[2] as usize;
-        Ok(ExpertPart { ty: t.ty, rows, cols, file: t.file, offset: t.offset, bytes })
-    }
 }
 
 pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64)) -> Result<Weights> {
@@ -372,11 +491,9 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
                 t.name, t.ty, "re-quantize the model to Q4_K_M, Q5_K_M, Q6_K, Q8_0 or Q4_0"
             )));
         }
-        if t.name.contains("gate_up_exps") {
-            return Err(Error::Unsupported("merged gate_up expert tensors".into()));
-        }
     }
     let l = Loader::new(g, mode, progress)?;
+    let layouts = expert_layouts(g, cfg)?;
     let token_embd = l.get("token_embd.weight")?;
     if token_embd.cols() != cfg.n_embd {
         return Err(Error::Format("token embedding width does not match the model".into()));
@@ -392,9 +509,6 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
     let rope_long = l.vec("rope_factors_long.weight")?;
     let rope_short = l.vec("rope_factors_short.weight")?;
     let gpt_oss = cfg.arch == "gpt-oss";
-    // with a query gate, the query projection gives a query and a gate per head
-    let nq = cfg.n_head * cfg.head_dim * if cfg.q_gate { 2 } else { 1 };
-    let (nk, nv) = (cfg.n_head_kv * cfg.head_dim, cfg.n_head_kv * cfg.head_dim_v);
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
         let n = |s: &str| format!("blk.{i}.{s}");
@@ -406,10 +520,10 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         } else {
             (
                 l.vec(&n("ffn_norm.weight"))?.or(match cfg.arch.as_str() {
-                    "gemma3" | "muse-glimmer" => None,
+                    "gemma3" | "gemma4" | "muse-glimmer" => None,
                     _ => l.vec(&n("post_attention_norm.weight"))?,
                 }),
-                if matches!(cfg.arch.as_str(), "gemma3" | "muse-glimmer") {
+                if matches!(cfg.arch.as_str(), "gemma3" | "gemma4" | "muse-glimmer") {
                     l.vec(&n("post_attention_norm.weight"))?
                 } else {
                     None
@@ -420,11 +534,9 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         let ffn = if l.info(&n("ffn_gate_inp.weight")).is_some() {
             let router = l.get(&n("ffn_gate_inp.weight"))?;
             let ff = cfg.n_ff_exp.max(1);
-            let layout = ExpertLayout {
-                gate: l.expert_part(&n("ffn_gate_exps.weight"), ff, cfg.n_embd)?,
-                up: l.expert_part(&n("ffn_up_exps.weight"), ff, cfg.n_embd)?,
-                down: l.expert_part(&n("ffn_down_exps.weight"), cfg.n_embd, ff)?,
-            };
+            let fused = l.info(&n("ffn_gate_up_exps.weight")).is_some();
+            let layout =
+                layouts[i].clone().ok_or_else(|| Error::Format(format!("blk.{i} has a router but no experts")))?;
             let shared = match l.opt(&n("ffn_gate_shexp.weight"))? {
                 Some(gate) => Some(SharedExpert {
                     gate,
@@ -432,16 +544,50 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
                     down: l.get(&n("ffn_down_shexp.weight"))?,
                     gate_inp: l.vec(&n("ffn_gate_inp_shexp.weight"))?,
                 }),
+                // Gemma 4: the dense MLP runs beside the experts
+                None if cfg.arch == "gemma4" => Some(SharedExpert {
+                    gate: l.get(&n("ffn_gate.weight"))?,
+                    up: l.get(&n("ffn_up.weight"))?,
+                    down: l.get(&n("ffn_down.weight"))?,
+                    gate_inp: None,
+                }),
                 None => None,
             };
             let resident = if mode == LoadMode::Stream {
                 None
+            } else if fused {
+                Some(Resident {
+                    gate_up: Some(l.get(&n("ffn_gate_up_exps.weight"))?),
+                    gate: None,
+                    up: None,
+                    down: l.get(&n("ffn_down_exps.weight"))?,
+                })
             } else {
-                Some([
-                    l.get(&n("ffn_gate_exps.weight"))?,
-                    l.get(&n("ffn_up_exps.weight"))?,
-                    l.get(&n("ffn_down_exps.weight"))?,
-                ])
+                Some(Resident {
+                    gate_up: None,
+                    gate: Some(l.get(&n("ffn_gate_exps.weight"))?),
+                    up: Some(l.get(&n("ffn_up_exps.weight"))?),
+                    down: l.get(&n("ffn_down_exps.weight"))?,
+                })
+            };
+            let exp_scale = l.vec(&n("ffn_down_exps.scale"))?;
+            if exp_scale.as_ref().is_some_and(|v| v.len() != cfg.n_expert) {
+                return Err(Error::Format(format!("blk.{i}.ffn_down_exps.scale has the wrong size")));
+            }
+            let norms = match l.vec(&n("pre_ffw_norm_2.weight"))? {
+                Some(pre_experts) => Some(MoeNorms {
+                    pre_experts,
+                    post_shared: l
+                        .vec(&n("post_ffw_norm_1.weight"))?
+                        .ok_or_else(|| Error::Format(format!("missing blk.{i}.post_ffw_norm_1")))?,
+                    post_experts: l
+                        .vec(&n("post_ffw_norm_2.weight"))?
+                        .ok_or_else(|| Error::Format(format!("missing blk.{i}.post_ffw_norm_2")))?,
+                    router_scale: l
+                        .vec(&n("ffn_gate_inp.scale"))?
+                        .ok_or_else(|| Error::Format(format!("missing blk.{i}.ffn_gate_inp.scale")))?,
+                }),
+                None => None,
             };
             let bias = match (
                 l.vec(&n("ffn_gate_exps.bias"))?,
@@ -468,7 +614,16 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
                     })
                 }
             };
-            Ffn::Moe { router, router_b: l.vec(&n("ffn_gate_inp.bias"))?, shared, layout, resident, bias }
+            Ffn::Moe {
+                router,
+                router_b: l.vec(&n("ffn_gate_inp.bias"))?,
+                shared,
+                layout,
+                resident,
+                bias,
+                exp_scale,
+                norms,
+            }
         } else {
             match l.opt(&n("ffn_gate.weight"))? {
                 Some(gate) => Ffn::Dense { gate, up: l.get(&n("ffn_up.weight"))?, down: l.get(&n("ffn_down.weight"))? },
@@ -487,7 +642,25 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         let mixer = if cfg.is_recurrent(i) {
             Mixer::Delta(load_delta(&l, cfg, i)?)
         } else {
+            let hd = cfg.hd_of(i);
+            let nq = cfg.heads_of(i) * hd * if cfg.q_gate { 2 } else { 1 };
+            let (nk, nv) = (cfg.kv_heads_of(i) * hd, cfg.kv_heads_of(i) * cfg.hdv_of(i));
             Mixer::Attn(load_attn(&l, cfg, i, nq, nk, nv)?)
+        };
+        let per_layer = match l.opt(&n("inp_gate.weight"))? {
+            Some(gate) => Some(LayerEmbedding {
+                gate,
+                proj: l.get(&n("proj.weight"))?,
+                post_norm: l
+                    .vec(&n("post_norm.weight"))?
+                    .ok_or_else(|| Error::Format(format!("missing blk.{i}.post_norm")))?,
+            }),
+            None => None,
+        };
+        let out_scale = match l.vec(&n("layer_output_scale.weight"))? {
+            Some(v) if v.len() == 1 => Some(v[0]),
+            Some(_) => return Err(Error::Format(format!("blk.{i}.layer_output_scale is not one value"))),
+            None => None,
         };
         layers.push(Layer {
             attn_norm,
@@ -496,11 +669,42 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
             ffn_norm,
             ffn_post_norm: l.vec(&n("post_ffw_norm.weight"))?,
             ffn,
+            per_layer,
+            out_scale,
         });
     }
+    let per_layer_inputs = if cfg.n_embd_per_layer > 0 {
+        let info = l.info(ROW_TABLE).ok_or_else(|| Error::Format(format!("missing {ROW_TABLE}")))?;
+        let cols = info.shape[0] as usize;
+        if cols != cfg.n_embd_per_layer * cfg.n_layer {
+            return Err(Error::Format("per_layer_token_embd does not fit the layers".into()));
+        }
+        let table = match mode {
+            LoadMode::Mmap => RowTable::Mapped(l.get(ROW_TABLE)?),
+            _ => RowTable::OnDisk {
+                file: std::fs::File::open(&g.paths[info.file])?,
+                offset: info.offset,
+                ty: info.ty,
+                row_bytes: info
+                    .ty
+                    .row_bytes(cols)
+                    .ok_or_else(|| Error::Format("bad per-layer embedding row".into()))?,
+                rows: info.shape.get(1).copied().unwrap_or(0) as usize,
+            },
+        };
+        Some(PerLayerInputs {
+            table,
+            model_proj: l.get("per_layer_model_proj.weight")?,
+            proj_norm: l
+                .vec("per_layer_proj_norm.weight")?
+                .ok_or_else(|| Error::Format("missing per_layer_proj_norm".into()))?,
+        })
+    } else {
+        None
+    };
     let resident_bytes = match mode {
         LoadMode::Mmap => 0,
-        LoadMode::Ram => g.tensors.iter().map(|t| t.nbytes).sum(),
+        LoadMode::Ram => g.tensors.iter().filter(|t| t.name != ROW_TABLE).map(|t| t.nbytes).sum(),
         LoadMode::Stream => trunk_bytes(g),
     };
     Ok(Weights {
@@ -512,6 +716,7 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         rope_freqs,
         rope_long,
         rope_short,
+        per_layer_inputs,
         layers,
         resident_bytes,
         expert_bytes: expert_bytes(g),
@@ -532,8 +737,8 @@ fn load_attn(l: &Loader, cfg: &Config, i: usize, nq: usize, nk: usize, nv: usize
             };
             (
                 qkv.rows_view(0, nq, &n("attn_q.weight"))?,
-                qkv.rows_view(nq, nk, &n("attn_k.weight"))?,
-                qkv.rows_view(nq + nk, nv, &n("attn_v.weight"))?,
+                Some(qkv.rows_view(nq, nk, &n("attn_k.weight"))?),
+                Some(qkv.rows_view(nq + nk, nv, &n("attn_v.weight"))?),
                 bq,
                 bk,
                 bv,
@@ -541,13 +746,17 @@ fn load_attn(l: &Loader, cfg: &Config, i: usize, nq: usize, nk: usize, nv: usize
         }
         None => (
             l.get(&n("attn_q.weight"))?,
-            l.get(&n("attn_k.weight"))?,
-            l.get(&n("attn_v.weight"))?,
+            // a layer reading another's KV needs no keys or values of its own
+            if cfg.has_kv(i) { Some(l.get(&n("attn_k.weight"))?) } else { None },
+            if cfg.has_kv(i) { l.opt(&n("attn_v.weight"))? } else { None },
             l.vec(&n("attn_q.bias"))?,
             l.vec(&n("attn_k.bias"))?,
             l.vec(&n("attn_v.bias"))?,
         ),
     };
+    if wv.is_none() && wk.is_some() && cfg.arch != "gemma4" {
+        return Err(Error::Format(format!("missing tensor blk.{i}.attn_v.weight")));
+    }
     let sinks = l.vec(&n("attn_sinks.weight"))?;
     if sinks.as_ref().is_some_and(|s| s.len() != cfg.n_head) {
         return Err(Error::Format(format!("blk.{i}.attn_sinks does not have one value per head")));

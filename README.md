@@ -31,7 +31,7 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 
 **Correctness.**
 
-- Logits match llama.cpp on 14 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time; on real Qwen3.5, Gemma 3 and Phi-4-mini files the differences are the size of llama.cpp's own between its two attention paths.
+- Logits match llama.cpp on 15 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time; on real Qwen3.5, Gemma 4, Gemma 3 and Phi-4-mini files the differences are the size of llama.cpp's own between its two attention paths.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
 - For K-quant and i-quant models the arithmetic is the same on every CPU: an x86 server with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit (mixture-of-experts routers and Qwen3.5's recurrent layers included).
@@ -154,9 +154,9 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 
 ## Supported models
 
-Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5 (also Qwen3.6 and Qwen3.8: the dense 0.8B to 27B models and the 35B-A3B, 122B-A10B and 397B-A17B mixtures of experts), OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss, Muse Glimmer (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
+Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5 (also Qwen3.6 and Qwen3.8: the dense 0.8B to 27B models and the 35B-A3B, 122B-A10B and 397B-A17B mixtures of experts), OLMoE, Granite, Granite MoE, Gemma 3, Gemma 4 (E2B, E4B, 12B, 26B-A4B, 31B), Phi-3 and Phi-4, gpt-oss, Muse Glimmer (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory. Gemma 4 E2B and E4B keep their per-layer embeddings (most of the file) on disk and read a few kilobytes per token: E2B runs in 1.6 GB.
 
-Not yet: GPUs, DeepSeek's attention (MLA), Qwen3-Next, Gemma 3n and Gemma 4, multi-token prediction drafting, vision, Windows and macOS builds.
+Not yet: GPUs, DeepSeek's attention (MLA), Qwen3-Next, Qwen4, multi-token prediction drafting, vision, Windows and macOS builds.
 
 ## Tests and benchmarks
 

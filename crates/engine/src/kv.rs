@@ -81,8 +81,9 @@ impl Shape {
         for l in 0..cfg.n_layer {
             let w = cfg.window(l);
             let ring = if w > 0 { (w + step.max(1) + KB - 2) / KB + 2 } else { usize::MAX };
-            if cfg.is_recurrent(l) {
-                // a Gated DeltaNet layer keeps a recurrent state instead (see `Sequence`)
+            if !cfg.has_kv(l) {
+                // a Gated DeltaNet layer keeps a recurrent state instead (see `Sequence`), and a
+                // layer sharing another's KV reads that layer's
                 chunks.push(0);
                 rows.push(0);
                 window.push(0);
@@ -98,11 +99,6 @@ impl Shape {
         }
         Shape { chunks, rows, window }
     }
-
-    /// Key and value elements (per KV head and dimension: chunk positions and rows).
-    fn positions(&self) -> (usize, usize) {
-        (self.chunks.iter().map(|c| c * KB).sum(), self.rows.iter().sum())
-    }
 }
 
 pub struct KvCache {
@@ -111,13 +107,16 @@ pub struct KvCache {
     /// Most tokens one forward call may add (sliding-window rings are sized for it).
     pub max_step: usize,
     n_layer: usize,
-    n_kv: usize,
-    hd_k: usize,
-    hd_v: usize,
+    /// Per layer: KV heads and the key and value head sizes.
+    n_kv: Vec<usize>,
+    hd_k: Vec<usize>,
+    hd_v: Vec<usize>,
     shape: Shape,
-    /// Per layer, where its keys and values start.
+    /// Per layer, where its keys and values start, and their 8-bit scales.
     k_base: Vec<usize>,
     v_base: Vec<usize>,
+    ks_base: Vec<usize>,
+    vs_base: Vec<usize>,
     /// One past the highest position written (ring slots below it may be reused).
     written: usize,
     k: Vec<u16>,
@@ -134,36 +133,42 @@ impl KvCache {
         let shape = Shape::new(cfg, max_tokens, step);
         let (mut k_base, mut v_base) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         let (mut ko, mut vo) = (0, 0);
+        // 8-bit scales: one per block of each layer's head size, stored after its values
+        let (mut kso, mut vso) = (0, 0);
+        let (mut ks_base, mut vs_base) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         for l in 0..cfg.n_layer {
             k_base.push(ko);
             v_base.push(vo);
-            ko += cfg.n_head_kv * shape.chunks[l] * KB * cfg.head_dim;
-            vo += cfg.n_head_kv * shape.rows[l] * cfg.head_dim_v;
+            ks_base.push(kso);
+            vs_base.push(vso);
+            let (nk, nv) = (
+                cfg.kv_heads_of(l) * shape.chunks[l] * KB * cfg.hd_of(l),
+                cfg.kv_heads_of(l) * shape.rows[l] * cfg.hdv_of(l),
+            );
+            ko += nk;
+            vo += nv;
+            kso += nk / q8_block(cfg.hd_of(l));
+            vso += nv / q8_block(cfg.hdv_of(l));
         }
         let (nk, nv) = (ko, vo);
         // vec![0; n] asks the allocator for zeroed pages, which the OS only backs once written.
         let (k, v, k8, v8, ks, vs) = match kind {
             KvType::F16 => (vec![0u16; nk], vec![0u16; nv], Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            KvType::Q8 => (
-                Vec::new(),
-                Vec::new(),
-                vec![0i8; nk],
-                vec![0i8; nv],
-                vec![0f32; nk / q8_block(cfg.head_dim)],
-                vec![0f32; nv / q8_block(cfg.head_dim_v)],
-            ),
+            KvType::Q8 => (Vec::new(), Vec::new(), vec![0i8; nk], vec![0i8; nv], vec![0f32; kso], vec![0f32; vso]),
         };
         KvCache {
             max_tokens,
             kind,
             max_step: step.max(1),
             n_layer: cfg.n_layer,
-            n_kv: cfg.n_head_kv,
-            hd_k: cfg.head_dim,
-            hd_v: cfg.head_dim_v,
+            n_kv: (0..cfg.n_layer).map(|l| cfg.kv_heads_of(l)).collect(),
+            hd_k: (0..cfg.n_layer).map(|l| cfg.hd_of(l)).collect(),
+            hd_v: (0..cfg.n_layer).map(|l| cfg.hdv_of(l)).collect(),
             shape,
             k_base,
             v_base,
+            ks_base,
+            vs_base,
             written: 0,
             k,
             v,
@@ -174,19 +179,21 @@ impl KvCache {
         }
     }
 
-    fn bytes_of(cfg: &Config, key_pos: usize, val_pos: usize, kind: KvType) -> u64 {
-        let keys = cfg.n_head_kv * key_pos * cfg.head_dim;
-        let vals = cfg.n_head_kv * val_pos * cfg.head_dim_v;
+    /// Bytes of layer `l`'s keys and values for `key_pos` and `val_pos` positions.
+    fn bytes_of(cfg: &Config, l: usize, key_pos: usize, val_pos: usize, kind: KvType) -> u64 {
+        let (hk, hv) = (cfg.hd_of(l), cfg.hdv_of(l));
+        let keys = cfg.kv_heads_of(l) * key_pos * hk;
+        let vals = cfg.kv_heads_of(l) * val_pos * hv;
         match kind {
             KvType::F16 => ((keys + vals) * 2) as u64,
-            KvType::Q8 => (keys + vals + 4 * (keys / q8_block(cfg.head_dim) + vals / q8_block(cfg.head_dim_v))) as u64,
+            KvType::Q8 => (keys + vals + 4 * (keys / q8_block(hk) + vals / q8_block(hv))) as u64,
         }
     }
 
     /// Bytes a cache for `max_tokens` positions takes (filled `step` tokens at a time).
     pub fn bytes_for(cfg: &Config, max_tokens: usize, kind: KvType, step: usize) -> u64 {
-        let (k, v) = Shape::new(cfg, max_tokens, step).positions();
-        Self::bytes_of(cfg, k, v, kind)
+        let sh = Shape::new(cfg, max_tokens, step);
+        (0..cfg.n_layer).map(|l| Self::bytes_of(cfg, l, sh.chunks[l] * KB, sh.rows[l], kind)).sum()
     }
 
     /// Bytes for any set of at most `max_seqs` sequences (0: any number) holding `tokens`
@@ -194,9 +201,9 @@ impl KvCache {
     /// ring per sequence in sliding-window layers.
     pub fn pool_bytes(cfg: &Config, tokens: usize, kind: KvType, step: usize, max_seqs: usize) -> u64 {
         let one = Shape::new(cfg, tokens, step);
-        let (mut k, mut v) = (0, 0);
+        let mut total = 0;
         for l in 0..cfg.n_layer {
-            if cfg.is_recurrent(l) {
+            if !cfg.has_kv(l) {
                 continue;
             }
             let (kp, vp) = if one.window[l] > 0 && max_seqs > 0 {
@@ -204,10 +211,9 @@ impl KvCache {
             } else {
                 (tokens.div_ceil(KB) * KB, tokens)
             };
-            k += kp;
-            v += vp;
+            total += Self::bytes_of(cfg, l, kp, vp, kind);
         }
-        Self::bytes_of(cfg, k, v, kind)
+        total
     }
 
     pub fn bytes(&self) -> u64 {
@@ -215,20 +221,29 @@ impl KvCache {
             as u64
     }
 
-    /// Values per scale for keys and for values (8-bit cache).
-    pub fn blocks(&self) -> (usize, usize) {
-        (q8_block(self.hd_k), q8_block(self.hd_v))
+    /// Values per scale for layer `layer`'s keys and values (8-bit cache).
+    pub fn blocks(&self, layer: usize) -> (usize, usize) {
+        (q8_block(self.hd_k[layer]), q8_block(self.hd_v[layer]))
     }
 
     #[inline]
     fn k_chunk_off(&self, layer: usize, h: usize, chunk: usize) -> usize {
         let n = self.shape.chunks[layer];
-        self.k_base[layer] + (h * n + chunk % n) * KB * self.hd_k
+        self.k_base[layer] + (h * n + chunk % n) * KB * self.hd_k[layer]
     }
     #[inline]
     fn v_off(&self, layer: usize, h: usize, pos: usize) -> usize {
         let n = self.shape.rows[layer];
-        self.v_base[layer] + (h * n + pos % n) * self.hd_v
+        self.v_base[layer] + (h * n + pos % n) * self.hd_v[layer]
+    }
+    /// Where the scales of the keys at `koff` start (8-bit cache).
+    #[inline]
+    fn ks_off(&self, layer: usize, koff: usize) -> usize {
+        self.ks_base[layer] + (koff - self.k_base[layer]) / q8_block(self.hd_k[layer])
+    }
+    #[inline]
+    fn vs_off(&self, layer: usize, voff: usize) -> usize {
+        self.vs_base[layer] + (voff - self.v_base[layer]) / q8_block(self.hd_v[layer])
     }
 
     /// Store the keys and values of one token (all KV heads, f32 input).
@@ -236,39 +251,39 @@ impl KvCache {
         assert!(pos < self.max_tokens);
         self.written = self.written.max(pos + 1);
         let (c, lane) = (pos / KB, pos % KB);
+        let (hk, hv, nkv) = (self.hd_k[layer], self.hd_v[layer], self.n_kv[layer]);
         match self.kind {
             KvType::F16 => {
-                let mut kh = vec![0u16; self.hd_k];
-                for h in 0..self.n_kv {
-                    tubali_core::f16::f32_slice_to_f16(&k[h * self.hd_k..(h + 1) * self.hd_k], &mut kh);
+                let mut kh = vec![0u16; hk];
+                for h in 0..nkv {
+                    tubali_core::f16::f32_slice_to_f16(&k[h * hk..(h + 1) * hk], &mut kh);
                     let base = self.k_chunk_off(layer, h, c) + lane;
                     for (d, &x) in kh.iter().enumerate() {
                         self.k[base + d * KB] = x;
                     }
                     let vo = self.v_off(layer, h, pos);
-                    tubali_core::f16::f32_slice_to_f16(
-                        &v[h * self.hd_v..(h + 1) * self.hd_v],
-                        &mut self.v[vo..vo + self.hd_v],
-                    );
+                    tubali_core::f16::f32_slice_to_f16(&v[h * hv..(h + 1) * hv], &mut self.v[vo..vo + hv]);
                 }
             }
             KvType::Q8 => {
-                let (bk, bv) = self.blocks();
+                let (bk, bv) = self.blocks(layer);
                 let mut q = vec![0i8; bk];
-                for h in 0..self.n_kv {
+                for h in 0..nkv {
                     let base = self.k_chunk_off(layer, h, c);
-                    let src = &k[h * self.hd_k..(h + 1) * self.hd_k];
+                    let sb = self.ks_off(layer, base);
+                    let src = &k[h * hk..(h + 1) * hk];
                     for (b, x) in src.chunks(bk).enumerate() {
                         let s = quantize(x, &mut q);
-                        self.ks[base / bk + b * KB + lane] = s;
+                        self.ks[sb + b * KB + lane] = s;
                         for (i, &qi) in q.iter().enumerate() {
                             self.k8[base + (b * bk + i) * KB + lane] = qi;
                         }
                     }
                     let vo = self.v_off(layer, h, pos);
-                    let src = &v[h * self.hd_v..(h + 1) * self.hd_v];
+                    let vsb = self.vs_off(layer, vo);
+                    let src = &v[h * hv..(h + 1) * hv];
                     for (b, x) in src.chunks(bv).enumerate() {
-                        self.vs[vo / bv + b] = quantize(x, &mut self.v8[vo + b * bv..vo + (b + 1) * bv]);
+                        self.vs[vsb + b] = quantize(x, &mut self.v8[vo + b * bv..vo + (b + 1) * bv]);
                     }
                 }
             }
@@ -278,12 +293,12 @@ impl KvCache {
     /// Keys of head `h` for positions `chunk*KB .. chunk*KB+KB`.
     pub fn key_chunk(&self, layer: usize, h: usize, chunk: usize) -> KeyChunk<'_> {
         let o = self.k_chunk_off(layer, h, chunk);
-        let n = KB * self.hd_k;
+        let n = KB * self.hd_k[layer];
         match self.kind {
             KvType::F16 => KeyChunk::F16(&self.k[o..o + n]),
             KvType::Q8 => {
-                let b = q8_block(self.hd_k);
-                KeyChunk::Q8(&self.k8[o..o + n], &self.ks[o / b..(o + n) / b])
+                let (s, b) = (self.ks_off(layer, o), q8_block(self.hd_k[layer]));
+                KeyChunk::Q8(&self.k8[o..o + n], &self.ks[s..s + n / b])
             }
         }
     }
@@ -293,37 +308,41 @@ impl KvCache {
     pub fn values(&self, layer: usize, h: usize, a: usize, b: usize) -> ValueRows<'_> {
         debug_assert!(self.shape.window[layer] == 0 || b <= a / KB * KB + KB);
         let o = self.v_off(layer, h, a);
-        let e = o + (b - a) * self.hd_v;
+        let len = (b - a) * self.hd_v[layer];
         match self.kind {
-            KvType::F16 => ValueRows::F16(&self.v[o..e]),
+            KvType::F16 => ValueRows::F16(&self.v[o..o + len]),
             KvType::Q8 => {
-                let bl = q8_block(self.hd_v);
-                ValueRows::Q8(&self.v8[o..e], &self.vs[o / bl..e / bl])
+                let (s, bl) = (self.vs_off(layer, o), q8_block(self.hd_v[layer]));
+                ValueRows::Q8(&self.v8[o..o + len], &self.vs[s..s + len / bl])
             }
         }
     }
 
     /// Key of position `pos` as f32 (for tests and debugging).
     pub fn key(&self, layer: usize, h: usize, pos: usize) -> Vec<f32> {
-        let base = self.k_chunk_off(layer, h, pos / KB) + pos % KB;
+        let hk = self.hd_k[layer];
+        let cbase = self.k_chunk_off(layer, h, pos / KB);
+        let base = cbase + pos % KB;
         match self.kind {
-            KvType::F16 => (0..self.hd_k).map(|d| tubali_core::f16::f16_to_f32(self.k[base + d * KB])).collect(),
+            KvType::F16 => (0..hk).map(|d| tubali_core::f16::f16_to_f32(self.k[base + d * KB])).collect(),
             KvType::Q8 => {
-                let b = q8_block(self.hd_k);
-                let sbase = self.k_chunk_off(layer, h, pos / KB) / b + pos % KB;
-                (0..self.hd_k).map(|d| self.k8[base + d * KB] as f32 * self.ks[sbase + (d / b) * KB]).collect()
+                let b = q8_block(hk);
+                let sbase = self.ks_off(layer, cbase) + pos % KB;
+                (0..hk).map(|d| self.k8[base + d * KB] as f32 * self.ks[sbase + (d / b) * KB]).collect()
             }
         }
     }
 
     /// Value of position `pos` as f32 (for tests and debugging).
     pub fn value(&self, layer: usize, h: usize, pos: usize) -> Vec<f32> {
+        let hv = self.hd_v[layer];
         let o = self.v_off(layer, h, pos);
         match self.kind {
-            KvType::F16 => self.v[o..o + self.hd_v].iter().map(|&x| tubali_core::f16::f16_to_f32(x)).collect(),
+            KvType::F16 => self.v[o..o + hv].iter().map(|&x| tubali_core::f16::f16_to_f32(x)).collect(),
             KvType::Q8 => {
-                let b = q8_block(self.hd_v);
-                (0..self.hd_v).map(|d| self.v8[o + d] as f32 * self.vs[o / b + d / b]).collect()
+                let b = q8_block(hv);
+                let s = self.vs_off(layer, o);
+                (0..hv).map(|d| self.v8[o + d] as f32 * self.vs[s + d / b]).collect()
             }
         }
     }
@@ -358,18 +377,18 @@ impl KvCache {
         assert!(n <= self.max_tokens && n <= src.max_tokens);
         assert!(self.n_layer == src.n_layer && self.kind == src.kind);
         assert!(src.can_copy_prefix(n), "copy_prefix: the source no longer holds {n} positions");
-        let (bk, bv) = self.blocks();
-        let klen = KB * self.hd_k;
         for l in 0..self.n_layer {
             let need = src.needed_chunks(l, n);
             assert!(need.len() <= self.shape.chunks[l], "copy_prefix: the window does not fit");
-            for h in 0..self.n_kv {
+            let (bk, bv) = self.blocks(l);
+            let klen = KB * self.hd_k[l];
+            for h in 0..self.n_kv[l] {
                 for c in need.clone() {
                     // whole chunks of keys (lanes past n hold stale data, which attention never reads)
                     let (a, b) = (self.k_chunk_off(l, h, c), src.k_chunk_off(l, h, c));
                     let (p0, p1) = (c * KB, ((c + 1) * KB).min(n));
                     let (va, vb) = (self.v_off(l, h, p0), src.v_off(l, h, p0));
-                    let vlen = (p1 - p0) * self.hd_v;
+                    let vlen = (p1 - p0) * self.hd_v[l];
                     match self.kind {
                         KvType::F16 => {
                             self.k[a..a + klen].copy_from_slice(&src.k[b..b + klen]);
@@ -377,9 +396,11 @@ impl KvCache {
                         }
                         KvType::Q8 => {
                             self.k8[a..a + klen].copy_from_slice(&src.k8[b..b + klen]);
-                            self.ks[a / bk..(a + klen) / bk].copy_from_slice(&src.ks[b / bk..(b + klen) / bk]);
+                            let (sa, sb) = (self.ks_off(l, a), src.ks_off(l, b));
+                            self.ks[sa..sa + klen / bk].copy_from_slice(&src.ks[sb..sb + klen / bk]);
                             self.v8[va..va + vlen].copy_from_slice(&src.v8[vb..vb + vlen]);
-                            self.vs[va / bv..(va + vlen) / bv].copy_from_slice(&src.vs[vb / bv..(vb + vlen) / bv]);
+                            let (sa, sb) = (self.vs_off(l, va), src.vs_off(l, vb));
+                            self.vs[sa..sa + vlen / bv].copy_from_slice(&src.vs[sb..sb + vlen / bv]);
                         }
                     }
                 }

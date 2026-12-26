@@ -256,7 +256,45 @@ pub fn glu_mul_inplace(kind: Glu, g: &mut [f32], u: &[f32]) {
     glu_ptr(kind, p, u.as_ptr(), p, n);
 }
 
+/// llama.cpp's GELU, for comparing against it (`TUBALI_GELU_F16=1`): the input rounded to
+/// f16, looked up in a table of f16 results. Tubali normally computes GELU in f32.
+fn gelu_f16_table() -> Option<&'static [f32]> {
+    use std::sync::OnceLock;
+    static T: OnceLock<Option<Vec<f32>>> = OnceLock::new();
+    T.get_or_init(|| {
+        std::env::var_os("TUBALI_GELU_F16")?;
+        use tubali_core::f16::{f16_to_f32, f32_to_f16};
+        Some(
+            (0..=u16::MAX)
+                .map(|h| {
+                    let x = f16_to_f32(h);
+                    let y = 0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044_715 * x * x)).tanh());
+                    f16_to_f32(f32_to_f16(y))
+                })
+                .collect(),
+        )
+    })
+    .as_deref()
+}
+
 fn glu_ptr(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) {
+    if let (Glu::Gelu, Some(tab)) = (kind, gelu_f16_table()) {
+        for j in 0..n {
+            // SAFETY: j < n, the length of all three.
+            unsafe {
+                let x = *g.add(j);
+                let y = if x <= -10.0 {
+                    0.0
+                } else if x >= 10.0 {
+                    x
+                } else {
+                    tab[tubali_core::f16::f32_to_f16(x) as usize]
+                };
+                *h.add(j) = y * *u.add(j);
+            }
+        }
+        return;
+    }
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
     {
@@ -360,12 +398,12 @@ unsafe fn attend_core<S: Ops>(
         let cnt = (max_pos + 1 - c0).min(KB);
         match kv.values(layer, kvh, c0, c0 + cnt) {
             ValueRows::F16(vals) => S::f16_to_f32(vals, &mut st.v[..cnt * hdv]),
-            ValueRows::Q8(vals, scales) => S::dq8_rows(vals, scales, kv.blocks().1, hdv, &mut st.v[..cnt * hdv]),
+            ValueRows::Q8(vals, scales) => S::dq8_rows(vals, scales, kv.blocks(layer).1, hdv, &mut st.v[..cnt * hdv]),
         }
         match kv.key_chunk(layer, kvh, c) {
             KeyChunk::F16(kt) => S::scores(kt.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr()),
             KeyChunk::Q8(kq, ks) => {
-                S::dq8_keys(kq, ks, kv.blocks().0, &mut st.k[..hd * KB]);
+                S::dq8_keys(kq, ks, kv.blocks(layer).0, &mut st.k[..hd * KB]);
                 S::scores_f32(st.k.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr())
             }
         }
