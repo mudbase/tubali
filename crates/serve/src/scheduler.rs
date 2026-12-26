@@ -456,8 +456,10 @@ fn run(
                 }
             }
         }
-        // Guesses from earlier text, when few requests are running and none is reading a prompt.
-        let spec = &engine.opts.spec;
+        // Guesses from earlier text or a draft model, when few requests are running and none
+        // is reading a prompt.
+        let spec = &engine.opts.spec.clone();
+        let use_drafter = engine.has_drafter() && running.len() == 1;
         if spec.max_draft > 0
             && running.len() <= opts.spec_max_running
             && running.iter().all(|r| r.next.is_some() && !r.step_tokens.is_empty())
@@ -470,13 +472,33 @@ fn run(
                 }
                 let room =
                     (r.job.max_tokens.saturating_sub(r.generated)).min(r.seq.remaining()).saturating_sub(2).min(budget);
+                let mut text = Vec::with_capacity(r.seq.tokens.len() + 1);
+                text.extend_from_slice(&r.seq.tokens);
+                text.push(r.step_tokens[0]);
+                if use_drafter {
+                    let Some(dr) = engine.drafter_mut() else { continue };
+                    let extra = dr.relative_cost(step_costs.one_step());
+                    let mut want = r.planner.plan_with(&step_costs, extra).min(room);
+                    if want == 0 && r.generated % 8 == 0 {
+                        // now and then a guess anyway, to keep learning how often they are kept
+                        want = room.min(1);
+                    }
+                    if want == 0 {
+                        continue;
+                    }
+                    let d = dr.propose(&text, want, r.seq.capacity()).unwrap_or_default();
+                    if !d.is_empty() {
+                        budget -= d.len();
+                        r.step_tokens.extend_from_slice(&d);
+                        r.step_logits = Logits::All;
+                        r.draft = d;
+                    }
+                    continue;
+                }
                 let want = r.planner.plan(&step_costs).min(room);
                 if room == 0 || (want == 0 && r.planner.watching()) {
                     continue;
                 }
-                let mut text = Vec::with_capacity(r.seq.tokens.len() + 1);
-                text.extend_from_slice(&r.seq.tokens);
-                text.push(r.step_tokens[0]);
                 if want == 0 {
                     // not worth guessing now: still check what the guesses would have been
                     r.planner.watch(lookup(&text, spec, spec.max_draft.min(room)));

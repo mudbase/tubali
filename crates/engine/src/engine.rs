@@ -33,6 +33,9 @@ pub struct EngineOptions {
     pub cache_slots: Option<usize>,
     /// Tokens of KV cache to reserve across all sequences.
     pub kv_tokens: usize,
+    /// Most sequences alive at once (0: unknown). Sliding-window layers keep a bounded
+    /// ring per sequence, so knowing this lets the KV reservation shrink for such models.
+    pub max_seqs: usize,
     /// How keys and values are stored (f16, or 8-bit for about half the memory).
     pub kv_type: KvType,
     /// Largest number of tokens one forward call may take.
@@ -69,6 +72,7 @@ impl Default for EngineOptions {
             reserve: 1 << 30,
             cache_slots: None,
             kv_tokens: 4096,
+            max_seqs: 0,
             kv_type: KvType::F16,
             max_batch: 256,
             io_threads: 8,
@@ -188,6 +192,11 @@ impl Sequence {
     }
     pub fn remaining(&self) -> usize {
         self.kv.max_tokens - self.pos
+    }
+    /// Whether [`Sequence::copy_prefix`] can take the first `n` tokens of this sequence
+    /// (a sliding-window layer keeps only its recent positions).
+    pub fn can_share_prefix(&self, n: usize) -> bool {
+        n <= self.pos && self.kv.can_copy_prefix(n)
     }
     /// Start this empty sequence with the first `n` tokens of `src`: their KV and ids.
     /// The values are exactly those running the tokens again would give.
@@ -371,8 +380,10 @@ pub struct Engine {
     w: Weights,
     cache: Option<Arc<ExpertCache>>,
     governor: Option<Governor>,
-    pool: ThreadPool,
+    pool: Arc<ThreadPool>,
     s: Scratch,
+    /// A small model that proposes tokens for this one to check (speculative decoding).
+    drafter: Option<Box<crate::draft::Drafter>>,
     prof: Option<Box<Prof>>,
     /// How many times each (layer, expert) was chosen.
     routes: Vec<u64>,
@@ -424,6 +435,20 @@ impl Engine {
         opts: EngineOptions,
         progress: &dyn Fn(u64, u64),
     ) -> Result<Engine> {
+        Self::load_inner(path, opts, progress, None)
+    }
+
+    /// Load a second model that runs on this engine's threads (a draft model).
+    pub fn load_sharing_threads(&self, path: impl AsRef<Path>, opts: EngineOptions) -> Result<Engine> {
+        Self::load_inner(path, opts, &|_, _| {}, Some(self.pool.clone()))
+    }
+
+    fn load_inner(
+        path: impl AsRef<Path>,
+        opts: EngineOptions,
+        progress: &dyn Fn(u64, u64),
+        pool: Option<Arc<ThreadPool>>,
+    ) -> Result<Engine> {
         let path = path.as_ref().to_path_buf();
         let g = Gguf::open(&path)?;
         let cfg = Config::from_gguf(&g)?;
@@ -432,7 +457,7 @@ impl Engine {
         let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
         let trunk = weights::trunk_bytes(&g);
         let experts = weights::expert_bytes(&g);
-        let kv_bytes = KvCache::bytes_for(&cfg, opts.kv_tokens, opts.kv_type);
+        let kv_bytes = KvCache::pool_bytes(&cfg, opts.kv_tokens, opts.kv_type, max_batch, opts.max_seqs);
         let mut scratch = Scratch::bytes_estimate(&cfg, max_batch);
         // Tokenizer tables, code, thread stacks and allocator slack. Measured at about
         // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
@@ -593,11 +618,13 @@ impl Engine {
             }
             _ => None,
         };
-        let pool = ThreadPool::with_options(PoolOptions {
-            threads: opts.threads.max(1),
-            spin_iters: opts.spin_iters,
-            nice: opts.cpu_nice,
-            batch_sched: opts.batch_sched,
+        let pool = pool.unwrap_or_else(|| {
+            Arc::new(ThreadPool::with_options(PoolOptions {
+                threads: opts.threads.max(1),
+                spin_iters: opts.spin_iters,
+                nice: opts.cpu_nice,
+                batch_sched: opts.batch_sched,
+            }))
         });
         if opts.cpu_nice != 0 {
             let _ = tubali_core::sys::set_thread_nice(opts.cpu_nice);
@@ -637,6 +664,7 @@ impl Engine {
             governor,
             pool,
             s,
+            drafter: None,
             prof: std::env::var_os("TUBALI_PROFILE").map(|_| Box::new(Prof { t: Instant::now(), acc: [0.0; 14] })),
             routes: vec![0; if cfg.is_moe() { cfg.n_layer * cfg.n_expert } else { 0 }],
             ropes,
@@ -726,13 +754,13 @@ impl Engine {
 
     /// Bytes a sequence of `max_tokens` reserves.
     pub fn kv_bytes_for(&self, max_tokens: usize) -> u64 {
-        KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type)
+        KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch)
     }
 
     /// Reserve KV memory for a sequence of up to `max_tokens` tokens.
     pub fn new_sequence(&self, max_tokens: usize) -> Result<Sequence> {
         let max_tokens = max_tokens.max(1);
-        let bytes = KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type);
+        let bytes = KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch);
         let mut cur = self.kv_used.load(Ordering::SeqCst);
         loop {
             if cur + bytes > self.kv_limit {
@@ -748,7 +776,7 @@ impl Engine {
             }
         }
         Ok(Sequence {
-            kv: KvCache::new(&self.cfg, max_tokens, self.opts.kv_type),
+            kv: KvCache::new(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch),
             pos: 0,
             tokens: Vec::new(),
             reserved: bytes,
@@ -771,6 +799,13 @@ impl Engine {
         for it in items.iter() {
             if it.seq.pos + it.tokens.len() > it.seq.kv.max_tokens {
                 return Err(Error::ContextFull);
+            }
+            if it.tokens.len() > it.seq.kv.max_step {
+                return Err(Error::Format(format!(
+                    "{} tokens in one step is more than the sequence was made for ({})",
+                    it.tokens.len(),
+                    it.seq.kv.max_step
+                )));
             }
             if it.logits != Logits::None && it.tokens.is_empty() {
                 return Err(Error::Format("asked for logits without tokens".into()));
@@ -1311,6 +1346,20 @@ impl Engine {
         Ok(hidden)
     }
 
+    /// Use `drafter`'s model to propose tokens in [`Engine::generate`] (speculative decoding).
+    pub fn set_drafter(&mut self, drafter: Option<crate::draft::Drafter>) {
+        self.drafter = drafter.map(Box::new);
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    /// The draft model, if one is set (for callers that run their own decoding loop).
+    pub fn drafter_mut(&mut self) -> Option<&mut crate::draft::Drafter> {
+        self.drafter.as_deref_mut()
+    }
+
     /// Whether the model has a classifier head (rerankers).
     pub fn has_classifier(&self) -> bool {
         self.w.cls_out.is_some()
@@ -1405,8 +1454,28 @@ impl Engine {
             // Guess what follows from earlier text, as many tokens as pays on this machine,
             // leaving room for the token chosen after the guesses.
             let room = (max_new - st.generated_tokens).min(seq.remaining()).saturating_sub(1);
-            let want = planner.plan(&costs).min(room);
-            let draft = if room > 0 && spec.max_draft > 0 && (want > 0 || !planner.watching()) {
+            let draft = if let (Some(d), true) = (self.drafter.as_mut(), room > 0 && spec.max_draft > 0) {
+                // a draft model: worth its own steps when its guesses are kept often enough;
+                // now and then one guess anyway, to keep learning how often that is
+                let mut want = planner.plan_with(&costs, d.relative_cost(costs.one_step())).min(room);
+                if want == 0 && st.decode_steps % 8 == 0 {
+                    want = 1;
+                }
+                if want > 0 {
+                    let mut text = Vec::with_capacity(seq.tokens.len() + 1);
+                    text.extend_from_slice(&seq.tokens);
+                    text.push(next);
+                    d.propose(&text, want, seq.capacity())?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let want = if self.drafter.is_some() { 0 } else { planner.plan(&costs).min(room) };
+            let draft = if !draft.is_empty() || self.drafter.is_some() {
+                draft
+            } else if room > 0 && spec.max_draft > 0 && (want > 0 || !planner.watching()) {
                 let mut text = Vec::with_capacity(seq.tokens.len() + 1);
                 text.extend_from_slice(&seq.tokens);
                 text.push(next);

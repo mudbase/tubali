@@ -180,6 +180,13 @@ struct EngineArgs {
     /// Shortest repeated run of tokens whose continuation is used as a guess.
     #[arg(long, default_value_t = 3)]
     draft_min_ngram: usize,
+    /// A small model of the same family that proposes tokens for the model to check
+    /// (speculative decoding with a draft model, instead of guessing from earlier text).
+    #[arg(long = "model-draft", alias = "md")]
+    model_draft: Option<PathBuf>,
+    /// Stop a draft when the draft model's best token is less likely than this.
+    #[arg(long, default_value_t = 0.6)]
+    draft_p_min: f32,
     /// Layers ahead to read experts for.
     #[arg(long, default_value_t = 3)]
     prefetch_depth: usize,
@@ -237,6 +244,8 @@ impl EngineArgs {
             reserve: self.reserve,
             cache_slots: self.cache_slots,
             kv_tokens: self.ctx,
+            // one sequence unless the server says otherwise
+            max_seqs: 1,
             kv_type: self.kv_type.parse()?,
             max_batch: self.batch,
             io_threads: self.io_threads,
@@ -268,7 +277,36 @@ impl EngineArgs {
 }
 
 fn load(path: &PathBuf, eng: &EngineArgs, quiet: bool) -> Result<Engine, String> {
-    load_with(path, eng.options()?, quiet)
+    let mut e = load_with(path, eng.options()?, quiet)?;
+    attach_draft(&mut e, eng, quiet)?;
+    Ok(e)
+}
+
+/// Load the draft model, if one was given, on the model's threads.
+fn attach_draft(e: &mut Engine, eng: &EngineArgs, quiet: bool) -> Result<(), String> {
+    let Some(p) = &eng.model_draft else { return Ok(()) };
+    if eng.draft == 0 {
+        return Err("--model-draft needs --draft above 0 (the most tokens per draft)".into());
+    }
+    let mut o = eng.options()?;
+    o.load_mode = Some(tubali_engine::LoadMode::Ram);
+    o.mem_budget = None;
+    o.cache_slots = None;
+    o.adaptive = None;
+    o.max_batch = e.max_batch();
+    // one sequence, as long as the longest the model may run
+    o.kv_tokens = e.opts.kv_tokens;
+    o.kv_type = e.opts.kv_type;
+    o.max_seqs = 1;
+    let t0 = Instant::now();
+    let d = e.load_sharing_threads(p, o).map_err(|err| format!("draft model: {err}"))?;
+    let name = if d.cfg.name.is_empty() { d.cfg.arch.clone() } else { d.cfg.name.clone() };
+    let drafter = tubali_engine::draft::Drafter::new(d, e, eng.draft_p_min).map_err(|err| err.to_string())?;
+    if !quiet {
+        eprintln!("draft model: {name} loaded in {:.1}s", t0.elapsed().as_secs_f64());
+    }
+    e.set_drafter(Some(drafter));
+    Ok(())
 }
 
 fn load_with(path: &PathBuf, opts: EngineOptions, quiet: bool) -> Result<Engine, String> {
@@ -339,10 +377,14 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("Config entry:\n[[tenant]]\nid = \"{tenant}\"\nkeys = [\"{digest}\"]");
         }
         Cmd::Serve { model, config, listen, model_name, max_context, max_running, usage_log, prompt_cache, eng } => {
+            let mut config_draft = None;
             let (mut section, engine_opts, tenants) = match &config {
                 Some(path) => {
                     let c = tubali_serve::ServeConfig::from_file(path)?;
                     let o = c.engine.options()?;
+                    if c.engine.model_draft.is_some() {
+                        config_draft = Some((c.engine.model_draft.clone(), c.engine.draft_p_min));
+                    }
                     (c.server, o, c.tenant)
                 }
                 None => (tubali_serve::ServerSection::default(), eng.options()?, vec![]),
@@ -370,7 +412,17 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let path = section.model.clone().ok_or("give a model path, or set server.model in the config file")?;
             let settings = tubali_serve::Settings::from_section(&section, tenants);
-            let engine = load_with(&path, engine_opts, false)?;
+            let mut engine_opts = engine_opts;
+            // running requests plus finished ones kept for prompt caching
+            engine_opts.max_seqs = settings.max_running + settings.prompt_cache;
+            let mut engine = load_with(&path, engine_opts, false)?;
+            let mut eng = eng;
+            if let Some(c) = &config_draft {
+                eng.model_draft = c.0.clone();
+                eng.draft_p_min = c.1.unwrap_or(eng.draft_p_min);
+                eng.draft = engine.opts.spec.max_draft;
+            }
+            attach_draft(&mut engine, &eng, false)?;
             tubali_serve::serve(engine, settings)?;
         }
         Cmd::Info { model, budget, ctx } => {
@@ -474,7 +526,8 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             if st.drafted > 0 {
                 eprintln!(
-                    "guessed {} tokens from earlier text and kept {} ({:.0}%): {} model steps for {} tokens",
+                    "{} {} tokens and kept {} ({:.0}%): {} model steps for {} tokens",
+                    if e.has_drafter() { "the draft model proposed" } else { "guessed from earlier text" },
                     st.drafted,
                     st.accepted,
                     100.0 * st.accepted as f64 / st.drafted as f64,

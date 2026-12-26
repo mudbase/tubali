@@ -76,6 +76,11 @@ impl StepCosts {
             *c = if *c == 0.0 { secs as f32 } else { 0.9 * *c + 0.1 * secs as f32 };
         }
     }
+    /// Seconds of a one-token step, once measured.
+    pub fn one_step(&self) -> f32 {
+        self.secs.get(1).copied().unwrap_or(0.0)
+    }
+
     /// Cost of a step with `tokens` tokens relative to a step with one. Until both are
     /// measured, assume each extra token costs 0.3 of a step: low enough that guessing is
     /// tried, and then measured, wherever guesses are often kept.
@@ -115,6 +120,12 @@ impl DraftPlanner {
     }
     /// Most tokens to guess this step (0: none).
     pub fn plan(&self, costs: &StepCosts) -> usize {
+        self.plan_with(costs, 0.0)
+    }
+
+    /// [`DraftPlanner::plan`] when making each guess costs `extra` of a one-token step
+    /// (a draft model's step).
+    pub fn plan_with(&self, costs: &StepCosts, extra: f32) -> usize {
         if self.max == 0 {
             return 0;
         }
@@ -123,7 +134,7 @@ impl DraftPlanner {
         let (mut expect, mut p) = (1.0f32, self.first);
         for k in 1..=self.max {
             expect += p;
-            let rate = expect / costs.relative(k + 1);
+            let rate = expect / (costs.relative(k + 1) + extra * k as f32);
             if rate > best {
                 best = rate;
                 best_k = k;

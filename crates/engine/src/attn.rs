@@ -943,7 +943,7 @@ mod tests {
 
     /// Fill a cache with random keys and values; return them as stored (as f32).
     fn filled(c: &Config, n: usize, rng: &mut Rng, kind: KvType) -> (KvCache, Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let mut kv = KvCache::new(c, n, kind);
+        let mut kv = KvCache::new(c, n, kind, n);
         for p in 0..n {
             let k: Vec<f32> = (0..c.n_head_kv * c.head_dim).map(|_| rng.f() * 2.0).collect();
             let v: Vec<f32> = (0..c.n_head_kv * c.head_dim_v).map(|_| rng.f()).collect();
@@ -962,7 +962,7 @@ mod tests {
         let mut rng = Rng(9);
         for hd in [64usize, 80] {
             let c = cfg(hd, 2);
-            let mut kv = KvCache::new(&c, 20, KvType::Q8);
+            let mut kv = KvCache::new(&c, 20, KvType::Q8, 20);
             let k: Vec<f32> = (0..2 * hd).map(|_| rng.f() * 3.0).collect();
             let v: Vec<f32> = (0..2 * hd).map(|_| rng.f()).collect();
             kv.store(0, 17, &k, &v);

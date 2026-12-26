@@ -65,7 +65,7 @@ impl PrefixCache {
                 continue;
             }
             let n = common_start(&e.seq.tokens[..e.seq.pos.min(e.seq.tokens.len())], prompt, limit);
-            if n >= self.min_tokens && best.as_ref().map_or(true, |b| n > b.tokens) {
+            if n >= self.min_tokens && best.as_ref().map_or(true, |b| n > b.tokens) && e.seq.can_share_prefix(n) {
                 best = Some(Hit { index: i, tokens: n });
             }
         }

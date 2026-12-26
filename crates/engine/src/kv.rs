@@ -57,14 +57,64 @@ pub enum ValueRows<'a> {
     Q8(&'a [i8], &'a [f32]),
 }
 
+/// How many positions each layer keeps. Full-attention layers keep every position; a
+/// sliding-window layer keeps a ring of the last `window + step` positions or so, where
+/// `step` is the most tokens one forward call adds (all of a call's keys are stored
+/// before any of its queries attend, so the ring must hold the oldest query's window
+/// and the newest key at once).
+#[derive(Clone, Debug)]
+struct Shape {
+    /// Key chunks kept per layer.
+    chunks: Vec<usize>,
+    /// Value rows kept per layer.
+    rows: Vec<usize>,
+    /// The layer's window (0: full).
+    window: Vec<usize>,
+}
+
+impl Shape {
+    fn new(cfg: &Config, max_tokens: usize, step: usize) -> Shape {
+        let all = max_tokens.div_ceil(KB);
+        let mut chunks = Vec::with_capacity(cfg.n_layer);
+        let mut rows = Vec::with_capacity(cfg.n_layer);
+        let mut window = Vec::with_capacity(cfg.n_layer);
+        for l in 0..cfg.n_layer {
+            let w = cfg.window(l);
+            let ring = if w > 0 { (w + step.max(1) + KB - 2) / KB + 2 } else { usize::MAX };
+            if ring < all {
+                chunks.push(ring);
+                rows.push(ring * KB);
+                window.push(w);
+            } else {
+                chunks.push(all);
+                rows.push(max_tokens);
+                window.push(0);
+            }
+        }
+        Shape { chunks, rows, window }
+    }
+
+    /// Key and value elements (per KV head and dimension: chunk positions and rows).
+    fn positions(&self) -> (usize, usize) {
+        (self.chunks.iter().map(|c| c * KB).sum(), self.rows.iter().sum())
+    }
+}
+
 pub struct KvCache {
     pub max_tokens: usize,
     pub kind: KvType,
+    /// Most tokens one forward call may add (sliding-window rings are sized for it).
+    pub max_step: usize,
     n_layer: usize,
     n_kv: usize,
     hd_k: usize,
     hd_v: usize,
-    chunks: usize,
+    shape: Shape,
+    /// Per layer, where its keys and values start.
+    k_base: Vec<usize>,
+    v_base: Vec<usize>,
+    /// One past the highest position written (ring slots below it may be reused).
+    written: usize,
     k: Vec<u16>,
     v: Vec<u16>,
     k8: Vec<i8>,
@@ -74,10 +124,18 @@ pub struct KvCache {
 }
 
 impl KvCache {
-    pub fn new(cfg: &Config, max_tokens: usize, kind: KvType) -> KvCache {
-        let chunks = max_tokens.div_ceil(KB);
-        let nk = cfg.n_layer * cfg.n_head_kv * chunks * KB * cfg.head_dim;
-        let nv = cfg.n_layer * cfg.n_head_kv * max_tokens * cfg.head_dim_v;
+    /// A cache for up to `max_tokens` positions, filled at most `step` tokens per call.
+    pub fn new(cfg: &Config, max_tokens: usize, kind: KvType, step: usize) -> KvCache {
+        let shape = Shape::new(cfg, max_tokens, step);
+        let (mut k_base, mut v_base) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
+        let (mut ko, mut vo) = (0, 0);
+        for l in 0..cfg.n_layer {
+            k_base.push(ko);
+            v_base.push(vo);
+            ko += cfg.n_head_kv * shape.chunks[l] * KB * cfg.head_dim;
+            vo += cfg.n_head_kv * shape.rows[l] * cfg.head_dim_v;
+        }
+        let (nk, nv) = (ko, vo);
         // vec![0; n] asks the allocator for zeroed pages, which the OS only backs once written.
         let (k, v, k8, v8, ks, vs) = match kind {
             KvType::F16 => (vec![0u16; nk], vec![0u16; nv], Vec::new(), Vec::new(), Vec::new(), Vec::new()),
@@ -93,11 +151,15 @@ impl KvCache {
         KvCache {
             max_tokens,
             kind,
+            max_step: step.max(1),
             n_layer: cfg.n_layer,
             n_kv: cfg.n_head_kv,
             hd_k: cfg.head_dim,
             hd_v: cfg.head_dim_v,
-            chunks,
+            shape,
+            k_base,
+            v_base,
+            written: 0,
             k,
             v,
             k8,
@@ -107,14 +169,37 @@ impl KvCache {
         }
     }
 
-    /// Bytes a cache for `max_tokens` positions takes (keys are allocated in whole chunks).
-    pub fn bytes_for(cfg: &Config, max_tokens: usize, kind: KvType) -> u64 {
-        let keys = cfg.n_layer * cfg.n_head_kv * max_tokens.div_ceil(KB) * KB * cfg.head_dim;
-        let vals = cfg.n_layer * cfg.n_head_kv * max_tokens * cfg.head_dim_v;
+    fn bytes_of(cfg: &Config, key_pos: usize, val_pos: usize, kind: KvType) -> u64 {
+        let keys = cfg.n_head_kv * key_pos * cfg.head_dim;
+        let vals = cfg.n_head_kv * val_pos * cfg.head_dim_v;
         match kind {
             KvType::F16 => ((keys + vals) * 2) as u64,
             KvType::Q8 => (keys + vals + 4 * (keys / q8_block(cfg.head_dim) + vals / q8_block(cfg.head_dim_v))) as u64,
         }
+    }
+
+    /// Bytes a cache for `max_tokens` positions takes (filled `step` tokens at a time).
+    pub fn bytes_for(cfg: &Config, max_tokens: usize, kind: KvType, step: usize) -> u64 {
+        let (k, v) = Shape::new(cfg, max_tokens, step).positions();
+        Self::bytes_of(cfg, k, v, kind)
+    }
+
+    /// Bytes for any set of at most `max_seqs` sequences (0: any number) holding `tokens`
+    /// positions between them: every position in full-attention layers, and at most a
+    /// ring per sequence in sliding-window layers.
+    pub fn pool_bytes(cfg: &Config, tokens: usize, kind: KvType, step: usize, max_seqs: usize) -> u64 {
+        let one = Shape::new(cfg, tokens, step);
+        let (mut k, mut v) = (0, 0);
+        for l in 0..cfg.n_layer {
+            let (kp, vp) = if one.window[l] > 0 && max_seqs > 0 {
+                ((max_seqs * one.chunks[l] * KB).min(tokens.div_ceil(KB) * KB), (max_seqs * one.rows[l]).min(tokens))
+            } else {
+                (tokens.div_ceil(KB) * KB, tokens)
+            };
+            k += kp;
+            v += vp;
+        }
+        Self::bytes_of(cfg, k, v, kind)
     }
 
     pub fn bytes(&self) -> u64 {
@@ -129,16 +214,19 @@ impl KvCache {
 
     #[inline]
     fn k_chunk_off(&self, layer: usize, h: usize, chunk: usize) -> usize {
-        ((layer * self.n_kv + h) * self.chunks + chunk) * KB * self.hd_k
+        let n = self.shape.chunks[layer];
+        self.k_base[layer] + (h * n + chunk % n) * KB * self.hd_k
     }
     #[inline]
     fn v_off(&self, layer: usize, h: usize, pos: usize) -> usize {
-        ((layer * self.n_kv + h) * self.max_tokens + pos) * self.hd_v
+        let n = self.shape.rows[layer];
+        self.v_base[layer] + (h * n + pos % n) * self.hd_v
     }
 
     /// Store the keys and values of one token (all KV heads, f32 input).
     pub fn store(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
         assert!(pos < self.max_tokens);
+        self.written = self.written.max(pos + 1);
         let (c, lane) = (pos / KB, pos % KB);
         match self.kind {
             KvType::F16 => {
@@ -192,9 +280,12 @@ impl KvCache {
         }
     }
 
-    /// Values of head `h` for positions `a..b`, one row each.
+    /// Values of head `h` for positions `a..b`, one row each. A ring keeps whole chunks
+    /// together, so `a..b` must not cross a chunk boundary when the layer has a window.
     pub fn values(&self, layer: usize, h: usize, a: usize, b: usize) -> ValueRows<'_> {
-        let (o, e) = (self.v_off(layer, h, a), self.v_off(layer, h, b));
+        debug_assert!(self.shape.window[layer] == 0 || b <= a / KB * KB + KB);
+        let o = self.v_off(layer, h, a);
+        let e = o + (b - a) * self.hd_v;
         match self.kind {
             KvType::F16 => ValueRows::F16(&self.v[o..e]),
             KvType::Q8 => {
@@ -229,34 +320,61 @@ impl KvCache {
         }
     }
 
-    /// Copy positions `0..n` of every layer from `src`, which must have the same shape.
+    /// The chunks of layer `l` a sequence continuing after position `n` still reads.
+    fn needed_chunks(&self, l: usize, n: usize) -> std::ops::Range<usize> {
+        let w = self.shape.window[l];
+        let lo = if w > 0 { n.saturating_sub(w) / KB } else { 0 };
+        lo..n.div_ceil(KB)
+    }
+
+    /// Whether this cache still holds what a sequence continuing after its first `n`
+    /// positions needs: a sliding-window layer's ring may have moved past them.
+    pub fn can_copy_prefix(&self, n: usize) -> bool {
+        if n > self.written {
+            return false;
+        }
+        let newest = self.written.saturating_sub(1) / KB;
+        (0..self.n_layer).all(|l| {
+            let need = self.needed_chunks(l, n);
+            need.is_empty() || need.start + self.shape.chunks[l] > newest
+        })
+    }
+
+    /// Copy what positions `0..n` left in every layer from `src`, which must have the
+    /// same model shape and still hold them ([`KvCache::can_copy_prefix`]).
     pub fn copy_prefix(&mut self, src: &KvCache, n: usize) {
         assert!(self.n_kv == src.n_kv && self.hd_k == src.hd_k && self.hd_v == src.hd_v);
         assert!(n <= self.max_tokens && n <= src.max_tokens);
         assert!(self.n_layer == src.n_layer && self.kind == src.kind);
-        let full = n.div_ceil(KB);
+        assert!(src.can_copy_prefix(n), "copy_prefix: the source no longer holds {n} positions");
         let (bk, bv) = self.blocks();
+        let klen = KB * self.hd_k;
         for l in 0..self.n_layer {
+            let need = src.needed_chunks(l, n);
+            assert!(need.len() <= self.shape.chunks[l], "copy_prefix: the window does not fit");
             for h in 0..self.n_kv {
-                // whole chunks (lanes past n hold stale data, which attention never reads)
-                let (a, b) = (self.k_chunk_off(l, h, 0), src.k_chunk_off(l, h, 0));
-                let len = full * KB * self.hd_k;
-                let (va, vb) = (self.v_off(l, h, 0), src.v_off(l, h, 0));
-                let vlen = n * self.hd_v;
-                match self.kind {
-                    KvType::F16 => {
-                        self.k[a..a + len].copy_from_slice(&src.k[b..b + len]);
-                        self.v[va..va + vlen].copy_from_slice(&src.v[vb..vb + vlen]);
-                    }
-                    KvType::Q8 => {
-                        self.k8[a..a + len].copy_from_slice(&src.k8[b..b + len]);
-                        self.ks[a / bk..(a + len) / bk].copy_from_slice(&src.ks[b / bk..(b + len) / bk]);
-                        self.v8[va..va + vlen].copy_from_slice(&src.v8[vb..vb + vlen]);
-                        self.vs[va / bv..(va + vlen) / bv].copy_from_slice(&src.vs[vb / bv..(vb + vlen) / bv]);
+                for c in need.clone() {
+                    // whole chunks of keys (lanes past n hold stale data, which attention never reads)
+                    let (a, b) = (self.k_chunk_off(l, h, c), src.k_chunk_off(l, h, c));
+                    let (p0, p1) = (c * KB, ((c + 1) * KB).min(n));
+                    let (va, vb) = (self.v_off(l, h, p0), src.v_off(l, h, p0));
+                    let vlen = (p1 - p0) * self.hd_v;
+                    match self.kind {
+                        KvType::F16 => {
+                            self.k[a..a + klen].copy_from_slice(&src.k[b..b + klen]);
+                            self.v[va..va + vlen].copy_from_slice(&src.v[vb..vb + vlen]);
+                        }
+                        KvType::Q8 => {
+                            self.k8[a..a + klen].copy_from_slice(&src.k8[b..b + klen]);
+                            self.ks[a / bk..(a + klen) / bk].copy_from_slice(&src.ks[b / bk..(b + klen) / bk]);
+                            self.v8[va..va + vlen].copy_from_slice(&src.v8[vb..vb + vlen]);
+                            self.vs[va / bv..(va + vlen) / bv].copy_from_slice(&src.vs[vb / bv..(vb + vlen) / bv]);
+                        }
                     }
                 }
             }
         }
+        self.written = n;
     }
 }
 
@@ -269,4 +387,72 @@ fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
         *qi = (v * id).round().clamp(-127.0, 127.0) as i8;
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        Config {
+            n_layer: 2,
+            n_head_kv: 2,
+            head_dim: 32,
+            head_dim_v: 32,
+            n_swa: 20,
+            swa: vec![true, false],
+            ..Config::default()
+        }
+    }
+
+    fn row(pos: usize, layer: usize, n: usize) -> Vec<f32> {
+        (0..n).map(|i| ((pos * 7 + layer * 13 + i) % 97) as f32 * 0.25 - 12.0).collect()
+    }
+
+    #[test]
+    fn sliding_window_layers_keep_a_ring() {
+        let c = cfg();
+        for kind in [KvType::F16, KvType::Q8] {
+            let full = KvCache::bytes_for(&Config { swa: vec![false, false], ..cfg() }, 1000, kind, 8);
+            let ring = KvCache::bytes_for(&c, 1000, kind, 8);
+            assert!(ring < full * 6 / 10, "{ring} vs {full}");
+            // one sequence or a pool of them: never less than one sequence needs
+            assert_eq!(KvCache::pool_bytes(&c, 1000, kind, 8, 1), ring);
+            assert!(KvCache::pool_bytes(&c, 1000, kind, 8, 0) == full);
+
+            let mut kv = KvCache::new(&c, 1000, kind, 8);
+            for pos in 0..300 {
+                for l in 0..2 {
+                    kv.store(l, pos, &row(pos, l, 64), &row(pos + 1, l, 64));
+                }
+            }
+            // recent positions read back in both layers; the window layer forgot old ones
+            let tol = if kind == KvType::F16 { 1e-2 } else { 0.1 };
+            for pos in 280..300 {
+                for l in 0..2 {
+                    let k = kv.key(l, 1, pos);
+                    for (a, b) in k.iter().zip(&row(pos, l, 64)[32..]) {
+                        assert!((a - b).abs() < tol, "layer {l} pos {pos}: {a} vs {b}");
+                    }
+                }
+            }
+            assert!(kv.can_copy_prefix(300));
+            assert!(kv.can_copy_prefix(290));
+            assert!(!kv.can_copy_prefix(100), "the ring moved past position 100");
+            assert!(!kv.can_copy_prefix(301));
+
+            // copied into a sequence of another size: the window and every full-layer
+            // position come along
+            let mut dst = KvCache::new(&c, 400, kind, 8);
+            dst.copy_prefix(&kv, 300);
+            for pos in (300 - 20)..300 {
+                assert_eq!(dst.key(0, 0, pos), kv.key(0, 0, pos));
+                assert_eq!(dst.value(0, 1, pos), kv.value(0, 1, pos));
+            }
+            for pos in [0, 17, 150, 299] {
+                assert_eq!(dst.key(1, 1, pos), kv.key(1, 1, pos));
+                assert_eq!(dst.value(1, 0, pos), kv.value(1, 0, pos));
+            }
+        }
+    }
 }

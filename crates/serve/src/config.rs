@@ -93,6 +93,10 @@ pub struct EngineSection {
     /// Most tokens guessed per step from earlier text; 0 turns guessing off.
     pub draft: Option<usize>,
     pub draft_min_ngram: Option<usize>,
+    /// A small model of the same family that proposes tokens (speculative decoding).
+    pub model_draft: Option<PathBuf>,
+    /// Stop a draft when the draft model's best token is less likely than this.
+    pub draft_p_min: Option<f32>,
     pub prefetch_depth: Option<usize>,
     pub prefetch_threshold: Option<f32>,
     pub prefetch_inflight: Option<usize>,
