@@ -10,6 +10,19 @@ All numbers below were measured on 25 December 2026 on one VM, and every table c
 
 **Input:** both engines read a prompt of random tokens, then generate by feeding random tokens one at a time, which is what `llama-bench` does (`tubali bench --feed random`, the default). Speeds are tokens per second.
 
+## A real 21B model in 3 to 4 GB
+
+gpt-oss-20b in MXFP4: OpenAI's open mixture of experts, 21B parameters of which 3.6B are used per token, 24 layers of 32 experts with 4 used per token, a 12.1 GB file of which 1.81 GiB is always used. `bench/limit.sh gpt-oss-20b-MXFP4.gguf LIMIT 2 64 32`: a 64-token prompt and 32 generated tokens, each engine alone in a cgroup memory limit, page cache emptied before each run, 2 threads, one run each (26 December 2026). Prompt / generation, tokens per second:
+
+| Memory limit | llama.cpp (mmap) | llama.cpp (no repack) | llama.cpp (no mmap) | Tubali | Disk read: llama.cpp / Tubali |
+|---|---|---|---|---|---|
+| 4 GiB | won't load | 3.8 / 0.95 | won't load | **7.3 / 2.09** | 35.1 / 15.1 GiB |
+| 3 GiB | not run | not run | not run | 6.0 / 0.51 | 47.8 GiB (Tubali) |
+
+llama.cpp's default and no-mmap modes stop at load, each asking for a 10.2 GB buffer. In 4 GiB Tubali's expert cache holds about a fifth of the 768 experts and 77% of the experts a token needs are already there; in 3 GiB it holds a tenth and 44%.
+
+This VM's disk was slow and uneven that day: 0.03 to 0.74 GB/s in `tools/dread.c` and `dd` tests, against about 3 GB/s for the 30B-class runs below. Both engines would be faster on a normal NVMe disk; Tubali's lead comes from reading 2.3 times less.
+
 ## A 30B-class model in 2 to 4 GB
 
 `tools/make_big_model.py` writes a file with Qwen3-30B-A3B's exact layout: 48 layers, 128 experts per layer, 8 used per token, 30.5B parameters of which 3.35B are used per token, 17.3 GiB in a Q4_K_M-like mix. The weights are random (the test machine can't download models), so speed, memory and disk reads are those of the real layout, and the text it writes is nonsense.
@@ -163,6 +176,7 @@ Across CPUs: the logits are bit-identical between the AMX, AVX-512 VNNI, AVX2-on
 ```sh
 cargo build --release
 bench/limit.sh model.gguf 400                       # needs root, cgroup v1, llama-bench on the PATH
+bench/limit.sh gpt-oss-20b-MXFP4.gguf 4096 2 64 32  # the 21B model in 4 GiB
 tools/make_big_model.py --routing uniform --out big.gguf && bench/limit.sh big.gguf 4096 2 16 16
 bench/make_db.py && bench/cotenant.sh model.gguf 1200 560
 bench/guess.sh model.gguf 5 2                       # guessing ahead off and on, 5 runs each, 2 threads

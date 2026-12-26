@@ -575,9 +575,11 @@ impl Engine {
         pool: Option<Arc<ThreadPool>>,
     ) -> Result<Engine> {
         let path = path.as_ref().to_path_buf();
+        let rss_before = tubali_core::sys::self_rss().rss;
         let g = Gguf::open(&path)?;
         let cfg = Config::from_gguf(&g)?;
         let tokenizer = Tokenizer::from_gguf(&g)?;
+        let rss_after = tubali_core::sys::self_rss().rss;
         let mut max_batch = opts.max_batch.clamp(1, 4096);
         let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
         let trunk = weights::trunk_bytes(&g);
@@ -587,9 +589,15 @@ impl Engine {
         let kv_bytes = KvCache::pool_bytes(&cfg, opts.kv_tokens, opts.kv_type, max_batch, opts.max_seqs)
             + rec_seqs.max(1) as u64 * RecState::bytes(&cfg);
         let mut scratch = Scratch::bytes_estimate(&cfg, max_batch);
-        // Tokenizer tables, code, thread stacks and allocator slack. Measured at about
-        // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
-        let overhead = 48 * cfg.n_vocab as u64 + (40 << 20);
+        // Everything outside the weights, KV cache, buffers and expert cache: code, the
+        // GGUF metadata, tokenizer tables, thread stacks and allocator slack. Measured here,
+        // before any weight is loaded: the whole process for the first model, what loading
+        // added for a second model on the same threads. A big vocabulary with its merges
+        // (gpt-oss: 201K tokens) takes well over 100 MiB, so a fixed guess is not enough.
+        // 24 MiB on top covers the threads started later and allocator slack; the old
+        // estimate stays as a floor.
+        let measured = if pool.is_some() { rss_after.saturating_sub(rss_before) } else { rss_after };
+        let overhead = (48 * cfg.n_vocab as u64 + (40 << 20)).max(measured + (24 << 20));
         let fixed = kv_bytes + scratch + overhead;
         let layouts = weights::expert_layouts(&g, &cfg)?;
         let slot_bytes_probe = {

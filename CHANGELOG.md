@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Fixes
+- The memory budget now counts what the process holds before any weight is loaded (code, the GGUF metadata, tokenizer tables), measured at load, plus 24 MiB for threads and allocator slack. The fixed estimate it replaces missed big vocabularies: gpt-oss-20b (201K tokens, about 136 MiB before its weights) went up to 40 MiB past its budget and was killed in a cgroup of the same size. It now runs inside hard limits of 3 and 4 GiB. Small-vocabulary models lose a few MiB of expert cache (Granite: 9 MiB)
+
+Benchmarks
+- gpt-oss-20b inside a hard 4 GiB limit on 2 vCPUs: Tubali 7.3 prompt and 2.09 generation tokens/s, llama.cpp with repacking off 3.8 and 0.95 (its default and no-mmap modes don't load), reading 15.1 GiB from disk against 35.1. Tubali also runs it in 3 GiB, at 0.51
+
 ## 0.2.0 (26 December 2026)
 
 Models and formats

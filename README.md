@@ -14,6 +14,8 @@ Tubali is built by [Mudbase](https://www.mudbase.dev/?utm_source=github&utm_medi
 
 On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, both fed the same random tokens. The 30B-class and database results come from version 0.1.0; the rest from the current code. Full tables, method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
 
+**A real 21B model in 4 GiB.** gpt-oss-20b (a 12.1 GB file, 32 experts per layer, 4 used per token) inside a hard 4 GiB limit on the same VM: Tubali generates 2.1 tokens/s and reads prompts at 7.3. llama.cpp's default mode won't load it; with repacking off it manages 0.95 and 3.8, reading 2.3 times as much from disk. Tubali also runs it in 3 GiB, at 0.5 tokens/s. The VM's disk was slow that day (well under 1 GB/s), so both engines would be faster on a normal NVMe drive.
+
 **A 30B-class model in 2 GiB.** A file with Qwen3-30B-A3B's layout (30.5B parameters, 17.3 GiB) generates 2.1 to 2.6 tokens/s inside a 2 GiB memory limit, and 3.0 to 5.2 inside 4 GiB, depending on how evenly tokens spread across experts. llama.cpp's default mode won't load it in either; with repacking off it manages 0.6 tokens/s in 2 GiB and 1.0 to 3.5 in 4 GiB, reading 2 to 7 times as much from disk.
 
 **Faster generation.** With everything in memory, Tubali generates IBM Granite 3.1 1B-A400M at 68 to 73 tokens/s on 2 vCPUs, where llama.cpp manages 38 to 44. Generation on a CPU mostly waits for memory, so Tubali asks for each matrix's weights 4 KiB ahead of the row it is computing.
