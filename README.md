@@ -16,6 +16,19 @@ On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, bot
 
 **Faster generation.** With everything in memory, Tubali generates IBM Granite 3.1 1B-A400M at 68 to 73 tokens/s on 2 vCPUs, where llama.cpp manages 38 to 44. Generation on a CPU mostly waits for memory, so Tubali asks for each matrix's weights 4 KiB ahead of the row it is computing.
 
+**Dense models from Hugging Face.** Two cores of the same VM (an Intel Xeon with AMX), everything in memory, a 512-token prompt and 128 generated tokens, tokens per second:
+
+| model | prompt: Tubali | llama.cpp | generation: Tubali | llama.cpp |
+|---|---|---|---|---|
+| Qwen3 0.6B Q8_0 | **388** | 328 | **42.2** | 39.6 |
+| Qwen3.5 0.8B Q8_0 | **282** | 182 | **32.5** | 30.1 |
+| Gemma 3 1B Q4_K_M | **227** | 101 | **26.1** | 17.5 |
+| Gemma 4 E2B Q4_K_M | 120 | **247** | **11.3** | 8.2 |
+| Qwen3 4B Q4_K_M | **78** | 51 | **7.1** | 5.3 |
+| Phi-4-mini Q4_K_M | **95** | 56 | **6.4** | 5.1 |
+
+Prompts use the Xeon's AMX tile units (16 tokens times 16 weight rows per instruction) for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K, and generation reads Q8_0 weights laid out at load time so each core streams whole cache lines. Gemma 4 E2B's prompts are the exception so far: llama.cpp reads them twice as fast.
+
 **A small model in a fraction of its size.** Granite (784 MiB) generates 56 tokens/s in 600 MiB and 15.4 in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 20.1 and 3.1. On a disk four times slower, Tubali still leads: 27.3 to 12.1 and 3.9 to 1.2.
 
 **Next to a database.** A 490 MB SQLite database and an engine sharing a 1200 MiB box, fast disk, medians of three runs:
@@ -34,9 +47,9 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 - Logits match llama.cpp on 15 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time; on real Qwen3.5, Gemma 4, Gemma 3 and Phi-4-mini files the differences are the size of llama.cpp's own between its two attention paths.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
-- For K-quant and i-quant models the arithmetic is the same on every CPU: an x86 server with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit (mixture-of-experts routers and Qwen3.5's recurrent layers included).
+- The arithmetic is the same on every CPU, for every format: an x86 server with AMX, one with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit (mixture-of-experts routers and Qwen3.5's recurrent layers included).
 
-**Prompts** with everything in memory: Tubali reads 314 to 342 tokens/s on Granite (64- and 512-token prompts), llama.cpp 162 to 171 by default and 246 to 334 with repacking off.
+**Prompts** with everything in memory: Tubali reads 314 to 342 tokens/s on Granite (64- and 512-token prompts, version 0.1.0), llama.cpp 162 to 171 by default and 246 to 334 with repacking off.
 
 ## Try it on your server
 
@@ -147,7 +160,7 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 - **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). With `--model-draft`, a small model of the same family makes the guesses instead. Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing. On a mixture-of-experts model each guessed token brings its own experts, so on Granite the gain is 3 to 5% when the answer copies from the prompt.
 - **Adaptive mode.** A governor watches available memory and the kernel's pressure-stall information. Under memory pressure it gives expert slots back; under I/O pressure it slows prefetching.
 - **Prefetching.** Weights are requested 4 KiB ahead of the row being computed, because generation mostly waits for memory and the hardware prefetcher stops at every 4 KiB page.
-- **Kernels.** Dot products for ggml's formats (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4) with AVX2, AVX-512 and VNNI on x86 and NEON on ARM, and batch kernels that unpack each weight block once for many tokens. For the K-quants and i-quants every kernel computes each block's exact integer sums and then the same float steps, so the bits never depend on the CPU or the batch.
+- **Kernels.** Dot products for ggml's formats (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4) with AVX2, AVX-512, VNNI and AMX on x86 and NEON on ARM: batch kernels that unpack each weight block once for many tokens, AMX tile kernels for prompts on Xeons, and kernels that multiply 16 rows at once for generation, on Q8_0 matrices laid out for them when the model loads. Every kernel computes each block's exact integer sums and then the same float steps, so the bits never depend on the CPU or the batch.
 - **Attention.** FlashAttention-style: keys in chunks of 16 positions with a running softmax, nothing the size of the context ever stored, f16 or 8-bit KV cache. Sliding-window layers (Gemma 3, gpt-oss) keep only a ring of recent positions.
 - **Linear attention.** Qwen3.5's Gated DeltaNet layers keep a fixed-size state per request instead of a KV cache, so only one layer in four grows with the context. The state is saved where a chat's next turn is likely to part from the current one, and prompt caching resumes from there.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.

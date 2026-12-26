@@ -2,7 +2,7 @@
 
 All numbers below were measured on 25 December 2026 on one VM, and every table compares engines run back to back in the same window. The 30B-class and database tables come from version 0.1.0, measured after the VM restarted at 15:13 (UTC+1). The Granite tables and guessing ahead come from the current code, which prefetches weights in software (see the changelog), measured after another restart at 21:20.
 
-**Machine:** a cloud VM with 2 vCPUs (Intel Xeon @ 2.1 GHz, AVX-512 with VNNI), 8 GB of RAM and a virtual disk. Its two cores share hardware with other tenants, so numbers move a few percent between runs.
+**Machine:** a cloud VM with 2 vCPUs (Intel Xeon @ 2.1 GHz, AVX-512 with VNNI, and AMX tile units), 8 GB of RAM and a virtual disk. Its two cores share hardware with other tenants, so numbers move a few percent between runs.
 
 **Disk:** how fast a file reads on this VM depends on when it was written. Files written after its restart read at 3 to 3.7 GB/s with 8 random 300 KB direct reads in flight, like a local NVMe drive. Files written before it read at about 0.8 GB/s however many reads are in flight, like a cloud network disk or a budget VPS. `tools/dread.c` measures this. The Granite tests run twice, on a fresh copy of the file ("fast disk") and on the original ("slow disk"); the 30B files are fresh. Both engines read the same file in each comparison.
 
@@ -65,6 +65,21 @@ IBM Granite 3.1 1B-A400M Instruct, Q4_K_M: a 784 MiB file, of which 85 MiB is us
 "Killed" means the kernel's out-of-memory killer stopped it. Cache hits count experts already in memory or being read ahead when needed. Prompt speed under a limit: Tubali 131 to 154 tokens/s against llama.cpp's 109 to 134 on the fast disk, 60 to 67 against 45 to 65 on the slow one. At 200 MiB llama.cpp reads about 30 GiB from disk and Tubali 12 GiB.
 
 With everything in memory (the 1200 MiB rows), Tubali generates at 68 to 73 tokens/s against llama.cpp's 38 to 44. Prompt speeds in memory come from the current code (next section). Generation on a CPU mostly waits for memory: Tubali requests each matrix's weights 4 KiB ahead of the row it is computing, because the hardware prefetcher stops at every 4 KiB page. Version 0.1.0, without that, generated at 37.
+
+## Dense models from Hugging Face
+
+Six models from Hugging Face in memory, 2 threads, measured back to back with the current code on 26 December 2026: `tubali bench MODEL --prompt-len 512 --gen 1 --runs 2` for prompts and `--prompt-len 8 --gen 128 --runs 2` for generation, best run, against `llama-bench -p 512 -n 128 -r 2` (mean). Tokens per second:
+
+| Model | 512-token prompt: Tubali | llama.cpp | 128 generated: Tubali | llama.cpp |
+|---|---|---|---|---|
+| Qwen3 0.6B Q8_0 | 388 | 328 | 42.2 | 39.6 |
+| Qwen3.5 0.8B Q8_0 | 282 | 182 | 32.5 | 30.1 |
+| Gemma 3 1B instruct Q4_K_M | 227 | 101 | 26.1 | 17.5 |
+| Gemma 4 E2B instruct Q4_K_M | 120 | 247 | 11.3 | 8.2 |
+| Qwen3 4B Q4_K_M | 78 | 51 | 7.1 | 5.3 |
+| Phi-4-mini instruct Q4_K_M | 95 | 56 | 6.4 | 5.1 |
+
+llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts use AMX for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K; Q6_K (in Q4_K_M files: some value projections, half of the down projections) still goes through VNNI. Before the AMX and 16-row kernels, the same morning, Tubali read Qwen3 0.6B prompts at 104 tok/s and Phi-4-mini's at 69, and generated Qwen3 0.6B at 35. Gemma 4 E2B's prompts are the exception: llama.cpp reads them about twice as fast, and the reason is not found yet.
 
 ## Prompts
 
@@ -133,12 +148,13 @@ Real models from Hugging Face, against llama.cpp on the same text (the first par
 |---|---|---|---|---|---|
 | Gemma 3 1B instruct | 600 | 0.0062 | 96.3% | 0.0049 | 46.2 / 46.7 |
 | Phi-4-mini instruct | 400 | 0.0059 | 96.8% | 0.0065 | 29.1 / 29.0 |
-| Qwen3.5 0.8B (Q8_0, ggml-org) | 600 | 0.0009 | 98.3% | 0.0007 | 26.30 / 26.26 |
+| Qwen3.5 0.8B (Q8_0, ggml-org) | 600 | 0.0009 | 98.2% | 0.0007 | 26.29 / 26.26 |
+| Qwen3 0.6B (Q8_0, ggml-org) | 600 | 0.0016 | 97.8% | 0.0014 | 37.55 / 37.59 |
 | Gemma 4 E2B instruct (bartowski) | 400 | 0.026 | 92.5% | 0.027 | 160.7 / 156.3 (160.6 without flash attention) |
 
 All tokenize the text exactly as llama.cpp does. Gemma 4 does not scale its attention scores, so small rounding differences move its outputs more than other models': llama.cpp's own two attention paths differ by as much as Tubali differs from either. On the synthetic Gemma 4 models, with llama.cpp's GELU imitated (`TUBALI_GELU_F16=1`: llama.cpp looks GELU up in a table of f16 values, Tubali computes it in f32), the mixture-of-experts model in Q8_0 matches llama.cpp to 1e-7. The differences from llama.cpp are the size of llama.cpp's own differences between its two attention paths, which round through f16 in different places.
 
-Across CPUs: for K-quant and i-quant models the logits are bit-identical between the AVX-512 VNNI, AVX2-only (`TUBALI_NO_VNNI=1`) and ARM NEON paths (checked under qemu), including mixtures of experts with float routers and Qwen3.5's recurrent layers. Sliding-window rings give bit-identical logits to keeping every position, and a draft model gives the same greedy text as running without one.
+Across CPUs: the logits are bit-identical between the AMX, AVX-512 VNNI, AVX2-only (`TUBALI_NO_VNNI=1`), scalar (`TUBALI_NO_SIMD=1`) and ARM NEON paths (checked under qemu), for every format (Q8_0, Q4_0, MXFP4 and IQ4_NL too since 26 December), including mixtures of experts with float routers and Qwen3.5's recurrent layers, and packed and unpacked matrices give the same bits. Sliding-window rings give bit-identical logits to keeping every position, and a draft model gives the same greedy text as running without one.
 
 ## Reproducing
 
