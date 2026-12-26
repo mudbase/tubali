@@ -82,6 +82,8 @@ pub struct EngineSection {
     pub budget: Option<u64>,
     pub mode: Option<String>,
     pub kv_tokens: Option<usize>,
+    /// "f16" (default) or "q8": keys and values as 8-bit integers, about half the memory.
+    pub kv_type: Option<String>,
     pub max_batch: Option<usize>,
     pub io_threads: Option<usize>,
     pub demand_threads: Option<usize>,
@@ -123,6 +125,9 @@ impl EngineSection {
         };
         if let Some(v) = self.kv_tokens {
             o.kv_tokens = v;
+        }
+        if let Some(v) = &self.kv_type {
+            o.kv_type = v.parse()?;
         }
         if let Some(v) = self.max_batch {
             o.max_batch = v.max(1);

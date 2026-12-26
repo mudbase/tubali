@@ -4,7 +4,7 @@ use crate::attn::{self, AttnShape, QVec};
 use crate::config::{Config, Gating, QkNorm, RopeStyle};
 use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
 use crate::governor::{Governor, GovernorOptions};
-use crate::kv::KvCache;
+use crate::kv::{KvCache, KvType};
 use crate::predict::{Predictor, PredictorSummary};
 use crate::sampler::Sampler;
 use crate::weights::{self, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
@@ -32,6 +32,8 @@ pub struct EngineOptions {
     pub cache_slots: Option<usize>,
     /// Tokens of KV cache to reserve across all sequences.
     pub kv_tokens: usize,
+    /// How keys and values are stored (f16, or 8-bit for about half the memory).
+    pub kv_type: KvType,
     /// Largest number of tokens one forward call may take.
     pub max_batch: usize,
     pub io_threads: usize,
@@ -66,6 +68,7 @@ impl Default for EngineOptions {
             reserve: 1 << 30,
             cache_slots: None,
             kv_tokens: 4096,
+            kv_type: KvType::F16,
             max_batch: 256,
             io_threads: 8,
             demand_threads: 3,
@@ -425,7 +428,7 @@ impl Engine {
         let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
         let trunk = weights::trunk_bytes(&g);
         let experts = weights::expert_bytes(&g);
-        let kv_bytes = KvCache::bytes_for(&cfg, opts.kv_tokens);
+        let kv_bytes = KvCache::bytes_for(&cfg, opts.kv_tokens, opts.kv_type);
         let mut scratch = Scratch::bytes_estimate(&cfg, max_batch);
         // Tokenizer tables, code, thread stacks and allocator slack. Measured at about
         // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
@@ -716,13 +719,13 @@ impl Engine {
 
     /// Bytes a sequence of `max_tokens` reserves.
     pub fn kv_bytes_for(&self, max_tokens: usize) -> u64 {
-        KvCache::bytes_for(&self.cfg, max_tokens)
+        KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type)
     }
 
     /// Reserve KV memory for a sequence of up to `max_tokens` tokens.
     pub fn new_sequence(&self, max_tokens: usize) -> Result<Sequence> {
         let max_tokens = max_tokens.max(1);
-        let bytes = KvCache::bytes_for(&self.cfg, max_tokens);
+        let bytes = KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type);
         let mut cur = self.kv_used.load(Ordering::SeqCst);
         loop {
             if cur + bytes > self.kv_limit {
@@ -738,7 +741,7 @@ impl Engine {
             }
         }
         Ok(Sequence {
-            kv: KvCache::new(&self.cfg, max_tokens),
+            kv: KvCache::new(&self.cfg, max_tokens, self.opts.kv_type),
             pos: 0,
             tokens: Vec::new(),
             reserved: bytes,

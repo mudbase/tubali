@@ -152,6 +152,9 @@ struct EngineArgs {
     /// Tokens of KV cache to reserve.
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
+    /// How the KV cache stores keys and values: f16, or q8 (8-bit, about half the memory).
+    #[arg(long, default_value = "f16")]
+    kv_type: String,
     /// Most tokens per forward pass.
     #[arg(long, default_value_t = 256)]
     batch: usize,
@@ -231,6 +234,7 @@ impl EngineArgs {
             reserve: self.reserve,
             cache_slots: self.cache_slots,
             kv_tokens: self.ctx,
+            kv_type: self.kv_type.parse()?,
             max_batch: self.batch,
             io_threads: self.io_threads,
             demand_threads: self.demand_threads,

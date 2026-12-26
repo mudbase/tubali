@@ -21,6 +21,7 @@ pub use config::{Config, Pooling};
 pub use engine::{BatchItem, Engine, EngineOptions, EngineStats, GenerationStats, Logits, MemoryPlan, Sequence};
 pub use experts::{CacheStats, Policy};
 pub use governor::{Governor, GovernorOptions, GovernorStatus};
+pub use kv::KvType;
 pub use predict::PredictorSummary;
 pub use sampler::{Sampler, SamplingParams};
 pub use spec::SpecOptions;

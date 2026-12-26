@@ -15,7 +15,7 @@
 //! query gives bit-identical output alone (generation) or in a batch (a prompt, or a
 //! verification step), whatever else shares its tasks.
 
-use crate::kv::KvCache;
+use crate::kv::{KeyChunk, KvCache, ValueRows};
 use std::cell::RefCell;
 use tubali_core::pool::SyncPtr;
 
@@ -58,6 +58,8 @@ impl AttnShape {
 #[derive(Default)]
 struct Scratch {
     s: Vec<f32>,
+    /// One chunk of keys as f32 (8-bit caches).
+    k: Vec<f32>,
     v: Vec<f32>,
     m: Vec<f32>,
     l: Vec<f32>,
@@ -66,13 +68,14 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn fit(&mut self, n: usize, hdv: usize) {
+    fn fit(&mut self, n: usize, hd: usize, hdv: usize) {
         let grow = |v: &mut Vec<f32>, len: usize| {
             if v.len() < len {
                 v.resize(len, 0.0)
             }
         };
         grow(&mut self.s, n * KB);
+        grow(&mut self.k, KB * hd);
         grow(&mut self.v, KB * hdv);
         grow(&mut self.m, n);
         grow(&mut self.l, n);
@@ -164,6 +167,21 @@ trait Ops {
     /// `o = o * corr`, then `o += p[j] * v[j]` for `j` in `a..b`, in order.
     unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize);
     unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]);
+    /// `scores` with keys already in f32.
+    unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32);
+    /// 8-bit keys `[d][KB]` with scales `[d / block][KB]` to f32.
+    unsafe fn dq8_keys(src: &[i8], scales: &[f32], block: usize, dst: &mut [f32]) {
+        for (i, x) in dst.iter_mut().enumerate() {
+            let (d, j) = (i / KB, i % KB);
+            *x = src[i] as f32 * scales[(d / block) * KB + j];
+        }
+    }
+    /// 8-bit value rows `[pos][hdv]` with scales `[pos][hdv / block]` to f32.
+    unsafe fn dq8_rows(src: &[i8], scales: &[f32], block: usize, _hdv: usize, dst: &mut [f32]) {
+        for (i, x) in dst.iter_mut().enumerate() {
+            *x = src[i] as f32 * scales[i / block];
+        }
+    }
 }
 
 /// `h[i] = g[i] / (1 + exp(-g[i])) * u[i]`: SiLU of the gate times the up projection.
@@ -252,7 +270,7 @@ unsafe fn attend_core<S: Ops>(
 ) {
     let n = qv.len();
     let (hd, hdv) = (sh.hd, sh.hdv);
-    st.fit(n, hdv);
+    st.fit(n, hd, hdv);
     st.m[..n].fill(f32::NEG_INFINITY);
     st.l[..n].fill(0.0);
     st.o[..n * hdv].fill(0.0);
@@ -263,9 +281,17 @@ unsafe fn attend_core<S: Ops>(
     for c in first / KB..=max_pos / KB {
         let c0 = c * KB;
         let cnt = (max_pos + 1 - c0).min(KB);
-        let vals = kv.values(layer, kvh, c0 + cnt);
-        S::f16_to_f32(&vals[c0 * hdv..], &mut st.v[..cnt * hdv]);
-        S::scores(kv.key_chunk(layer, kvh, c).as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr());
+        match kv.values(layer, kvh, c0, c0 + cnt) {
+            ValueRows::F16(vals) => S::f16_to_f32(vals, &mut st.v[..cnt * hdv]),
+            ValueRows::Q8(vals, scales) => S::dq8_rows(vals, scales, kv.blocks().1, hdv, &mut st.v[..cnt * hdv]),
+        }
+        match kv.key_chunk(layer, kvh, c) {
+            KeyChunk::F16(kt) => S::scores(kt.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr()),
+            KeyChunk::Q8(kq, ks) => {
+                S::dq8_keys(kq, ks, kv.blocks().0, &mut st.k[..hd * KB]);
+                S::scores_f32(st.k.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr())
+            }
+        }
         for (i, v) in qv.iter().enumerate() {
             let lo = sh.start(v.pos).max(c0);
             let hi = (v.pos + 1).min(c0 + KB);
@@ -312,6 +338,17 @@ unsafe fn attend_core<S: Ops>(
 struct Scalar;
 
 impl Ops for Scalar {
+    unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+        for (g, &off) in offs.iter().enumerate() {
+            for j in 0..KB {
+                let mut acc = 0f32;
+                for d in 0..hd {
+                    acc = (*q.add(off + d)).mul_add(*kt.add(d * KB + j), acc);
+                }
+                *out.add(g * KB + j) = acc * scale;
+            }
+        }
+    }
     unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
         for (g, &off) in offs.iter().enumerate() {
             for j in 0..KB {
@@ -430,8 +467,8 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn scores512<const N: usize>(
-        kt: *const u16,
+    unsafe fn scores512<const N: usize, const F32: bool>(
+        kt: *const u8,
         hd: usize,
         q: *const f32,
         offs: &[usize],
@@ -441,7 +478,11 @@ mod x86 {
         let mut acc = [_mm512_setzero_ps(); N];
         let qs: [*const f32; N] = std::array::from_fn(|g| q.add(offs[g]));
         for d in 0..hd {
-            let k = _mm512_cvtph_ps(_mm256_loadu_si256(kt.add(d * KB) as *const __m256i));
+            let k = if F32 {
+                _mm512_loadu_ps((kt as *const f32).add(d * KB))
+            } else {
+                _mm512_cvtph_ps(_mm256_loadu_si256((kt as *const u16).add(d * KB) as *const __m256i))
+            };
             for g in 0..N {
                 acc[g] = _mm512_fmadd_ps(_mm512_set1_ps(*qs[g].add(d)), k, acc[g]);
             }
@@ -453,8 +494,8 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn scores256<const N: usize>(
-        kt: *const u16,
+    unsafe fn scores256<const N: usize, const F32: bool>(
+        kt: *const u8,
         hd: usize,
         q: *const f32,
         offs: &[usize],
@@ -465,8 +506,16 @@ mod x86 {
         let mut hi = [_mm256_setzero_ps(); N];
         let qs: [*const f32; N] = std::array::from_fn(|g| q.add(offs[g]));
         for d in 0..hd {
-            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(kt.add(d * KB) as *const __m128i));
-            let k1 = _mm256_cvtph_ps(_mm_loadu_si128(kt.add(d * KB + 8) as *const __m128i));
+            let (k0, k1) = if F32 {
+                let p = (kt as *const f32).add(d * KB);
+                (_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)))
+            } else {
+                let p = (kt as *const u16).add(d * KB);
+                (
+                    _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i)),
+                    _mm256_cvtph_ps(_mm_loadu_si128(p.add(8) as *const __m128i)),
+                )
+            };
             for g in 0..N {
                 let qd = _mm256_set1_ps(*qs[g].add(d));
                 lo[g] = _mm256_fmadd_ps(qd, k0, lo[g]);
@@ -480,24 +529,90 @@ mod x86 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn all512<const F32: bool>(
+        kt: *const u8,
+        hd: usize,
+        q: *const f32,
+        offs: &[usize],
+        scale: f32,
+        out: *mut f32,
+    ) {
+        let mut i = 0;
+        while i + 8 <= offs.len() {
+            scores512::<8, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 8;
+        }
+        if i + 4 <= offs.len() {
+            scores512::<4, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 4;
+        }
+        if i + 2 <= offs.len() {
+            scores512::<2, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 2;
+        }
+        if i < offs.len() {
+            scores512::<1, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn all256<const F32: bool>(
+        kt: *const u8,
+        hd: usize,
+        q: *const f32,
+        offs: &[usize],
+        scale: f32,
+        out: *mut f32,
+    ) {
+        let mut i = 0;
+        while i + 4 <= offs.len() {
+            scores256::<4, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 4;
+        }
+        if i + 2 <= offs.len() {
+            scores256::<2, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 2;
+        }
+        if i < offs.len() {
+            scores256::<1, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+        }
+    }
+
     impl Ops for Avx512 {
         #[inline(always)]
         unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all512::<false>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all512::<true>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn dq8_keys(src: &[i8], scales: &[f32], block: usize, dst: &mut [f32]) {
+            for d in 0..dst.len() / KB {
+                let k = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    src.as_ptr().add(d * KB) as *const __m128i
+                )));
+                let s = _mm512_loadu_ps(scales.as_ptr().add((d / block) * KB));
+                _mm512_storeu_ps(dst.as_mut_ptr().add(d * KB), _mm512_mul_ps(k, s));
+            }
+        }
+        #[inline(always)]
+        unsafe fn dq8_rows(src: &[i8], scales: &[f32], block: usize, _hdv: usize, dst: &mut [f32]) {
+            let n = dst.len();
+            if block % 16 != 0 {
+                for i in 0..n {
+                    dst[i] = src[i] as f32 * scales[i / block];
+                }
+                return;
+            }
             let mut i = 0;
-            while i + 8 <= offs.len() {
-                scores512::<8>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
-                i += 8;
-            }
-            if i + 4 <= offs.len() {
-                scores512::<4>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
-                i += 4;
-            }
-            if i + 2 <= offs.len() {
-                scores512::<2>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
-                i += 2;
-            }
-            if i < offs.len() {
-                scores512::<1>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            while i < n {
+                let v =
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i)));
+                _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_mul_ps(v, _mm512_set1_ps(scales[i / block])));
+                i += 16;
             }
         }
         #[inline(always)]
@@ -543,17 +658,38 @@ mod x86 {
     impl Ops for Avx2 {
         #[inline(always)]
         unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all256::<false>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all256::<true>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn dq8_keys(src: &[i8], scales: &[f32], block: usize, dst: &mut [f32]) {
+            for d in 0..dst.len() / KB {
+                for h in 0..2 {
+                    let p = src.as_ptr().add(d * KB + 8 * h) as *const i64;
+                    let k = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_set_epi64x(0, std::ptr::read_unaligned(p))));
+                    let s = _mm256_loadu_ps(scales.as_ptr().add((d / block) * KB + 8 * h));
+                    _mm256_storeu_ps(dst.as_mut_ptr().add(d * KB + 8 * h), _mm256_mul_ps(k, s));
+                }
+            }
+        }
+        #[inline(always)]
+        unsafe fn dq8_rows(src: &[i8], scales: &[f32], block: usize, _hdv: usize, dst: &mut [f32]) {
+            let n = dst.len();
+            if block % 8 != 0 {
+                for i in 0..n {
+                    dst[i] = src[i] as f32 * scales[i / block];
+                }
+                return;
+            }
             let mut i = 0;
-            while i + 4 <= offs.len() {
-                scores256::<4>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
-                i += 4;
-            }
-            if i + 2 <= offs.len() {
-                scores256::<2>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
-                i += 2;
-            }
-            if i < offs.len() {
-                scores256::<1>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            while i < n {
+                let p = src.as_ptr().add(i) as *const i64;
+                let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_set_epi64x(0, std::ptr::read_unaligned(p))));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(v, _mm256_set1_ps(scales[i / block])));
+                i += 8;
             }
         }
         #[inline(always)]
@@ -604,6 +740,7 @@ mod x86 {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::kv::KvType;
 
     fn cfg(hd: usize, nkv: usize) -> Config {
         let mut c = Config::default();
@@ -656,32 +793,52 @@ mod tests {
         assert_eq!(exp_s(0.0), 1.0);
     }
 
-    /// Fill a cache with random keys and values; return them as f32 (rounded through f16).
-    fn filled(c: &Config, n: usize, rng: &mut Rng) -> (KvCache, Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let mut kv = KvCache::new(c, n);
-        let (mut ks, mut vs) = (Vec::new(), Vec::new());
+    /// Fill a cache with random keys and values; return them as stored (as f32).
+    fn filled(c: &Config, n: usize, rng: &mut Rng, kind: KvType) -> (KvCache, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let mut kv = KvCache::new(c, n, kind);
         for p in 0..n {
             let k: Vec<f32> = (0..c.n_head_kv * c.head_dim).map(|_| rng.f() * 2.0).collect();
             let v: Vec<f32> = (0..c.n_head_kv * c.head_dim_v).map(|_| rng.f()).collect();
             kv.store(0, p, &k, &v);
-            let rt = |x: &Vec<f32>| -> Vec<f32> {
-                x.iter().map(|&f| tubali_core::f16::f16_to_f32(tubali_core::f16::f32_to_f16(f))).collect()
-            };
-            ks.push(rt(&k));
-            vs.push(rt(&v));
         }
+        let all = |f: &dyn Fn(usize, usize) -> Vec<f32>| -> Vec<Vec<f32>> {
+            (0..n).map(|p| (0..c.n_head_kv).flat_map(|h| f(h, p)).collect()).collect()
+        };
+        let ks = all(&|h, p| kv.key(0, h, p));
+        let vs = all(&|h, p| kv.value(0, h, p));
         (kv, ks, vs)
+    }
+
+    #[test]
+    fn eight_bit_cache_is_close_to_the_input() {
+        let mut rng = Rng(9);
+        for hd in [64usize, 80] {
+            let c = cfg(hd, 2);
+            let mut kv = KvCache::new(&c, 20, KvType::Q8);
+            let k: Vec<f32> = (0..2 * hd).map(|_| rng.f() * 3.0).collect();
+            let v: Vec<f32> = (0..2 * hd).map(|_| rng.f()).collect();
+            kv.store(0, 17, &k, &v);
+            for h in 0..2 {
+                let (kk, vv) = (kv.key(0, h, 17), kv.value(0, h, 17));
+                for d in 0..hd {
+                    assert!((kk[d] - k[h * hd + d]).abs() <= 3.0 / 127.0, "key {d}");
+                    assert!((vv[d] - v[h * hd + d]).abs() <= 1.0 / 127.0, "value {d}");
+                }
+            }
+        }
     }
 
     #[test]
     fn matches_reference_and_is_batch_invariant() {
         let mut rng = Rng(5);
-        for &(hd, window, sink) in
-            &[(64usize, 0usize, None), (80, 0, Some(0.7f32)), (128, 37, None), (64, 16, Some(-2.0))]
-        {
+        for (kind, &(hd, window, sink)) in [KvType::F16, KvType::Q8].into_iter().flat_map(|k| {
+            [(64usize, 0usize, None), (80, 0, Some(0.7f32)), (128, 37, None), (64, 16, Some(-2.0))]
+                .iter()
+                .map(move |x| (k, x))
+        }) {
             let c = cfg(hd, 2);
             let n = 70;
-            let (kv, ks, vs) = filled(&c, n, &mut rng);
+            let (kv, ks, vs) = filled(&c, n, &mut rng, kind);
             let sh = AttnShape { hd, hdv: hd, scale: 1.0 / (hd as f32).sqrt(), window };
             let sinks = [sink.unwrap_or(0.0); 4];
             let sinks = sink.map(|_| &sinks[..]);
@@ -715,7 +872,11 @@ mod tests {
                 for d in 0..hd {
                     let r: f64 = e.iter().enumerate().map(|(j, w)| w * vs[lo + j][hd + d] as f64).sum::<f64>() / sum;
                     let got = out[v.out + d] as f64;
-                    assert!((got - r).abs() < 2e-5, "hd {hd} window {window} pos {} d {d}: {got} vs {r}", v.pos);
+                    assert!(
+                        (got - r).abs() < 2e-5,
+                        "{kind:?} hd {hd} window {window} pos {} d {d}: {got} vs {r}",
+                        v.pos
+                    );
                 }
                 // the same query alone gives the same bits
                 let mut one = vec![0f32; hd];
