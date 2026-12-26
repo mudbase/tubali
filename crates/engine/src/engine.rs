@@ -1,9 +1,10 @@
 //! Loading, memory planning and the forward pass.
 
+use crate::attn::{self, AttnShape, QVec};
 use crate::config::{Config, Gating, QkNorm, RopeStyle};
 use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
 use crate::governor::{Governor, GovernorOptions};
-use crate::kv::{axpy_f16, dot_f16, KvCache};
+use crate::kv::KvCache;
 use crate::predict::{Predictor, PredictorSummary};
 use crate::sampler::Sampler;
 use crate::weights::{self, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
@@ -386,10 +387,6 @@ fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 #[inline]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
 /// Indices of the `k` largest values, largest first (ties: lower index first).
 fn top_k(v: &[f32], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
@@ -833,6 +830,37 @@ impl Engine {
             pr.begin();
         }
 
+        // Attention work: per sequence and KV head, blocks of rows with their GQA heads.
+        let group = nh / nkv;
+        let mut atasks: Vec<(usize, usize, Vec<QVec>)> = Vec::new();
+        {
+            const ROWS: usize = 8;
+            let mut r0 = 0;
+            for (i, it) in items.iter().enumerate() {
+                let len = it.tokens.len();
+                for kvh in 0..nkv {
+                    let mut b = 0;
+                    while b < len {
+                        let e = (b + ROWS).min(len);
+                        let mut qv = Vec::with_capacity((e - b) * group);
+                        for r in r0 + b..r0 + e {
+                            for h in kvh * group..(kvh + 1) * group {
+                                qv.push(QVec {
+                                    q: r * nq + h * hd,
+                                    out: r * natt + h * hdv,
+                                    pos: rows[r].pos,
+                                    head: h,
+                                });
+                            }
+                        }
+                        atasks.push((i, kvh, qv));
+                        b = e;
+                    }
+                }
+                r0 += len;
+            }
+        }
+
         lap!(0);
 
         for l in 0..cfg.n_layer {
@@ -886,38 +914,11 @@ impl Engine {
                 let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
                 let q = &s.q;
                 let att = SyncPtr::new(s.att.as_mut_ptr());
-                let group = nh / nkv;
-                let scale = cfg.attn_scale;
-                let rows = &rows;
-                pool.run(t * nh, &|task| {
-                    let r = task / nh;
-                    let h = task % nh;
-                    let row = &rows[r];
-                    let kv = kvs[row.item];
-                    let n = row.pos + 1;
-                    let kvh = h / group;
-                    let qh = &q[r * nq + h * hd..r * nq + (h + 1) * hd];
-                    let keys = kv.keys(l, kvh, n);
-                    let vals = kv.values(l, kvh, n);
-                    let mut sc = vec![0f32; n];
-                    let mut mx = f32::NEG_INFINITY;
-                    for (p, scp) in sc.iter_mut().enumerate() {
-                        let v = dot_f16(qh, &keys[p * hd..(p + 1) * hd]) * scale;
-                        *scp = v;
-                        mx = mx.max(v);
-                    }
-                    let mut sum = 0f32;
-                    for v in sc.iter_mut() {
-                        *v = (*v - mx).exp();
-                        sum += *v;
-                    }
-                    // SAFETY: each (row, head) owns this slice of the output.
-                    let out = unsafe { std::slice::from_raw_parts_mut(att.add(r * natt + h * hdv), hdv) };
-                    out.fill(0.0);
-                    let inv = 1.0 / sum;
-                    for (p, &v) in sc.iter().enumerate() {
-                        axpy_f16(out, v * inv, &vals[p * hdv..(p + 1) * hdv]);
-                    }
+                let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: 0 };
+                let atasks = &atasks;
+                pool.run(atasks.len(), &|ti| {
+                    let (it, kvh, qv) = &atasks[ti];
+                    attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, None);
                 });
             }
             lap!(3);
@@ -934,9 +935,7 @@ impl Engine {
                 Ffn::Dense { gate, up, down } => {
                     let ff = gate.rows();
                     project_many(pool, &s.xn, t, d, &mut s.a, &mut [(gate, &mut s.g[..], ff), (up, &mut s.u[..], ff)])?;
-                    for i in 0..t * ff {
-                        s.g[i] = silu(s.g[i]) * s.u[i];
-                    }
+                    crate::attn::silu_mul_inplace(&mut s.g[..t * ff], &s.u[..t * ff]);
                     project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
                     lap!(13);
                 }
@@ -1186,9 +1185,7 @@ impl Engine {
                             &mut s.a,
                             &mut [(&sh.gate, &mut s.g[..], ff), (&sh.up, &mut s.u[..], ff)],
                         )?;
-                        for i in 0..t * ff {
-                            s.g[i] = silu(s.g[i]) * s.u[i];
-                        }
+                        crate::attn::silu_mul_inplace(&mut s.g[..t * ff], &s.u[..t * ff]);
                         let mut so = vec![0f32; t * d];
                         project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
                         for r in 0..t {
@@ -1429,14 +1426,14 @@ impl MoeCtx<'_> {
         self.pool.run_ranges(assigned.len(), self.threads.min(assigned.len()), &|a, b| {
             let mut h = vec![0f32; ff];
             for &slot in &assigned[a..b] {
-                for i in 0..ff {
-                    // SAFETY: each assignment slot is handled by one task.
-                    unsafe {
-                        let g = *self.eg.add(slot * ff + i);
-                        let u = *self.eu.add(slot * ff + i);
-                        h[i] = silu(g) * u;
-                    }
-                }
+                // SAFETY: each assignment slot is handled by one task; rows hold ff values.
+                let (g, u) = unsafe {
+                    (
+                        std::slice::from_raw_parts(self.eg.add(slot * ff), ff),
+                        std::slice::from_raw_parts(self.eu.add(slot * ff), ff),
+                    )
+                };
+                crate::attn::silu_mul(g, u, &mut h);
                 // SAFETY: the row belongs to this task.
                 let o = unsafe { std::slice::from_raw_parts_mut(self.act_h.row_mut_ptr(slot).0, hb) };
                 quant::quantize_into(kd, &h, o);

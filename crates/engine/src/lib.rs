@@ -6,6 +6,7 @@
 //! [`experts::ExpertCache`] when they do not. [`Engine::forward`] runs a batch of
 //! tokens from any number of sequences.
 
+pub mod attn;
 pub mod config;
 pub mod engine;
 pub mod experts;

@@ -316,8 +316,19 @@ pub unsafe fn dot_q3_k(n: usize, w: *const u8, a: *const u8) -> f32 {
     sumf
 }
 
+/// The float step of the K-quants with mins (Q4_K, Q5_K), once per 256-value block: the
+/// block's exact integer sums `s1` (scaled weights times activations) and `s2` (mins times
+/// activation sums) are rounded to f32 once each and scaled by the weight's d and dmin,
+/// and the result goes into the accumulator by the activation's scale in one fused step.
+/// Every K-quant kernel, scalar or SIMD, takes exactly these steps (see `kq.rs`).
+#[inline(always)]
+pub(crate) fn k_step(acc: f32, s1: i32, s2: i32, dw: f32, dminw: f32, da: f32) -> f32 {
+    let r = (-dminw).mul_add(s2 as f32, s1 as f32 * dw);
+    r.mul_add(da, acc)
+}
+
 pub unsafe fn dot_q4_k(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let mut sumf = 0f32;
+    let mut acc = 0f32;
     for i in 0..n / 256 {
         let x = w.add(i * 144);
         let y = a.add(i * 292);
@@ -340,14 +351,13 @@ pub unsafe fn dot_q4_k(n: usize, w: *const u8, a: *const u8) -> f32 {
             }
             isum += sm[2 * j] as i32 * lo + sm[2 * j + 1] as i32 * hi;
         }
-        let yd = rdf32(y);
-        sumf += f16_to_f32(rd16(x)) * yd * isum as f32 - f16_to_f32(rd16(x.add(2))) * yd * sumi as f32;
+        acc = k_step(acc, isum, sumi, f16_to_f32(rd16(x)), f16_to_f32(rd16(x.add(2))), rdf32(y));
     }
-    sumf
+    acc
 }
 
 pub unsafe fn dot_q5_k(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let mut sumf = 0f32;
+    let mut acc = 0f32;
     for i in 0..n / 256 {
         let x = w.add(i * 176);
         let y = a.add(i * 292);
@@ -378,14 +388,13 @@ pub unsafe fn dot_q5_k(n: usize, w: *const u8, a: *const u8) -> f32 {
             m1 <<= 2;
             m2 <<= 2;
         }
-        let yd = rdf32(y);
-        sumf += f16_to_f32(rd16(x)) * yd * isum as f32 - f16_to_f32(rd16(x.add(2))) * yd * sumi as f32;
+        acc = k_step(acc, isum, sumi, f16_to_f32(rd16(x)), f16_to_f32(rd16(x.add(2))), rdf32(y));
     }
-    sumf
+    acc
 }
 
 pub unsafe fn dot_q6_k(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let mut sumf = 0f32;
+    let mut acc = 0f32;
     let mut aux8 = [0i8; 256];
     for i in 0..n / 256 {
         let x = w.add(i * 210);
@@ -415,9 +424,9 @@ pub unsafe fn dot_q6_k(n: usize, w: *const u8, a: *const u8) -> f32 {
             }
             isum += *sc.add(j) as i32 * s;
         }
-        sumf += f16_to_f32(rd16(x.add(208))) * rdf32(y) * isum as f32;
+        acc = (isum as f32 * f16_to_f32(rd16(x.add(208)))).mul_add(rdf32(y), acc);
     }
-    sumf
+    acc
 }
 
 // ---------------------------------------------------------------- dequantization

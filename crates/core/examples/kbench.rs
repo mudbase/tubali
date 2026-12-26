@@ -3,9 +3,14 @@ use std::time::Instant;
 use tubali_core::ggml::GgmlType;
 use tubali_core::quant::{self, act_kind, Act, QMat};
 
+fn rb_bytes(w: &[u8], rows: usize) -> usize {
+    w.len() / rows
+}
+
 fn main() {
     let n: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1024);
-    let (rows, toks, reps) = (512usize, 64usize, 20usize);
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (rows, toks, reps) = (env("KB_ROWS", 512), env("KB_TOKS", 64), env("KB_REPS", 20));
     let mut seed = 1u64;
     let mut rnd = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -41,6 +46,22 @@ fn main() {
         }
         let calls = (reps * rows * toks) as f64;
         let ns = t0.elapsed().as_secs_f64() / calls * 1e9;
+        // the same single-row kernel over 16x16 blocks of (rows, activations), as ggml does
+        let t2 = Instant::now();
+        for _ in 0..reps {
+            for rb in (0..rows).step_by(16) {
+                for tb in (0..toks).step_by(16) {
+                    for r in rb..(rb + 16).min(rows) {
+                        let wr = &w[r * rb.max(0) * 0 + r * rb_bytes(&w, rows)..];
+                        let _ = wr;
+                        for t in tb..(tb + 16).min(toks) {
+                            acc += unsafe { dot(n, w.as_ptr().add(r * (w.len() / rows)), act.row_ptr(t)) };
+                        }
+                    }
+                }
+            }
+        }
+        let nsb = t2.elapsed().as_secs_f64() / calls * 1e9;
         // the same work through gemm, with 1 and 2 threads
         let mut g = Vec::new();
         for th in [1usize, 2] {
@@ -53,7 +74,7 @@ fn main() {
             g.push(t1.elapsed().as_secs_f64() / calls * 1e9);
         }
         println!(
-            "tubali n={n} {:>5} dot {ns:6.1} ns/call   gemm 1 thread {:6.1} ns/dot, 2 threads {:6.1} ns/dot ({:.2}x)  [{acc:.3e}]",
+            "tubali n={n} {:>5} dot {ns:6.1} ns/call (16x16 blocks {nsb:5.1})   gemm 1 thread {:6.1} ns/dot, 2 threads {:6.1} ns/dot ({:.2}x)  [{acc:.3e}]",
             ty.name(), g[0], g[1], g[0] / g[1]
         );
     }

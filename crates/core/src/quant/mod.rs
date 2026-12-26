@@ -9,6 +9,8 @@ pub mod scalar;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+pub mod kq;
+#[cfg(target_arch = "x86_64")]
 mod tiled;
 
 use crate::aligned::AlignedBuf;
@@ -63,9 +65,9 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             BF16 => Some(avx2::dot_bf16),
             Q4_0 => Some(avx2::dot_q4_0),
             Q8_0 => Some(avx2::dot_q8_0),
-            Q4_K => Some(avx2::dot_q4_k),
-            Q5_K => Some(avx2::dot_q5_k),
-            Q6_K => Some(avx2::dot_q6_k),
+            Q4_K => Some(kq::dot_q4_k),
+            Q5_K => Some(kq::dot_q5_k),
+            Q6_K => Some(kq::dot_q6_k),
             _ => None,
         };
         if let Some(f) = f {
@@ -344,21 +346,14 @@ pub fn gemm_rows(
     let base = w.data.as_ptr();
     // Batches: unpack each weight block once for all activations (same results bit for bit).
     #[cfg(target_arch = "x86_64")]
-    if a1 >= a0 + TILED_MIN && crate::simd_x86() && !scalar_forced() {
-        assert!(r1 <= w.rows && a1 <= act.rows);
-        let nb = w.cols / 256;
-        // SAFETY: features checked; rows and activations are in range; callers give each
-        // task its own (row, activation) outputs.
-        unsafe {
-            let wide = crate::simd_x86_512();
-            let (ap, st) = (act.row_ptr(0), act.stride);
-            match (w.ty, wide) {
-                (GgmlType::Q4_K, true) => return tiled::gemm_q4_k_512(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
-                (GgmlType::Q4_K, false) => return tiled::gemm_q4_k(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
-                (GgmlType::Q6_K, true) => return tiled::gemm_q6_k_512(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
-                (GgmlType::Q6_K, false) => return tiled::gemm_q6_k(base, rb, nb, ap, st, a0, a1, out, ldo, r0, r1),
-                _ => {}
-            }
+    if a1 >= a0 + TILED_MIN && !scalar_forced() {
+        if let Some(f) = tiled_fn(w.ty) {
+            assert!(r1 <= w.rows && a1 <= act.rows);
+            let nb = w.cols / w.ty.block_size();
+            // SAFETY: tiled_fn checked the CPU features; rows and activations are in range;
+            // callers give each task its own (row, activation) outputs.
+            unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
+            return;
         }
     }
     const TT: usize = 8;
@@ -379,6 +374,30 @@ pub fn gemm_rows(
         }
         t0 = t1;
     }
+}
+
+/// The fastest batch kernel for `ty` on this CPU, if there is one.
+#[cfg(target_arch = "x86_64")]
+pub fn tiled_fn(ty: GgmlType) -> Option<tiled::GemmFn> {
+    use GgmlType::*;
+    if !crate::simd_x86() {
+        return None;
+    }
+    let vnni = crate::simd_x86_vnni();
+    let f: tiled::GemmFn = match ty {
+        Q4_K if vnni => kq::gemm_q4_k_vnni,
+        Q4_K => kq::gemm_q4_k,
+        Q5_K if vnni => kq::gemm_q5_k_vnni,
+        Q5_K => kq::gemm_q5_k,
+        Q6_K if vnni => kq::gemm_q6_k_vnni,
+        Q6_K => kq::gemm_q6_k,
+        Q8_0 if vnni => tiled::gemm_q8_0_vnni,
+        Q8_0 => tiled::gemm_q8_0,
+        Q4_0 if vnni => tiled::gemm_q4_0_vnni,
+        Q4_0 => tiled::gemm_q4_0,
+        _ => return None,
+    };
+    Some(f)
 }
 
 /// Bytes of weights requested ahead of the row being computed.
@@ -475,8 +494,7 @@ mod tests {
         let nb = n / ty.block_size();
         let ts = ty.type_size();
         let mut v: Vec<u8> = (0..nb * ts).map(|_| rng.next() as u8).collect();
-        let mut put =
-            |v: &mut Vec<u8>, off: usize, x: f32| v[off..off + 2].copy_from_slice(&f32_to_f16(x).to_le_bytes());
+        let put = |v: &mut Vec<u8>, off: usize, x: f32| v[off..off + 2].copy_from_slice(&f32_to_f16(x).to_le_bytes());
         for b in 0..nb {
             let o = b * ts;
             let s1 = 0.01 + 0.05 * rng.f().abs();
@@ -589,78 +607,164 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// Every K-quant kernel computes the scalar definition bit for bit (see `kq.rs`), and
+    /// the Q8_0/Q4_0 batch kernels match their single-row kernels.
     #[test]
-    fn tiled_kernels_match_single_row_kernels_exactly() {
+    fn batch_kernels_match_single_row_kernels_exactly() {
         let mut rng = Rng(11);
-        for &ty in &[GgmlType::Q4_K, GgmlType::Q6_K] {
-            for &(rows, cols, toks) in &[(37usize, 512usize, 70usize), (9, 1024, 3), (16, 256, 5)] {
+        let kq_shapes: &[(usize, usize, usize)] =
+            &[(37, 512, 70), (9, 1024, 3), (16, 256, 5), (70, 768, 17), (8, 256, 16)];
+        // Q8_0/Q4_0 blocks are 32 wide: 544 and 96 columns give odd block counts
+        let q0: &[(usize, usize, usize)] = &[(37, 512, 70), (9, 544, 3), (16, 96, 5), (5, 1024, 66)];
+        for &ty in &[GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q4_0] {
+            let kquant = ty.block_size() == 256;
+            let shapes = if kquant { kq_shapes } else { q0 };
+            for &(rows, cols, toks) in shapes {
                 let data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
                 let w = QMat::new(ty, rows, cols, &data).unwrap();
                 let x: Vec<f32> = (0..toks * cols).map(|_| rng.f() * 2.0).collect();
                 let mut act = Act::new();
                 act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
-                let mut out = vec![0f32; toks * rows];
+                let rb = w.row_bytes();
+                // the reference: the scalar kernel for K-quants, the fast single-row kernel otherwise
+                let refdot = if kquant { scalar_dot_fn(ty).unwrap() } else { dot_fn(ty).unwrap() };
+                let expect: Vec<f32> = (0..toks * rows)
+                    .map(|i| unsafe { refdot(cols, data.as_ptr().add((i % rows) * rb), act.row_ptr(i / rows)) })
+                    .collect();
+                let check = |name: &str, got: &[f32]| {
+                    for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            e.to_bits(),
+                            "{ty:?} {name}: row {} token {} ({g} vs {e})",
+                            i % rows,
+                            i / rows
+                        );
+                    }
+                };
+                // the single-row kernel the engine picks
                 let dot = dot_fn(ty).unwrap();
-                gemm_rows(&w, &act, 0, toks, SyncPtr::new(out.as_mut_ptr()), rows, 0, rows, dot);
-                let mut outs = vec![out];
+                let single: Vec<f32> = (0..toks * rows)
+                    .map(|i| unsafe { dot(cols, data.as_ptr().add((i % rows) * rb), act.row_ptr(i / rows)) })
+                    .collect();
+                check("dot_fn", &single);
+                // the batch path the engine picks, from several activation offsets
+                for a0 in [0, 1.min(toks - 1)] {
+                    let mut out = expect.clone();
+                    out[a0 * rows..].fill(f32::NAN);
+                    gemm_rows(&w, &act, a0, toks, SyncPtr::new(out.as_mut_ptr()), rows, 0, rows, dot);
+                    check("gemm_rows", &out);
+                }
                 #[cfg(target_arch = "x86_64")]
                 if crate::simd_x86() {
-                    let (b, rb, nb, o) = (data.as_ptr(), w.row_bytes(), cols / 256, &mut outs);
-                    let mut run = |f: unsafe fn(
-                        *const u8,
-                        usize,
-                        usize,
-                        *const u8,
-                        usize,
-                        usize,
-                        usize,
-                        SyncPtr<f32>,
-                        usize,
-                        usize,
-                        usize,
-                    )| {
-                        let mut v = vec![0f32; toks * rows];
-                        unsafe {
-                            f(
-                                b,
-                                rb,
-                                nb,
-                                act.row_ptr(0),
-                                act.stride,
-                                1,
-                                toks,
-                                SyncPtr::new(v.as_mut_ptr()),
-                                rows,
-                                0,
-                                rows,
-                            )
-                        };
-                        // row 0 of activations was skipped on purpose: fill it from the first result
-                        v[..rows].copy_from_slice(&o[0][..rows]);
-                        o.push(v);
+                    let nb = cols / ty.block_size();
+                    let vnni = crate::simd_x86_vnni();
+                    let variants: Vec<(&str, tiled::GemmFn, bool)> = match ty {
+                        GgmlType::Q4_K => vec![("avx2", kq::gemm_q4_k, true), ("vnni", kq::gemm_q4_k_vnni, vnni)],
+                        GgmlType::Q5_K => vec![("avx2", kq::gemm_q5_k, true), ("vnni", kq::gemm_q5_k_vnni, vnni)],
+                        GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
+                        GgmlType::Q8_0 => vec![("avx2", tiled::gemm_q8_0, true), ("vnni", tiled::gemm_q8_0_vnni, vnni)],
+                        _ => vec![("avx2", tiled::gemm_q4_0, true), ("vnni", tiled::gemm_q4_0_vnni, vnni)],
                     };
-                    match ty {
-                        GgmlType::Q4_K => {
-                            run(tiled::gemm_q4_k);
-                            if crate::simd_x86_512() {
-                                run(tiled::gemm_q4_k_512);
-                            }
+                    for (name, f, on) in variants {
+                        if !on {
+                            continue;
                         }
-                        _ => {
-                            run(tiled::gemm_q6_k);
-                            if crate::simd_x86_512() {
-                                run(tiled::gemm_q6_k_512);
+                        // all rows, and a slice of rows and activations
+                        for (r0, r1, a0) in [(0, rows, 0), (rows / 3, rows - rows / 4, toks / 5)] {
+                            let mut out = expect.clone();
+                            for t in a0..toks {
+                                out[t * rows + r0..t * rows + r1].fill(f32::NAN);
                             }
+                            unsafe {
+                                f(
+                                    data.as_ptr(),
+                                    rb,
+                                    nb,
+                                    act.row_ptr(0),
+                                    act.stride,
+                                    a0,
+                                    toks,
+                                    SyncPtr::new(out.as_mut_ptr()),
+                                    rows,
+                                    r0,
+                                    r1,
+                                )
+                            };
+                            check(name, &out);
                         }
+                    }
+                    if kquant {
+                        let avx2dot: DotFn = match ty {
+                            GgmlType::Q4_K => kq::dot_q4_k,
+                            GgmlType::Q5_K => kq::dot_q5_k,
+                            _ => kq::dot_q6_k,
+                        };
+                        let got: Vec<f32> = (0..toks * rows)
+                            .map(|i| unsafe {
+                                avx2dot(cols, data.as_ptr().add((i % rows) * rb), act.row_ptr(i / rows))
+                            })
+                            .collect();
+                        check("avx2 dot", &got);
                     }
                 }
-                for out in &outs {
-                    for t in 0..toks {
-                        for r in 0..rows {
-                            let e = unsafe { dot(cols, data.as_ptr().add(r * w.row_bytes()), act.row_ptr(t)) };
-                            assert_eq!(out[t * rows + r].to_bits(), e.to_bits(), "{ty:?} row {r} token {t}");
+            }
+        }
+    }
+
+    /// Activations at the edges of their range and weights at the edges of theirs: the
+    /// exactness argument of the VNNI Q4_K kernel rests on these bounds.
+    #[test]
+    fn kquant_kernels_agree_at_extremes() {
+        let mut rng = Rng(5);
+        for &ty in &[GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
+            let (rows, cols, toks) = (24, 512, 33);
+            let mut data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
+            let ts = ty.type_size();
+            for (bi, blk) in data.chunks_mut(ts).enumerate() {
+                match (ty, bi % 3) {
+                    // every weight and scale at its maximum
+                    (GgmlType::Q4_K | GgmlType::Q5_K, 0) => blk[4..].fill(0xff),
+                    (GgmlType::Q6_K, 0) => {
+                        blk[..192].fill(0xff);
+                        blk[192..208].fill(0x80);
+                    }
+                    (GgmlType::Q6_K, 1) => {
+                        blk[..192].fill(0);
+                        blk[192..208].fill(0x7f);
+                    }
+                    _ => {}
+                }
+            }
+            let w = QMat::new(ty, rows, cols, &data).unwrap();
+            // whole blocks of +max, -max, and alternating signs
+            let x: Vec<f32> = (0..toks * cols)
+                .map(|i| match (i / 256) % 4 {
+                    0 => 1.0,
+                    1 => -1.0,
+                    2 => {
+                        if i % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
                         }
                     }
+                    _ => rng.f(),
+                })
+                .collect();
+            let mut act = Act::new();
+            act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
+            let rb = w.row_bytes();
+            let refdot = scalar_dot_fn(ty).unwrap();
+            let mut out = vec![0f32; toks * rows];
+            let dot = dot_fn(ty).unwrap();
+            gemm_rows(&w, &act, 0, toks, SyncPtr::new(out.as_mut_ptr()), rows, 0, rows, dot);
+            for t in 0..toks {
+                for r in 0..rows {
+                    let e = unsafe { refdot(cols, data.as_ptr().add(r * rb), act.row_ptr(t)) };
+                    let f = unsafe { dot(cols, data.as_ptr().add(r * rb), act.row_ptr(t)) };
+                    assert_eq!(out[t * rows + r].to_bits(), e.to_bits(), "{ty:?} batch row {r} token {t}");
+                    assert_eq!(f.to_bits(), e.to_bits(), "{ty:?} single row {r} token {t}");
                 }
             }
         }

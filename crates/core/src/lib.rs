@@ -51,6 +51,8 @@ pub struct CpuFeatures {
     pub f16c: bool,
     /// AVX-512 F + BW (TUBALI_NO_AVX512=1 turns it off).
     pub avx512bw: bool,
+    /// AVX-512 VNNI + VL on top of the above (TUBALI_NO_VNNI=1 turns it off).
+    pub vnni: bool,
 }
 
 pub fn cpu_features() -> CpuFeatures {
@@ -61,19 +63,25 @@ pub fn cpu_features() -> CpuFeatures {
         {
             let disabled = std::env::var("TUBALI_NO_SIMD").map(|v| v == "1").unwrap_or(false);
             let no512 = std::env::var("TUBALI_NO_AVX512").map(|v| v == "1").unwrap_or(false);
+            let novnni = std::env::var("TUBALI_NO_VNNI").map(|v| v == "1").unwrap_or(false);
+            let avx512bw = !disabled
+                && !no512
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw");
             CpuFeatures {
                 avx2: !disabled && std::arch::is_x86_feature_detected!("avx2"),
                 fma: !disabled && std::arch::is_x86_feature_detected!("fma"),
                 f16c: !disabled && std::arch::is_x86_feature_detected!("f16c"),
-                avx512bw: !disabled
-                    && !no512
-                    && std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512bw"),
+                avx512bw,
+                vnni: avx512bw
+                    && !novnni
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx512vnni"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            CpuFeatures { avx2: false, fma: false, f16c: false, avx512bw: false }
+            CpuFeatures { avx2: false, fma: false, f16c: false, avx512bw: false, vnni: false }
         }
     })
 }
@@ -87,4 +95,9 @@ pub fn simd_x86() -> bool {
 /// True when the AVX-512 versions of the batch kernels can run as well.
 pub fn simd_x86_512() -> bool {
     simd_x86() && cpu_features().avx512bw
+}
+
+/// True when the AVX-512 VNNI batch kernels can run (integer dot products in one instruction).
+pub fn simd_x86_vnni() -> bool {
+    simd_x86_512() && cpu_features().vnni
 }

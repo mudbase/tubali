@@ -58,6 +58,42 @@ pub struct Config {
     pub logit_scale: f32,
 }
 
+impl Default for Config {
+    /// A small Llama-shaped model (for tests).
+    fn default() -> Config {
+        Config {
+            arch: "llama".into(),
+            name: String::new(),
+            n_vocab: 32,
+            n_embd: 64,
+            n_layer: 1,
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: 64,
+            head_dim_v: 64,
+            n_ff: 128,
+            ctx_train: 2048,
+            rms_eps: 1e-5,
+            rope_base: 10000.0,
+            rope_dim: 64,
+            rope_style: RopeStyle::Interleaved,
+            rope_freq_scale: 1.0,
+            qk_norm: QkNorm::None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_exp: 0,
+            n_ff_shexp: 0,
+            norm_topk: false,
+            expert_weights_scale: 1.0,
+            gating: Gating::Softmax,
+            embed_scale: 0.0,
+            residual_scale: 0.0,
+            attn_scale: 0.125,
+            logit_scale: 0.0,
+        }
+    }
+}
+
 const SUPPORTED: &[&str] = &[
     "llama",
     "mistral",

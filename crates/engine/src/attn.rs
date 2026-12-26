@@ -1,0 +1,730 @@
+//! Attention over the KV cache.
+//!
+//! Each query walks its keys in chunks of `KB` positions with a running softmax (the
+//! FlashAttention recurrence): per chunk, the scores of all KB positions come from `head
+//! dim` multiply-adds of a broadcast query value against one row of the chunk's transposed
+//! keys, then the running maximum, sum and output are rescaled and the chunk's values added.
+//! Nothing of size `positions` is ever stored, and queries that share a KV head (the
+//! heads of a GQA group, and the rows of one sequence in a prompt) share each chunk's
+//! loads and conversions.
+//!
+//! Batch invariance: every number a query computes depends only on that query and its
+//! keys. Chunk boundaries are fixed positions (multiples of KB), each score lane is its
+//! own chain of multiply-adds over the head dimension, the softmax sums run over the
+//! query's own positions in order, and the exp is the same function everywhere. So a
+//! query gives bit-identical output alone (generation) or in a batch (a prompt, or a
+//! verification step), whatever else shares its tasks.
+
+use crate::kv::KvCache;
+use std::cell::RefCell;
+use tubali_core::pool::SyncPtr;
+
+/// Positions per chunk (one 512-bit vector of f32 scores).
+pub const KB: usize = 16;
+
+/// One query vector: a (row, head) pair of the batch.
+#[derive(Clone, Copy, Debug)]
+pub struct QVec {
+    /// Offset of its `hd` query values in the query buffer.
+    pub q: usize,
+    /// Offset of its `hdv` outputs in the output buffer.
+    pub out: usize,
+    /// Its position: it sees keys `start(pos)..=pos`.
+    pub pos: usize,
+    /// Its query head (for per-head sinks).
+    pub head: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AttnShape {
+    pub hd: usize,
+    pub hdv: usize,
+    pub scale: f32,
+    /// Sliding window: a query at `pos` sees only the last `window` positions (0: all).
+    pub window: usize,
+}
+
+impl AttnShape {
+    #[inline]
+    pub fn start(&self, pos: usize) -> usize {
+        if self.window > 0 {
+            (pos + 1).saturating_sub(self.window)
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    s: Vec<f32>,
+    v: Vec<f32>,
+    m: Vec<f32>,
+    l: Vec<f32>,
+    o: Vec<f32>,
+    offs: Vec<usize>,
+}
+
+impl Scratch {
+    fn fit(&mut self, n: usize, hdv: usize) {
+        let grow = |v: &mut Vec<f32>, len: usize| {
+            if v.len() < len {
+                v.resize(len, 0.0)
+            }
+        };
+        grow(&mut self.s, n * KB);
+        grow(&mut self.v, KB * hdv);
+        grow(&mut self.m, n);
+        grow(&mut self.l, n);
+        grow(&mut self.o, n * hdv);
+        self.offs.clear();
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+/// Attend the query vectors `qv` (all of one sequence and one KV head `kvh`) over `kv`,
+/// writing `hdv` outputs each into `out`. `sinks` holds an extra logit per query head
+/// that joins each softmax's denominator (gpt-oss).
+#[allow(clippy::too_many_arguments)]
+pub fn attend(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q: &[f32],
+    out: SyncPtr<f32>,
+    qv: &[QVec],
+    sh: &AttnShape,
+    sinks: Option<&[f32]>,
+) {
+    if qv.is_empty() {
+        return;
+    }
+    SCRATCH.with(|st| {
+        let st = &mut *st.borrow_mut();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if tubali_core::simd_x86_512() {
+                // SAFETY: features checked; offsets are in range of q and out (callers).
+                unsafe { attend_512(kv, layer, kvh, q, out, qv, sh, sinks, st) };
+                return;
+            }
+            if tubali_core::simd_x86() {
+                unsafe { attend_avx2(kv, layer, kvh, q, out, qv, sh, sinks, st) };
+                return;
+            }
+        }
+        unsafe { attend_core::<Scalar>(kv, layer, kvh, q, out, qv, sh, sinks, st) };
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_512(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q: &[f32],
+    out: SyncPtr<f32>,
+    qv: &[QVec],
+    sh: &AttnShape,
+    sinks: Option<&[f32]>,
+    st: &mut Scratch,
+) {
+    attend_core::<x86::Avx512>(kv, layer, kvh, q, out, qv, sh, sinks, st)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_avx2(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q: &[f32],
+    out: SyncPtr<f32>,
+    qv: &[QVec],
+    sh: &AttnShape,
+    sinks: Option<&[f32]>,
+    st: &mut Scratch,
+) {
+    attend_core::<x86::Avx2>(kv, layer, kvh, q, out, qv, sh, sinks, st)
+}
+
+/// The vector operations attention needs, per instruction set. Every implementation
+/// computes the same values lane by lane (fused multiply-adds in the same order).
+trait Ops {
+    /// `out[g*KB + j] = scale * sum_d q_g[d] * kt[d*KB + j]` for each query `g`.
+    unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32);
+    /// `p[j] = exp(s[j] - m)`.
+    unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]);
+    /// `o = o * corr`, then `o += p[j] * v[j]` for `j` in `a..b`, in order.
+    unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize);
+    unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]);
+}
+
+/// `h[i] = g[i] / (1 + exp(-g[i])) * u[i]`: SiLU of the gate times the up projection.
+/// Uses [`exp_s`] and its vector versions, so every CPU gets the same bits.
+pub fn silu_mul(g: &[f32], u: &[f32], h: &mut [f32]) {
+    let n = h.len().min(g.len()).min(u.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if tubali_core::simd_x86_512() {
+            // SAFETY: features checked; the kernel stays within n.
+            i = unsafe { x86::silu_mul_512(g.as_ptr(), u.as_ptr(), h.as_mut_ptr(), n) };
+        } else if tubali_core::simd_x86() {
+            i = unsafe { x86::silu_mul_avx2(g.as_ptr(), u.as_ptr(), h.as_mut_ptr(), n) };
+        }
+    }
+    for j in i..n {
+        h[j] = silu_s(g[j]) * u[j];
+    }
+}
+
+/// [`silu_mul`] writing over the gate values.
+pub fn silu_mul_inplace(g: &mut [f32], u: &[f32]) {
+    let n = g.len().min(u.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let p = g.as_mut_ptr();
+        // SAFETY: features checked; each vector is read before it is overwritten.
+        if tubali_core::simd_x86_512() {
+            i = unsafe { x86::silu_mul_512(p, u.as_ptr(), p, n) };
+        } else if tubali_core::simd_x86() {
+            i = unsafe { x86::silu_mul_avx2(p, u.as_ptr(), p, n) };
+        }
+    }
+    for j in i..n {
+        g[j] = silu_s(g[j]) * u[j];
+    }
+}
+
+/// SiLU of one value: `x / (1 + exp(-x))`.
+#[inline(always)]
+pub fn silu_s(x: f32) -> f32 {
+    x / (1.0 + exp_s(-x))
+}
+
+/// `exp(x)`: Cephes' expf with fused multiply-adds; 0 below -87. Every vector version
+/// below does exactly these operations lane by lane.
+#[inline(always)]
+pub fn exp_s(x: f32) -> f32 {
+    if x < EXP_MIN {
+        return 0.0;
+    }
+    let x = x.min(EXP_MAX);
+    let fx = (x * LOG2E).round_ties_even();
+    let r = (-fx).mul_add(C1, x);
+    let r = (-fx).mul_add(C2, r);
+    let z = r * r;
+    let mut y = P[0];
+    for &c in &P[1..] {
+        y = y.mul_add(r, c);
+    }
+    let y = y.mul_add(z, r) + 1.0;
+    y * f32::from_bits(((fx as i32 + 127) as u32) << 23)
+}
+
+const EXP_MIN: f32 = -87.0;
+const EXP_MAX: f32 = 88.0;
+const LOG2E: f32 = std::f32::consts::LOG2_E;
+const C1: f32 = 0.693_359_4;
+const C2: f32 = -2.121_944_4e-4;
+const P: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1];
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_core<S: Ops>(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q: &[f32],
+    out: SyncPtr<f32>,
+    qv: &[QVec],
+    sh: &AttnShape,
+    sinks: Option<&[f32]>,
+    st: &mut Scratch,
+) {
+    let n = qv.len();
+    let (hd, hdv) = (sh.hd, sh.hdv);
+    st.fit(n, hdv);
+    st.m[..n].fill(f32::NEG_INFINITY);
+    st.l[..n].fill(0.0);
+    st.o[..n * hdv].fill(0.0);
+    st.offs.extend(qv.iter().map(|v| v.q));
+    let max_pos = qv.iter().map(|v| v.pos).max().unwrap_or(0);
+    let first = qv.iter().map(|v| sh.start(v.pos)).min().unwrap_or(0);
+    let mut p = [0f32; KB];
+    for c in first / KB..=max_pos / KB {
+        let c0 = c * KB;
+        let cnt = (max_pos + 1 - c0).min(KB);
+        let vals = kv.values(layer, kvh, c0 + cnt);
+        S::f16_to_f32(&vals[c0 * hdv..], &mut st.v[..cnt * hdv]);
+        S::scores(kv.key_chunk(layer, kvh, c).as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr());
+        for (i, v) in qv.iter().enumerate() {
+            let lo = sh.start(v.pos).max(c0);
+            let hi = (v.pos + 1).min(c0 + KB);
+            if lo >= hi {
+                continue;
+            }
+            let (a, b) = (lo - c0, hi - c0);
+            let s = &st.s[i * KB..(i + 1) * KB];
+            let mut mc = f32::NEG_INFINITY;
+            for &x in &s[a..b] {
+                mc = mc.max(x);
+            }
+            let m_old = st.m[i];
+            let m_new = m_old.max(mc);
+            let corr = if m_old == f32::NEG_INFINITY { 0.0 } else { exp_s(m_old - m_new) };
+            S::exp_shift(s.as_ptr(), m_new, &mut p);
+            let mut l = st.l[i] * corr;
+            for &pj in &p[a..b] {
+                l += pj;
+            }
+            st.l[i] = l;
+            S::update(&mut st.o[i * hdv..(i + 1) * hdv], corr, &p, &st.v, hdv, a, b);
+            st.m[i] = m_new;
+        }
+    }
+    for (i, v) in qv.iter().enumerate() {
+        let o = &mut st.o[i * hdv..(i + 1) * hdv];
+        let mut l = st.l[i];
+        if let Some(sk) = sinks {
+            let (m, s) = (st.m[i], sk[v.head]);
+            let m2 = m.max(s);
+            let c = exp_s(m - m2);
+            l = l * c + exp_s(s - m2);
+            o.iter_mut().for_each(|x| *x *= c);
+        }
+        let inv = 1.0 / l;
+        let dst = out.add(v.out);
+        for (d, &x) in o.iter().enumerate() {
+            *dst.add(d) = x * inv;
+        }
+    }
+}
+
+struct Scalar;
+
+impl Ops for Scalar {
+    unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+        for (g, &off) in offs.iter().enumerate() {
+            for j in 0..KB {
+                let mut acc = 0f32;
+                for d in 0..hd {
+                    let k = tubali_core::f16::f16_to_f32(*kt.add(d * KB + j));
+                    acc = (*q.add(off + d)).mul_add(k, acc);
+                }
+                *out.add(g * KB + j) = acc * scale;
+            }
+        }
+    }
+    unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]) {
+        for (j, pj) in p.iter_mut().enumerate() {
+            *pj = exp_s(*s.add(j) - m);
+        }
+    }
+    unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize) {
+        for (d, x) in o.iter_mut().enumerate() {
+            let mut acc = *x * corr;
+            for j in a..b {
+                acc = p[j].mul_add(v[j * hdv + d], acc);
+            }
+            *x = acc;
+        }
+    }
+    unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = tubali_core::f16::f16_to_f32(*s);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{Ops, C1, C2, EXP_MAX, EXP_MIN, KB, LOG2E, P};
+    use std::arch::x86_64::*;
+
+    pub struct Avx512;
+    pub struct Avx2;
+
+    #[inline(always)]
+    unsafe fn exp512(x: __m512) -> __m512 {
+        let small = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, _mm512_set1_ps(EXP_MIN));
+        let x = _mm512_min_ps(x, _mm512_set1_ps(EXP_MAX));
+        let fx = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_mul_ps(
+            x,
+            _mm512_set1_ps(LOG2E),
+        ));
+        let r = _mm512_fnmadd_ps(fx, _mm512_set1_ps(C1), x);
+        let r = _mm512_fnmadd_ps(fx, _mm512_set1_ps(C2), r);
+        let z = _mm512_mul_ps(r, r);
+        let mut y = _mm512_set1_ps(P[0]);
+        for &c in &P[1..] {
+            y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(c));
+        }
+        let y = _mm512_add_ps(_mm512_fmadd_ps(y, z, r), _mm512_set1_ps(1.0));
+        let pow = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
+            _mm512_cvtps_epi32(fx),
+            _mm512_set1_epi32(127),
+        )));
+        _mm512_maskz_mov_ps(!small, _mm512_mul_ps(y, pow))
+    }
+
+    #[inline(always)]
+    unsafe fn exp256(x: __m256) -> __m256 {
+        let small = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(EXP_MIN));
+        let x = _mm256_min_ps(x, _mm256_set1_ps(EXP_MAX));
+        let fx = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+            x,
+            _mm256_set1_ps(LOG2E),
+        ));
+        let r = _mm256_fnmadd_ps(fx, _mm256_set1_ps(C1), x);
+        let r = _mm256_fnmadd_ps(fx, _mm256_set1_ps(C2), r);
+        let z = _mm256_mul_ps(r, r);
+        let mut y = _mm256_set1_ps(P[0]);
+        for &c in &P[1..] {
+            y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(c));
+        }
+        let y = _mm256_add_ps(_mm256_fmadd_ps(y, z, r), _mm256_set1_ps(1.0));
+        let pow = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+            _mm256_cvtps_epi32(fx),
+            _mm256_set1_epi32(127),
+        )));
+        _mm256_andnot_ps(small, _mm256_mul_ps(y, pow))
+    }
+
+    /// SiLU(g) * u for the first multiple of 16 values; returns how many were done.
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    pub unsafe fn silu_mul_512(g: *const f32, u: *const f32, h: *mut f32, n: usize) -> usize {
+        let (one, sign) = (_mm512_set1_ps(1.0), _mm512_set1_ps(-0.0));
+        let mut i = 0;
+        while i + 16 <= n {
+            let x = _mm512_loadu_ps(g.add(i));
+            let e = exp512(_mm512_xor_ps(x, sign));
+            let s = _mm512_div_ps(x, _mm512_add_ps(one, e));
+            _mm512_storeu_ps(h.add(i), _mm512_mul_ps(s, _mm512_loadu_ps(u.add(i))));
+            i += 16;
+        }
+        i
+    }
+
+    /// SiLU(g) * u for the first multiple of 8 values; returns how many were done.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_mul_avx2(g: *const f32, u: *const f32, h: *mut f32, n: usize) -> usize {
+        let (one, sign) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-0.0));
+        let mut i = 0;
+        while i + 8 <= n {
+            let x = _mm256_loadu_ps(g.add(i));
+            let e = exp256(_mm256_xor_ps(x, sign));
+            let s = _mm256_div_ps(x, _mm256_add_ps(one, e));
+            _mm256_storeu_ps(h.add(i), _mm256_mul_ps(s, _mm256_loadu_ps(u.add(i))));
+            i += 8;
+        }
+        i
+    }
+
+    #[inline(always)]
+    unsafe fn scores512<const N: usize>(
+        kt: *const u16,
+        hd: usize,
+        q: *const f32,
+        offs: &[usize],
+        scale: f32,
+        out: *mut f32,
+    ) {
+        let mut acc = [_mm512_setzero_ps(); N];
+        let qs: [*const f32; N] = std::array::from_fn(|g| q.add(offs[g]));
+        for d in 0..hd {
+            let k = _mm512_cvtph_ps(_mm256_loadu_si256(kt.add(d * KB) as *const __m256i));
+            for g in 0..N {
+                acc[g] = _mm512_fmadd_ps(_mm512_set1_ps(*qs[g].add(d)), k, acc[g]);
+            }
+        }
+        let sc = _mm512_set1_ps(scale);
+        for g in 0..N {
+            _mm512_storeu_ps(out.add(g * KB), _mm512_mul_ps(acc[g], sc));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scores256<const N: usize>(
+        kt: *const u16,
+        hd: usize,
+        q: *const f32,
+        offs: &[usize],
+        scale: f32,
+        out: *mut f32,
+    ) {
+        let mut lo = [_mm256_setzero_ps(); N];
+        let mut hi = [_mm256_setzero_ps(); N];
+        let qs: [*const f32; N] = std::array::from_fn(|g| q.add(offs[g]));
+        for d in 0..hd {
+            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(kt.add(d * KB) as *const __m128i));
+            let k1 = _mm256_cvtph_ps(_mm_loadu_si128(kt.add(d * KB + 8) as *const __m128i));
+            for g in 0..N {
+                let qd = _mm256_set1_ps(*qs[g].add(d));
+                lo[g] = _mm256_fmadd_ps(qd, k0, lo[g]);
+                hi[g] = _mm256_fmadd_ps(qd, k1, hi[g]);
+            }
+        }
+        let sc = _mm256_set1_ps(scale);
+        for g in 0..N {
+            _mm256_storeu_ps(out.add(g * KB), _mm256_mul_ps(lo[g], sc));
+            _mm256_storeu_ps(out.add(g * KB + 8), _mm256_mul_ps(hi[g], sc));
+        }
+    }
+
+    impl Ops for Avx512 {
+        #[inline(always)]
+        unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            let mut i = 0;
+            while i + 8 <= offs.len() {
+                scores512::<8>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+                i += 8;
+            }
+            if i + 4 <= offs.len() {
+                scores512::<4>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+                i += 4;
+            }
+            if i + 2 <= offs.len() {
+                scores512::<2>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+                i += 2;
+            }
+            if i < offs.len() {
+                scores512::<1>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            }
+        }
+        #[inline(always)]
+        unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]) {
+            let x = _mm512_sub_ps(_mm512_loadu_ps(s), _mm512_set1_ps(m));
+            _mm512_storeu_ps(p.as_mut_ptr(), exp512(x));
+        }
+        #[inline(always)]
+        unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize) {
+            let c = _mm512_set1_ps(corr);
+            let mut d = 0;
+            while d + 16 <= hdv {
+                let mut acc = _mm512_mul_ps(_mm512_loadu_ps(o.as_ptr().add(d)), c);
+                for j in a..b {
+                    acc = _mm512_fmadd_ps(_mm512_set1_ps(p[j]), _mm512_loadu_ps(v.as_ptr().add(j * hdv + d)), acc);
+                }
+                _mm512_storeu_ps(o.as_mut_ptr().add(d), acc);
+                d += 16;
+            }
+            for d in d..hdv {
+                let mut acc = o[d] * corr;
+                for j in a..b {
+                    acc = p[j].mul_add(v[j * hdv + d], acc);
+                }
+                o[d] = acc;
+            }
+        }
+        #[inline(always)]
+        unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+            let n = dst.len();
+            let mut i = 0;
+            while i + 16 <= n {
+                let h = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_cvtph_ps(h));
+                i += 16;
+            }
+            for i in i..n {
+                dst[i] = tubali_core::f16::f16_to_f32(src[i]);
+            }
+        }
+    }
+
+    impl Ops for Avx2 {
+        #[inline(always)]
+        unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            let mut i = 0;
+            while i + 4 <= offs.len() {
+                scores256::<4>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+                i += 4;
+            }
+            if i + 2 <= offs.len() {
+                scores256::<2>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+                i += 2;
+            }
+            if i < offs.len() {
+                scores256::<1>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            }
+        }
+        #[inline(always)]
+        unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]) {
+            let mv = _mm256_set1_ps(m);
+            for h in 0..2 {
+                let x = _mm256_sub_ps(_mm256_loadu_ps(s.add(8 * h)), mv);
+                _mm256_storeu_ps(p.as_mut_ptr().add(8 * h), exp256(x));
+            }
+        }
+        #[inline(always)]
+        unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize) {
+            let c = _mm256_set1_ps(corr);
+            let mut d = 0;
+            while d + 8 <= hdv {
+                let mut acc = _mm256_mul_ps(_mm256_loadu_ps(o.as_ptr().add(d)), c);
+                for j in a..b {
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(p[j]), _mm256_loadu_ps(v.as_ptr().add(j * hdv + d)), acc);
+                }
+                _mm256_storeu_ps(o.as_mut_ptr().add(d), acc);
+                d += 8;
+            }
+            for d in d..hdv {
+                let mut acc = o[d] * corr;
+                for j in a..b {
+                    acc = p[j].mul_add(v[j * hdv + d], acc);
+                }
+                o[d] = acc;
+            }
+        }
+        #[inline(always)]
+        unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+            let n = dst.len();
+            let mut i = 0;
+            while i + 8 <= n {
+                let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
+                i += 8;
+            }
+            for i in i..n {
+                dst[i] = tubali_core::f16::f16_to_f32(src[i]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn cfg(hd: usize, nkv: usize) -> Config {
+        let mut c = Config::default();
+        c.n_layer = 1;
+        c.n_head_kv = nkv;
+        c.head_dim = hd;
+        c.head_dim_v = hd;
+        c
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        }
+    }
+
+    #[test]
+    fn silu_mul_is_the_same_everywhere() {
+        let g: Vec<f32> =
+            (0..1000).map(|i| (i as f32 - 500.0) * 0.21).chain([f32::NAN, 90.0, -90.0, 0.0, -0.0]).collect();
+        let u: Vec<f32> = (0..g.len()).map(|i| 1.0 + i as f32 * 0.001).collect();
+        let mut h = vec![0f32; g.len()];
+        silu_mul(&g, &u, &mut h);
+        for i in 0..g.len() {
+            let e = silu_s(g[i]) * u[i];
+            assert!(h[i].to_bits() == e.to_bits() || (h[i].is_nan() && e.is_nan()), "{} -> {} vs {}", g[i], h[i], e);
+            let r = g[i] as f64 / (1.0 + (-(g[i] as f64)).exp()) * u[i] as f64;
+            if r.is_finite() {
+                assert!((h[i] as f64 - r).abs() <= 1e-6 * r.abs().max(1e-30), "{} -> {} vs {}", g[i], h[i], r);
+            }
+        }
+    }
+
+    #[test]
+    fn exp_is_accurate() {
+        let mut worst = 0f64;
+        let mut x = -87.0f32;
+        while x < 20.0 {
+            let e = exp_s(x) as f64;
+            let r = (x as f64).exp();
+            worst = worst.max(((e - r) / r).abs());
+            x += 0.0137;
+        }
+        assert!(worst < 3e-7, "worst relative error {worst}");
+        assert_eq!(exp_s(-100.0), 0.0);
+        assert_eq!(exp_s(0.0), 1.0);
+    }
+
+    /// Fill a cache with random keys and values; return them as f32 (rounded through f16).
+    fn filled(c: &Config, n: usize, rng: &mut Rng) -> (KvCache, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let mut kv = KvCache::new(c, n);
+        let (mut ks, mut vs) = (Vec::new(), Vec::new());
+        for p in 0..n {
+            let k: Vec<f32> = (0..c.n_head_kv * c.head_dim).map(|_| rng.f() * 2.0).collect();
+            let v: Vec<f32> = (0..c.n_head_kv * c.head_dim_v).map(|_| rng.f()).collect();
+            kv.store(0, p, &k, &v);
+            let rt = |x: &Vec<f32>| -> Vec<f32> {
+                x.iter().map(|&f| tubali_core::f16::f16_to_f32(tubali_core::f16::f32_to_f16(f))).collect()
+            };
+            ks.push(rt(&k));
+            vs.push(rt(&v));
+        }
+        (kv, ks, vs)
+    }
+
+    #[test]
+    fn matches_reference_and_is_batch_invariant() {
+        let mut rng = Rng(5);
+        for &(hd, window, sink) in
+            &[(64usize, 0usize, None), (80, 0, Some(0.7f32)), (128, 37, None), (64, 16, Some(-2.0))]
+        {
+            let c = cfg(hd, 2);
+            let n = 70;
+            let (kv, ks, vs) = filled(&c, n, &mut rng);
+            let sh = AttnShape { hd, hdv: hd, scale: 1.0 / (hd as f32).sqrt(), window };
+            let sinks = [sink.unwrap_or(0.0); 4];
+            let sinks = sink.map(|_| &sinks[..]);
+            // 12 rows at positions 0..70, two heads each on KV head 1
+            let positions: Vec<usize> = (0..12).map(|i| (i * 13 + 3) % n).collect();
+            let q: Vec<f32> = (0..positions.len() * 2 * hd).map(|_| rng.f()).collect();
+            let qv: Vec<QVec> = (0..positions.len() * 2)
+                .map(|i| QVec { q: i * hd, out: i * hd, pos: positions[i / 2], head: i % 2 })
+                .collect();
+            let mut out = vec![0f32; qv.len() * hd];
+            attend(&kv, 0, 1, &q, SyncPtr::new(out.as_mut_ptr()), &qv, &sh, sinks);
+            for (i, v) in qv.iter().enumerate() {
+                // reference in f64
+                let qs = &q[v.q..v.q + hd];
+                let lo = sh.start(v.pos);
+                let sc: Vec<f64> = (lo..=v.pos)
+                    .map(|p| {
+                        let k = &ks[p][hd..2 * hd];
+                        qs.iter().zip(k).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * sh.scale as f64
+                    })
+                    .collect();
+                let mut mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                if let Some(s) = sink {
+                    mx = mx.max(s as f64);
+                }
+                let e: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let mut sum: f64 = e.iter().sum();
+                if let Some(s) = sink {
+                    sum += (s as f64 - mx).exp();
+                }
+                for d in 0..hd {
+                    let r: f64 = e.iter().enumerate().map(|(j, w)| w * vs[lo + j][hd + d] as f64).sum::<f64>() / sum;
+                    let got = out[v.out + d] as f64;
+                    assert!((got - r).abs() < 2e-5, "hd {hd} window {window} pos {} d {d}: {got} vs {r}", v.pos);
+                }
+                // the same query alone gives the same bits
+                let mut one = vec![0f32; hd];
+                let solo = [QVec { q: v.q, out: 0, pos: v.pos, head: v.head }];
+                attend(&kv, 0, 1, &q, SyncPtr::new(one.as_mut_ptr()), &solo, &sh, sinks);
+                for d in 0..hd {
+                    assert_eq!(one[d].to_bits(), out[v.out + d].to_bits(), "batch invariance, query {i} d {d}");
+                }
+            }
+        }
+    }
+}
