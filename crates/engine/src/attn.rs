@@ -204,6 +204,7 @@ trait Ops {
 /// Uses [`exp_s`] and its vector versions, so every CPU gets the same bits.
 pub fn silu_mul(g: &[f32], u: &[f32], h: &mut [f32]) {
     let n = h.len().min(g.len()).min(u.len());
+    #[cfg_attr(target_arch = "aarch64", allow(unused_assignments))]
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
     {
@@ -227,6 +228,7 @@ pub fn silu_mul(g: &[f32], u: &[f32], h: &mut [f32]) {
 /// [`silu_mul`] writing over the gate values.
 pub fn silu_mul_inplace(g: &mut [f32], u: &[f32]) {
     let n = g.len().min(u.len());
+    #[cfg_attr(target_arch = "aarch64", allow(unused_assignments))]
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
     {
@@ -302,6 +304,7 @@ fn glu_ptr(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) {
         }
         return;
     }
+    #[cfg_attr(target_arch = "aarch64", allow(unused_assignments))]
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
     {

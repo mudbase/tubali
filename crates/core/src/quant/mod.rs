@@ -11,6 +11,7 @@ pub mod scalar;
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub mod fgemm;
+#[cfg(target_arch = "x86_64")]
 pub mod kamx;
 #[cfg(target_arch = "x86_64")]
 pub mod kq;
