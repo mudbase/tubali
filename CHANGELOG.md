@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (26 December 2026)
 
 Models and formats
 - Qwen3.5, Qwen3.6 and Qwen3.8 (llama.cpp's `qwen35` and `qwen35moe`): Gated DeltaNet layers (a short convolution, then the gated delta rule with a recurrent state per request) with a full gated-attention layer every fourth, partial interleaved M-RoPE, mixtures of experts with a gated shared expert, fused or separate projections, and the multi-token prediction layer skipped. Matches llama.cpp on synthetic models (F32 to 2e-6, Q8_0 to 1e-7) and on the real Qwen3.5-0.8B (mean KL divergence 0.0009 over 600 tokens, llama.cpp against itself 0.0007; perplexity 26.30 against 26.26). Streaming the experts of the mixtures gives bit-identical results

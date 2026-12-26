@@ -69,7 +69,7 @@ curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-$(u
 ./tubali/tubali --help
 ```
 
-Or build it with a recent stable Rust: `cargo build --release`. (The ARM64 binary comes with the release after v0.1.0; until then, build it from source on ARM.)
+Releases have Linux binaries for x86-64 and ARM64. Or build it with a recent stable Rust: `cargo build --release`.
 
 ## Quick start
 
