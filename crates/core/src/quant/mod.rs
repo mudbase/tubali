@@ -4,6 +4,7 @@
 //! matrix input into the matching format ([`ActKind`]), then every weight row is
 //! dotted with every activation row by a type-specific kernel.
 
+mod iq_tables;
 pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
@@ -33,8 +34,10 @@ pub fn act_kind(ty: GgmlType) -> Result<ActKind> {
     Ok(match ty {
         F32 | F16 | BF16 => ActKind::F32,
         Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | IQ4_NL | MXFP4 => ActKind::Q8,
-        Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_XS => ActKind::Q8K,
-        t => return Err(Error::Unsupported(format!("weights of type {t} (supported: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)"))),
+        Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_XS | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S | IQ1_M => {
+            ActKind::Q8K
+        }
+        t => return Err(Error::Unsupported(format!("weights of type {t} (supported: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4)"))),
     })
 }
 
@@ -71,6 +74,11 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             IQ4_NL => Some(avx2::dot_iq4_nl),
             MXFP4 => Some(avx2::dot_mxfp4),
             IQ4_XS => Some(avx2::dot_iq4_xs),
+            IQ2_XXS => Some(avx2::dot_iq2_xxs),
+            IQ2_XS => Some(avx2::dot_iq2_xs),
+            IQ2_S => Some(avx2::dot_iq2_s),
+            IQ3_XXS => Some(avx2::dot_iq3_xxs),
+            IQ3_S => Some(avx2::dot_iq3_s),
             _ => None,
         };
         if let Some(f) = f {
@@ -100,6 +108,13 @@ pub fn scalar_dot_fn(ty: GgmlType) -> Result<DotFn> {
         IQ4_NL => scalar::dot_iq4_nl,
         MXFP4 => scalar::dot_mxfp4,
         IQ4_XS => scalar::dot_iq4_xs,
+        IQ2_XXS => scalar::dot_iq2_xxs,
+        IQ2_XS => scalar::dot_iq2_xs,
+        IQ2_S => scalar::dot_iq2_s,
+        IQ3_XXS => scalar::dot_iq3_xxs,
+        IQ3_S => scalar::dot_iq3_s,
+        IQ1_S => scalar::dot_iq1_s,
+        IQ1_M => scalar::dot_iq1_m,
         t => return Err(Error::Unsupported(format!("weights of type {t}"))),
     })
 }
@@ -145,6 +160,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             IQ4_NL => scalar::dequant_iq4_nl(p, dst),
             MXFP4 => scalar::dequant_mxfp4(p, dst),
             IQ4_XS => scalar::dequant_iq4_xs(p, dst),
+            IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S | IQ1_M => scalar::dequant_iq(ty, p, dst),
             t => return Err(Error::Unsupported(format!("dequantizing {t}"))),
         }
     }
@@ -535,6 +551,16 @@ mod tests {
                 IQ4_XS => put(&mut v, o, s1 * 0.01),
                 // exponents around 2^-6
                 MXFP4 => v[o] = 118 + (rng.next() % 6) as u8,
+                IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S => put(&mut v, o, s1 * 0.01),
+                IQ1_M => {
+                    // the scale's 16 bits sit in the top nibbles of the four 16-bit scale words
+                    let h = f32_to_f16(s1 * 0.01);
+                    for k in 0..4 {
+                        let at = o + 48 + 2 * k;
+                        let w = u16::from_le_bytes([v[at], v[at + 1]]) & 0x0fff | (((h >> (4 * k)) & 0xf) << 12);
+                        v[at..at + 2].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -590,6 +616,13 @@ mod tests {
         GgmlType::IQ4_NL,
         GgmlType::IQ4_XS,
         GgmlType::MXFP4,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ3_S,
+        GgmlType::IQ1_S,
+        GgmlType::IQ1_M,
     ];
 
     #[test]
@@ -645,6 +678,13 @@ mod tests {
             GgmlType::IQ4_NL,
             GgmlType::MXFP4,
             GgmlType::IQ4_XS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
         ] {
             let kquant = ty.block_size() == 256;
             let shapes = if kquant { kq_shapes } else { q0 };
@@ -735,6 +775,13 @@ mod tests {
                             GgmlType::Q4_K => kq::dot_q4_k,
                             GgmlType::Q5_K => kq::dot_q5_k,
                             GgmlType::IQ4_XS => avx2::dot_iq4_xs,
+                            GgmlType::IQ2_XXS => avx2::dot_iq2_xxs,
+                            GgmlType::IQ2_XS => avx2::dot_iq2_xs,
+                            GgmlType::IQ2_S => avx2::dot_iq2_s,
+                            GgmlType::IQ3_XXS => avx2::dot_iq3_xxs,
+                            GgmlType::IQ3_S => avx2::dot_iq3_s,
+                            GgmlType::IQ1_S => scalar::dot_iq1_s,
+                            GgmlType::IQ1_M => scalar::dot_iq1_m,
                             _ => kq::dot_q6_k,
                         };
                         let got: Vec<f32> = (0..toks * rows)

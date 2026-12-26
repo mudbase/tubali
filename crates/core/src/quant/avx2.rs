@@ -3,7 +3,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use super::scalar::{k4_scales_mins, rd16, rdf32};
+use super::scalar::{k4_scales_mins, rd16, rd32, rdf32};
 use crate::f16::f16_to_f32;
 use std::arch::x86_64::*;
 
@@ -353,3 +353,136 @@ pub unsafe fn dot_iq4_xs(n: usize, w: *const u8, a: *const u8) -> f32 {
     }
     acc
 }
+
+// ---------------------------------------------------------------- i-quants
+//
+// Each group of 8 weights is a grid entry (8 unsigned magnitudes) and 8 sign bits. The
+// magnitudes multiply the activations with the signs applied to the activations
+// (`maddubs(|w|, sign(a, s))`), then each sub-block's scale; each block's sum is an exact
+// integer, finished like the scalar kernel, so the two agree bit for bit.
+
+use super::iq_tables::*;
+use crate::GgmlType;
+
+/// For each sign byte, 8 bytes of +1 or -1.
+static SIGN_BYTES: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+
+fn sign_bytes() -> &'static [u64; 256] {
+    SIGN_BYTES.get_or_init(|| {
+        let mut t = [0u64; 256];
+        for (b, e) in t.iter_mut().enumerate() {
+            for j in 0..8 {
+                let v: u8 = if b & (1 << j) != 0 { 0xff } else { 0x01 };
+                *e |= (v as u64) << (8 * j);
+            }
+        }
+        t
+    })
+}
+
+#[inline(always)]
+unsafe fn set4(a: u64, b: u64, c: u64, d: u64) -> __m256i {
+    _mm256_set_epi64x(d as i64, c as i64, b as i64, a as i64)
+}
+
+/// One sub-block of 32: magnitudes, ±1 signs, and the scales of its two halves.
+#[inline(always)]
+unsafe fn iq_sub(ty: GgmlType, x: *const u8, ib: usize, sb: &[u64; 256]) -> (__m256i, __m256i, i16, i16) {
+    match ty {
+        GgmlType::IQ2_XXS => {
+            let qs = x.add(2 + 8 * ib);
+            let (a0, a1) = (rd32(qs), rd32(qs.add(4)));
+            let g = |k: u32| IQ2XXS_GRID[((a0 >> (8 * k)) & 0xff) as usize];
+            let s = |k: u32| sb[KSIGNS_IQ2XS[((a1 >> (7 * k)) & 127) as usize] as usize];
+            let ls = (2 * (a1 >> 28) + 1) as i16;
+            (set4(g(0), g(1), g(2), g(3)), set4(s(0), s(1), s(2), s(3)), ls, ls)
+        }
+        GgmlType::IQ2_XS => {
+            let qs = x.add(2 + 8 * ib);
+            let q = |k: usize| rd16(qs.add(2 * k));
+            let g = |k: usize| IQ2XS_GRID[(q(k) & 511) as usize];
+            let s = |k: usize| sb[KSIGNS_IQ2XS[(q(k) >> 9) as usize] as usize];
+            let sc = *x.add(66 + ib);
+            (
+                set4(g(0), g(1), g(2), g(3)),
+                set4(s(0), s(1), s(2), s(3)),
+                (2 * (sc & 0xf) + 1) as i16,
+                (2 * (sc >> 4) + 1) as i16,
+            )
+        }
+        GgmlType::IQ2_S => {
+            let (qs, signs) = (x.add(2 + 4 * ib), x.add(34 + 4 * ib));
+            let h = *x.add(66 + ib) as usize;
+            let g = |l: usize| IQ2S_GRID[*qs.add(l) as usize | ((h << (8 - 2 * l)) & 0x300)];
+            let s = |l: usize| sb[*signs.add(l) as usize];
+            let sc = *x.add(74 + ib);
+            (
+                set4(g(0), g(1), g(2), g(3)),
+                set4(s(0), s(1), s(2), s(3)),
+                (2 * (sc & 0xf) + 1) as i16,
+                (2 * (sc >> 4) + 1) as i16,
+            )
+        }
+        GgmlType::IQ3_XXS => {
+            let qs = x.add(2 + 8 * ib);
+            let a = rd32(x.add(66 + 4 * ib));
+            let g = |l: usize| {
+                IQ3XXS_GRID[*qs.add(2 * l) as usize] as u64 | (IQ3XXS_GRID[*qs.add(2 * l + 1) as usize] as u64) << 32
+            };
+            let s = |l: usize| sb[KSIGNS_IQ2XS[((a >> (7 * l)) & 127) as usize] as usize];
+            let ls = (2 * (a >> 28) + 1) as i16;
+            (set4(g(0), g(1), g(2), g(3)), set4(s(0), s(1), s(2), s(3)), ls, ls)
+        }
+        _ => {
+            // IQ3_S
+            let qs = x.add(2 + 8 * ib);
+            let h = *x.add(66 + ib) as usize;
+            let signs = x.add(74 + 4 * ib);
+            let g = |l: usize| {
+                let i1 = *qs.add(2 * l) as usize | ((h << (8 - 2 * l)) & 256);
+                let i2 = *qs.add(2 * l + 1) as usize | ((h << (7 - 2 * l)) & 256);
+                IQ3S_GRID[i1] as u64 | (IQ3S_GRID[i2] as u64) << 32
+            };
+            let s = |l: usize| sb[*signs.add(l) as usize];
+            let sc = *x.add(106 + ib / 2);
+            let ls = (2 * (if ib % 2 == 0 { sc & 0xf } else { sc >> 4 }) + 1) as i16;
+            (set4(g(0), g(1), g(2), g(3)), set4(s(0), s(1), s(2), s(3)), ls, ls)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_iq_avx2(ty: GgmlType, n: usize, w: *const u8, a: *const u8) -> f32 {
+    let (bs, _, factor) = super::scalar::iq_shape(ty).unwrap();
+    let sb = sign_bytes();
+    let mut acc = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * bs);
+        let y = a.add(i * 292);
+        let mut sumi = _mm256_setzero_si256();
+        for ib in 0..8 {
+            let (mag, sgn, l1, l2) = iq_sub(ty, x, ib, sb);
+            let q8 = _mm256_loadu_si256(y.add(4 + 32 * ib) as *const __m256i);
+            let dot = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(q8, sgn));
+            let ls = _mm256_set_m128i(_mm_set1_epi16(l2), _mm_set1_epi16(l1));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, ls));
+        }
+        let s = hsum_epi32(sumi);
+        acc = (s as f32 * f16_to_f32(rd16(x))).mul_add(rdf32(y), acc);
+    }
+    acc * factor
+}
+
+macro_rules! iq_avx2 {
+    ($name:ident, $ty:ident) => {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        pub unsafe fn $name(n: usize, w: *const u8, a: *const u8) -> f32 {
+            dot_iq_avx2(GgmlType::$ty, n, w, a)
+        }
+    };
+}
+iq_avx2!(dot_iq2_xxs, IQ2_XXS);
+iq_avx2!(dot_iq2_xs, IQ2_XS);
+iq_avx2!(dot_iq2_s, IQ2_S);
+iq_avx2!(dot_iq3_xxs, IQ3_XXS);
+iq_avx2!(dot_iq3_s, IQ3_S);

@@ -17,7 +17,19 @@ fn main() {
         (seed >> 33) as u8
     };
     let x: Vec<f32> = (0..toks * n).map(|i| ((i * 7919 % 1000) as f32 / 500.0) - 1.0).collect();
-    for ty in [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_K] {
+    let types: Vec<GgmlType> = match std::env::var("KB_TYPES") {
+        Ok(v) => v
+            .split(',')
+            .map(|t| {
+                (0..64u32)
+                    .filter_map(GgmlType::from_u32)
+                    .find(|g| g.name().eq_ignore_ascii_case(t.trim()))
+                    .unwrap_or_else(|| panic!("unknown type {t}"))
+            })
+            .collect(),
+        Err(_) => vec![GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_K],
+    };
+    for ty in types {
         let rb = ty.row_bytes(n).unwrap();
         let mut w: Vec<u8> = (0..rows * rb).map(|_| rnd()).collect();
         // keep the block scales finite and normal
@@ -27,6 +39,13 @@ fn main() {
             match ty {
                 GgmlType::Q4_K | GgmlType::Q5_K => blk[0..4].copy_from_slice(&[0, 0x20, 0, 0x20]),
                 GgmlType::Q6_K => blk[ts - 2..].copy_from_slice(&[0, 0x20]),
+                GgmlType::MXFP4 => blk[0] = 120,
+                GgmlType::IQ1_M => {
+                    for k in 0..4 {
+                        blk[48 + 2 * k + 1] &= 0x0f;
+                    }
+                    blk[48 + 7] |= 0x20;
+                }
                 _ => blk[0..2].copy_from_slice(&[0, 0x20]),
             }
         }

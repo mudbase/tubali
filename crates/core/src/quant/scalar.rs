@@ -776,3 +776,218 @@ pub unsafe fn dequant_iq4_xs(x: *const u8, y: &mut [f32]) {
         }
     }
 }
+
+// ---------------------------------------------------------------- i-quants (IQ1..IQ3)
+//
+// Each 256-value block decodes into 256 signed bytes and a scale per sub-block (16 or 32
+// values), with value = d * FACTOR * scale * byte. The dot product is then an exact
+// integer per block, `s = sum_sub scale * sum_j byte * a`, and every implementation
+// finishes the same way: `acc = (s * d_w).mul_add(d_a, acc)` in block order, times
+// FACTOR at the end. IQ1's ±1/8 offsets are folded into the bytes as `8 * grid ± 1`.
+
+use super::iq_tables::*;
+
+/// Bytes per block, sub-block count and the overall factor of an i-quant type.
+pub(crate) fn iq_shape(ty: crate::GgmlType) -> Option<(usize, usize, f32)> {
+    use crate::GgmlType::*;
+    Some(match ty {
+        IQ2_XXS => (66, 8, 0.125),
+        IQ2_XS => (74, 16, 0.125),
+        IQ2_S => (82, 16, 0.125),
+        IQ3_XXS => (98, 8, 0.25),
+        IQ3_S => (110, 8, 1.0),
+        IQ1_S => (50, 8, 0.125),
+        IQ1_M => (56, 16, 0.125),
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+fn put_signed(w: &mut [i8], grid: u64, n: usize, signs: u8, sign_shift: usize) {
+    for j in 0..n {
+        let g = ((grid >> (8 * j)) & 0xff) as i8;
+        w[j] = if signs & KMASK_IQ2XS[(j + sign_shift) & 7] != 0 { -g } else { g };
+    }
+}
+
+/// Decode block `x` of type `ty` into `w` and `ls`; returns the block scale `d`.
+pub(crate) unsafe fn iq_decode(ty: crate::GgmlType, x: *const u8, w: &mut [i8; 256], ls: &mut [i32; 16]) -> f32 {
+    use crate::GgmlType::*;
+    match ty {
+        IQ2_XXS => {
+            let qs = x.add(2);
+            for ib in 0..8 {
+                let a0 = rd32(qs.add(8 * ib));
+                let a1 = rd32(qs.add(8 * ib + 4));
+                ls[ib] = 2 * (a1 >> 28) as i32 + 1;
+                for l in 0..4 {
+                    let grid = IQ2XXS_GRID[((a0 >> (8 * l)) & 0xff) as usize];
+                    let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+                    put_signed(&mut w[ib * 32 + l * 8..], grid, 8, signs, 0);
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ2_XS => {
+            let (qs, sc) = (x.add(2), x.add(66));
+            for ib in 0..8 {
+                let s = *sc.add(ib);
+                ls[2 * ib] = 2 * (s & 0xf) as i32 + 1;
+                ls[2 * ib + 1] = 2 * (s >> 4) as i32 + 1;
+                for l in 0..4 {
+                    let q = rd16(qs.add(2 * (4 * ib + l)));
+                    let grid = IQ2XS_GRID[(q & 511) as usize];
+                    put_signed(&mut w[ib * 32 + l * 8..], grid, 8, KSIGNS_IQ2XS[(q >> 9) as usize], 0);
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ2_S => {
+            let (qs, signs, qh, sc) = (x.add(2), x.add(34), x.add(66), x.add(74));
+            for ib in 0..8 {
+                let s = *sc.add(ib);
+                ls[2 * ib] = 2 * (s & 0xf) as i32 + 1;
+                ls[2 * ib + 1] = 2 * (s >> 4) as i32 + 1;
+                let h = *qh.add(ib) as usize;
+                for l in 0..4 {
+                    let idx = *qs.add(4 * ib + l) as usize | ((h << (8 - 2 * l)) & 0x300);
+                    put_signed(&mut w[ib * 32 + l * 8..], IQ2S_GRID[idx], 8, *signs.add(4 * ib + l), 0);
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ3_XXS => {
+            let (qs, sas) = (x.add(2), x.add(66));
+            for ib in 0..8 {
+                let a = rd32(sas.add(4 * ib));
+                ls[ib] = 2 * (a >> 28) as i32 + 1;
+                for l in 0..4 {
+                    let signs = KSIGNS_IQ2XS[((a >> (7 * l)) & 127) as usize];
+                    let g1 = IQ3XXS_GRID[*qs.add(8 * ib + 2 * l) as usize] as u64;
+                    let g2 = IQ3XXS_GRID[*qs.add(8 * ib + 2 * l + 1) as usize] as u64;
+                    put_signed(&mut w[ib * 32 + l * 8..], g1 | (g2 << 32), 8, signs, 0);
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ3_S => {
+            let (qs, qh, signs, sc) = (x.add(2), x.add(66), x.add(74), x.add(106));
+            for ib in 0..8 {
+                let s = *sc.add(ib / 2);
+                ls[ib] = 2 * (if ib % 2 == 0 { s & 0xf } else { s >> 4 }) as i32 + 1;
+                let h = *qh.add(ib) as usize;
+                for l in 0..4 {
+                    let i1 = *qs.add(8 * ib + 2 * l) as usize | ((h << (8 - 2 * l)) & 256);
+                    let i2 = *qs.add(8 * ib + 2 * l + 1) as usize | ((h << (7 - 2 * l)) & 256);
+                    let grid = IQ3S_GRID[i1] as u64 | ((IQ3S_GRID[i2] as u64) << 32);
+                    put_signed(&mut w[ib * 32 + l * 8..], grid, 8, *signs.add(4 * ib + l), 0);
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ1_S => {
+            let (qs, qh) = (x.add(2), x.add(34));
+            for ib in 0..8 {
+                let h = rd16(qh.add(2 * ib)) as usize;
+                ls[ib] = 2 * ((h >> 12) & 7) as i32 + 1;
+                let delta: i8 = if h & 0x8000 != 0 { -1 } else { 1 };
+                for l in 0..4 {
+                    let grid = IQ1S_GRID[*qs.add(4 * ib + l) as usize | (((h >> (3 * l)) & 7) << 8)];
+                    for j in 0..8 {
+                        w[ib * 32 + l * 8 + j] = 8 * ((grid >> (8 * j)) as u8 as i8) + delta;
+                    }
+                }
+            }
+            f16_to_f32(rd16(x))
+        }
+        IQ1_M => {
+            let (qs, qh, sc) = (x, x.add(32), x.add(48));
+            let s = [rd16(sc), rd16(sc.add(2)), rd16(sc.add(4)), rd16(sc.add(6))];
+            let d = (s[0] >> 12) | ((s[1] >> 8) & 0x00f0) | ((s[2] >> 4) & 0x0f00) | (s[3] & 0xf000);
+            for ib in 0..8 {
+                let sh = 6 * (ib % 2);
+                ls[2 * ib] = 2 * ((s[ib / 2] >> sh) & 7) as i32 + 1;
+                ls[2 * ib + 1] = 2 * ((s[ib / 2] >> (sh + 3)) & 7) as i32 + 1;
+                let (h0, h1) = (*qh.add(2 * ib) as usize, *qh.add(2 * ib + 1) as usize);
+                let idx = [
+                    *qs.add(4 * ib) as usize | ((h0 << 8) & 0x700),
+                    *qs.add(4 * ib + 1) as usize | ((h0 << 4) & 0x700),
+                    *qs.add(4 * ib + 2) as usize | ((h1 << 8) & 0x700),
+                    *qs.add(4 * ib + 3) as usize | ((h1 << 4) & 0x700),
+                ];
+                let delta = [h0 & 0x08, h0 & 0x80, h1 & 0x08, h1 & 0x80].map(|b| if b != 0 { -1i8 } else { 1 });
+                for l in 0..4 {
+                    let grid = IQ1S_GRID[idx[l]];
+                    for j in 0..8 {
+                        w[ib * 32 + l * 8 + j] = 8 * ((grid >> (8 * j)) as u8 as i8) + delta[l];
+                    }
+                }
+            }
+            f16_to_f32(d)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// The exact integer sum of an i-quant block against Q8_K values.
+#[inline(always)]
+fn iq_block_sum(w: &[i8; 256], ls: &[i32; 16], nsub: usize, q8: &[i8]) -> i32 {
+    let per = 256 / nsub;
+    let mut s = 0i32;
+    for sub in 0..nsub {
+        let mut t = 0i32;
+        for j in sub * per..(sub + 1) * per {
+            t += w[j] as i32 * q8[j] as i32;
+        }
+        s += ls[sub] * t;
+    }
+    s
+}
+
+/// Any i-quant type against Q8_K activations.
+pub unsafe fn dot_iq(ty: crate::GgmlType, n: usize, x: *const u8, a: *const u8) -> f32 {
+    let (bs, nsub, factor) = iq_shape(ty).unwrap();
+    let (mut w, mut ls) = ([0i8; 256], [0i32; 16]);
+    let mut acc = 0f32;
+    for i in 0..n / 256 {
+        let d = iq_decode(ty, x.add(i * bs), &mut w, &mut ls);
+        let y = a.add(i * 292);
+        let q8 = std::slice::from_raw_parts(y.add(4) as *const i8, 256);
+        let s = iq_block_sum(&w, &ls, nsub, q8);
+        acc = (s as f32 * d).mul_add(rdf32(y), acc);
+    }
+    acc * factor
+}
+
+pub unsafe fn dequant_iq(ty: crate::GgmlType, x: *const u8, y: &mut [f32]) {
+    let (bs, nsub, factor) = iq_shape(ty).unwrap();
+    let per = 256 / nsub;
+    let (mut w, mut ls) = ([0i8; 256], [0i32; 16]);
+    for i in 0..y.len() / 256 {
+        let d = iq_decode(ty, x.add(i * bs), &mut w, &mut ls);
+        for sub in 0..nsub {
+            let dl = d * (ls[sub] as f32 * factor);
+            for j in sub * per..(sub + 1) * per {
+                y[i * 256 + j] = dl * w[j] as f32;
+            }
+        }
+    }
+}
+
+macro_rules! iq_entry {
+    ($dot:ident, $deq:ident, $ty:ident) => {
+        pub unsafe fn $dot(n: usize, w: *const u8, a: *const u8) -> f32 {
+            dot_iq(crate::GgmlType::$ty, n, w, a)
+        }
+        pub unsafe fn $deq(x: *const u8, y: &mut [f32]) {
+            dequant_iq(crate::GgmlType::$ty, x, y)
+        }
+    };
+}
+iq_entry!(dot_iq2_xxs, dequant_iq2_xxs, IQ2_XXS);
+iq_entry!(dot_iq2_xs, dequant_iq2_xs, IQ2_XS);
+iq_entry!(dot_iq2_s, dequant_iq2_s, IQ2_S);
+iq_entry!(dot_iq3_xxs, dequant_iq3_xxs, IQ3_XXS);
+iq_entry!(dot_iq3_s, dequant_iq3_s, IQ3_S);
+iq_entry!(dot_iq1_s, dequant_iq1_s, IQ1_S);
+iq_entry!(dot_iq1_m, dequant_iq1_m, IQ1_M);
