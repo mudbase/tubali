@@ -1014,7 +1014,19 @@ mod tests {
             for (r0, r1, a0) in [(0, rows, 0), (16, rows - 5, 7)] {
                 let mut out = vec![f32::NAN; toks * rows];
                 unsafe {
-                    f(data.as_ptr(), rb, cols / 256, act.row_ptr(0), act.stride, a0, toks, SyncPtr::new(out.as_mut_ptr()), rows, r0, r1)
+                    f(
+                        data.as_ptr(),
+                        rb,
+                        cols / 256,
+                        act.row_ptr(0),
+                        act.stride,
+                        a0,
+                        toks,
+                        SyncPtr::new(out.as_mut_ptr()),
+                        rows,
+                        r0,
+                        r1,
+                    )
                 };
                 for t in a0..toks {
                     for r in r0..r1 {
