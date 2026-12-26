@@ -4,11 +4,19 @@
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Message {
     pub role: String,
     #[serde(default)]
     pub content: Content,
+    /// Calls an assistant turn made (OpenAI format, arguments as JSON text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    /// The call a `tool` message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// OpenAI allows a string or a list of typed parts.
@@ -77,6 +85,8 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos: String,
     eos: String,
+    /// The template text (to see what it supports).
+    pub source: String,
 }
 
 fn strftime_now(fmt: String) -> String {
@@ -152,14 +162,24 @@ impl ChatTemplate {
         });
         env.add_function("strftime_now", strftime_now);
         let src = strip_generation_tags(source.unwrap_or(CHATML));
-        env.add_template_owned("chat", src).map_err(|e| format!("chat template does not parse: {e}"))?;
-        Ok(ChatTemplate { env, bos: bos.to_string(), eos: eos.to_string() })
+        env.add_template_owned("chat", src.clone()).map_err(|e| format!("chat template does not parse: {e}"))?;
+        Ok(ChatTemplate { env, bos: bos.to_string(), eos: eos.to_string(), source: src })
     }
 
     /// Render the prompt. Templates that refuse a system message (Gemma 2, for one) get it
     /// folded into the next user message instead, as llama.cpp does.
     pub fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String, String> {
-        match self.render_raw(messages, add_generation_prompt) {
+        self.render_with(messages, None, add_generation_prompt)
+    }
+
+    /// Render with tool definitions (OpenAI `tools` entries) for templates that take them.
+    pub fn render_with(
+        &self,
+        messages: &[Message],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+    ) -> Result<String, String> {
+        match self.render_raw(messages, tools, add_generation_prompt) {
             Ok(s) => Ok(s),
             Err(e) if messages.iter().any(|m| m.role == "system") => {
                 let mut out: Vec<Message> = Vec::new();
@@ -179,35 +199,80 @@ impl ChatTemplate {
                             m.content =
                                 Content::Text(if c.is_empty() { pending.clone() } else { format!("{pending}\n{c}") });
                         } else {
-                            out.push(Message { role: "user".into(), content: Content::Text(pending.clone()) });
+                            out.push(Message {
+                                role: "user".into(),
+                                content: Content::Text(pending.clone()),
+                                ..Default::default()
+                            });
                         }
                         pending.clear();
                     }
                     out.push(m);
                 }
                 if !pending.is_empty() {
-                    out.push(Message { role: "user".into(), content: Content::Text(pending) });
+                    out.push(Message { role: "user".into(), content: Content::Text(pending), ..Default::default() });
                 }
-                self.render_raw(&out, add_generation_prompt).map_err(|_| e)
+                self.render_raw(&out, tools, add_generation_prompt).map_err(|_| e)
             }
             Err(e) => Err(e),
         }
     }
 
-    fn render_raw(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String, String> {
-        let msgs: Vec<Value> = messages
-            .iter()
-            .map(|m| Value::from_pairs([("role", m.role.clone()), ("content", m.content.text())]))
-            .collect();
+    fn render_raw(
+        &self,
+        messages: &[Message],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+    ) -> Result<String, String> {
+        let msgs: Vec<Value> = messages.iter().map(message_value).collect();
         let t = self.env.get_template("chat").map_err(|e| e.to_string())?;
+        let tools = tools.map(|t| Value::from(minijinja::value::Serde(t)));
         t.render(minijinja::context! {
             messages => msgs,
+            tools => tools,
             add_generation_prompt => add_generation_prompt,
             bos_token => self.bos.as_str(),
             eos_token => self.eos.as_str(),
         })
         .map_err(|e| format!("chat template failed: {e}"))
     }
+}
+
+/// A message as templates expect it: tool call arguments as objects (templates write
+/// them with `tojson`), absent fields left out.
+fn message_value(m: &Message) -> Value {
+    let mut o = serde_json::Map::new();
+    o.insert("role".into(), m.role.clone().into());
+    let content = match (&m.content, &m.tool_calls) {
+        // an assistant turn that only calls tools has no text
+        (Content::Null(()), Some(_)) => serde_json::Value::Null,
+        (c, _) => c.text().into(),
+    };
+    o.insert("content".into(), content);
+    if let Some(calls) = &m.tool_calls {
+        let calls: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                if let Some(a) = c.pointer_mut("/function/arguments") {
+                    if let serde_json::Value::String(s) = a {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+                            *a = v;
+                        }
+                    }
+                }
+                c
+            })
+            .collect();
+        o.insert("tool_calls".into(), calls.into());
+    }
+    if let Some(id) = &m.tool_call_id {
+        o.insert("tool_call_id".into(), id.clone().into());
+    }
+    if let Some(n) = &m.name {
+        o.insert("name".into(), n.clone().into());
+    }
+    Value::from(minijinja::value::Serde(serde_json::Value::Object(o)))
 }
 
 #[cfg(test)]
@@ -217,7 +282,9 @@ mod tests {
     #[test]
     fn chatml_fallback() {
         let t = ChatTemplate::new(None, "", "").unwrap();
-        let s = t.render(&[Message { role: "user".into(), content: Content::Text("hi".into()) }], true).unwrap();
+        let s = t
+            .render(&[Message { role: "user".into(), content: Content::Text("hi".into()), ..Default::default() }], true)
+            .unwrap();
         assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
     }
 
@@ -226,8 +293,8 @@ mod tests {
         let src = "{%- for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system') }}{% endif %}[{{ m.role }}:{%- generation -%} {{ m.content }} {%- endgeneration %}]{% endfor %}";
         let t = ChatTemplate::new(Some(src), "", "").unwrap();
         let msgs = [
-            Message { role: "system".into(), content: Content::Text("S".into()) },
-            Message { role: "user".into(), content: Content::Text("U".into()) },
+            Message { role: "system".into(), content: Content::Text("S".into()), ..Default::default() },
+            Message { role: "user".into(), content: Content::Text("U".into()), ..Default::default() },
         ];
         assert_eq!(t.render(&msgs, false).unwrap(), "[user:S\nU]");
     }
@@ -243,7 +310,12 @@ mod tests {
         let src =
             "{% for m in messages %}{{ m.content.strip() }}{% if m.role.startswith('u') %}!{% endif %}{% endfor %}";
         let t = ChatTemplate::new(Some(src), "", "").unwrap();
-        let s = t.render(&[Message { role: "user".into(), content: Content::Text("  x ".into()) }], false).unwrap();
+        let s = t
+            .render(
+                &[Message { role: "user".into(), content: Content::Text("  x ".into()), ..Default::default() }],
+                false,
+            )
+            .unwrap();
         assert_eq!(s, "x!");
     }
 }

@@ -560,7 +560,9 @@ pub struct Vocab {
 }
 
 impl Vocab {
-    pub fn new(tok: &tubali_tokenizer::Tokenizer) -> Vocab {
+    /// `special`: control tokens stand for their text (when the output shows them, as it
+    /// does for tool calls); otherwise they stand for nothing and are never allowed.
+    pub fn new(tok: &tubali_tokenizer::Tokenizer, special: bool) -> Vocab {
         let n = tok.vocab_size();
         let mut v = Vocab {
             bytes: Vec::with_capacity(n),
@@ -569,8 +571,8 @@ impl Vocab {
             ends: vec![Vec::new()],
         };
         for t in 0..n as u32 {
-            let b = tok.token_bytes(t, false).into_boxed_slice();
             v.eog[t as usize] = tok.is_eog(t);
+            let b = if v.eog[t as usize] { Box::default() } else { tok.token_bytes(t, special).into_boxed_slice() };
             if !b.is_empty() {
                 let mut node = 0usize;
                 for &c in b.iter() {

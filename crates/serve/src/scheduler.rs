@@ -24,8 +24,10 @@ pub struct Job {
     pub id: String,
     pub tenant: Arc<Tenant>,
     pub prompt: Vec<u32>,
-    /// A grammar the output must follow (JSON mode, a JSON schema, GBNF).
+    /// A grammar the output must follow (JSON mode, a JSON schema, GBNF, tool calls).
     pub constraint: Option<crate::grammar::Constraint>,
+    /// Show control tokens in the output text (tool-call markers are often control tokens).
+    pub special: bool,
     pub max_tokens: usize,
     pub params: SamplingParams,
     pub stop: Vec<String>,
@@ -361,7 +363,7 @@ fn run(
                         None => 0,
                     };
                     let sampler = Sampler::new(job.params.clone());
-                    let decoder = StreamDecoder::new(&tok, false);
+                    let decoder = StreamDecoder::new(&tok, job.special);
                     running.push(Running {
                         job,
                         seq,

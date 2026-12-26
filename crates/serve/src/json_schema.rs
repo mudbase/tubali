@@ -14,9 +14,33 @@ use std::collections::HashMap;
 
 /// A grammar for one JSON value matching `schema`.
 pub fn schema_grammar(schema: &Value) -> Result<Grammar, String> {
+    schema_grammar_wrapped(schema, "", "", 1, "")
+}
+
+/// A grammar for `prefix value suffix`, the value matching `schema`, written between 1
+/// and `times` times with `sep` between (tool calls wrapped in a model's markers).
+pub fn schema_grammar_wrapped(
+    schema: &Value,
+    prefix: &str,
+    suffix: &str,
+    times: usize,
+    sep: &str,
+) -> Result<Grammar, String> {
     let mut c = Conv::new(schema);
-    let r = c.visit(schema, "root-value")?;
-    c.finish(&r)
+    let v = c.visit(schema, "root-value")?;
+    if prefix.is_empty() && suffix.is_empty() && times <= 1 {
+        return c.finish(&v);
+    }
+    let mut one = lit(prefix);
+    one.push(r(&v));
+    one.extend(lit(suffix));
+    let one = c.b.helper("wrapped", vec![one]);
+    let mut more = lit(sep);
+    more.push(r(&one));
+    let mut body = vec![r(&one)];
+    body.extend(c.b.repeat("wrapped", more, 0, Some(times.max(1) - 1)));
+    let body = c.b.helper("wrapped-all", vec![body]);
+    c.finish(&body)
 }
 
 /// A grammar for any JSON object (`response_format: {"type": "json_object"}`).

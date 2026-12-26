@@ -4,7 +4,7 @@
 use tubali_serve::chat::{ChatTemplate, Content, Message};
 
 fn msg(role: &str, text: &str) -> Message {
-    Message { role: role.into(), content: Content::Text(text.into()) }
+    Message { role: role.into(), content: Content::Text(text.into()), ..Default::default() }
 }
 
 #[test]

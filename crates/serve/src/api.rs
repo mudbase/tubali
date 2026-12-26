@@ -22,8 +22,10 @@ use tubali_engine::SamplingParams;
 use tubali_tokenizer::Tokenizer;
 
 pub struct AppState {
-    /// Token bytes and a trie of them, built for the first constrained request.
+    /// Token bytes and a trie of them, built for the first constrained request (with and
+    /// without control tokens' text).
     pub vocab: std::sync::OnceLock<Arc<crate::grammar::Vocab>>,
+    pub vocab_special: std::sync::OnceLock<Arc<crate::grammar::Vocab>>,
     pub registry: Arc<Registry>,
     pub sched: Arc<Scheduler>,
     pub tok: Arc<Tokenizer>,
@@ -164,6 +166,10 @@ struct Common {
 #[derive(Deserialize)]
 struct ChatRequest {
     messages: Vec<Message>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     #[serde(flatten)]
     common: Common,
 }
@@ -196,6 +202,18 @@ struct Prepared {
     created: u64,
     stream: bool,
     include_usage: bool,
+    /// The tool-call format to read from the output, when the request has tools.
+    tools: Option<crate::tools::Format>,
+    /// More than one call allowed in a reply.
+    parallel: bool,
+}
+
+/// What a chat request adds for tools: a grammar for forced calls, control tokens shown.
+#[derive(Default)]
+struct ToolSetup {
+    grammar: Option<crate::grammar::Grammar>,
+    format: Option<crate::tools::Format>,
+    parallel: bool,
 }
 
 /// The grammar a request's output must follow, if it asks for one.
@@ -244,6 +262,7 @@ fn submit(
     c: &Common,
     prompt: Vec<u32>,
     prefix: &str,
+    tools: ToolSetup,
 ) -> Result<Prepared, Response> {
     if c.n.unwrap_or(1) != 1 {
         return Err(bad("only n = 1 is supported"));
@@ -257,10 +276,16 @@ fn submit(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty"));
     }
-    let constraint = match output_grammar(c)? {
+    let special = tools.format.is_some();
+    let grammar = match tools.grammar {
+        Some(g) => Some(g),
+        None => output_grammar(c)?,
+    };
+    let constraint = match grammar {
         None => None,
         Some(g) => {
-            let vocab = st.vocab.get_or_init(|| Arc::new(crate::grammar::Vocab::new(&st.tok))).clone();
+            let cell = if special { &st.vocab_special } else { &st.vocab };
+            let vocab = cell.get_or_init(|| Arc::new(crate::grammar::Vocab::new(&st.tok, special))).clone();
             Some(crate::grammar::Constraint::new(Arc::new(g), vocab).map_err(bad)?)
         }
     };
@@ -365,6 +390,7 @@ fn submit(
         tenant: tenant.clone(),
         prompt,
         constraint,
+        special,
         max_tokens,
         params,
         stop,
@@ -386,6 +412,8 @@ fn submit(
         created: now_secs(),
         stream: c.stream,
         include_usage: c.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false),
+        tools: tools.format,
+        parallel: tools.parallel,
     })
 }
 
@@ -425,15 +453,55 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
     if req.messages.is_empty() {
         return bad("messages must not be empty");
     }
+    let choice = match crate::tools::Choice::from_request(req.tool_choice.as_ref()) {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    let use_tools = !req.tools.is_empty() && choice != crate::tools::Choice::None;
     let template = st.template.clone();
-    let messages = req.messages;
-    let text = match tokio::task::spawn_blocking(move || template.render(&messages, true)).await {
+    let mut setup = ToolSetup::default();
+    let mut messages = req.messages;
+    let tools = req.tools;
+    if use_tools {
+        if tools.iter().any(|t| crate::tools::tool_parts(t).is_none()) {
+            return bad("every tool needs a function with a name");
+        }
+        // templates that never mention tools get them in the system prompt instead
+        let format = if template.source.contains("tools") {
+            crate::tools::detect(&template.source)
+        } else {
+            crate::tools::Format::Generic
+        };
+        messages = crate::tools::polyfill(format, &template.source, &messages);
+        if format == crate::tools::Format::Generic {
+            let text = crate::tools::generic_instructions(&tools, &choice);
+            match messages.iter_mut().find(|m| m.role == "system") {
+                Some(m) => m.content = crate::chat::Content::Text(format!("{}\n\n{text}", m.content.text())),
+                None => messages.insert(
+                    0,
+                    Message { role: "system".into(), content: crate::chat::Content::Text(text), ..Default::default() },
+                ),
+            }
+        }
+        setup.grammar = match crate::tools::grammar(format, &tools, &choice, req.parallel_tool_calls.unwrap_or(true)) {
+            Ok(g) => g,
+            Err(e) => return bad(e),
+        };
+        setup.format = Some(format);
+        setup.parallel = req.parallel_tool_calls.unwrap_or(true);
+    }
+    let pass_tools = use_tools && setup.format != Some(crate::tools::Format::Generic);
+    let text = match tokio::task::spawn_blocking(move || {
+        template.render_with(&messages, if pass_tools { Some(tools.as_slice()) } else { None }, true)
+    })
+    .await
+    {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => return bad(e),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "template task failed"),
     };
     let prompt = tokenize(&st, text).await;
-    let p = match submit(&st, tenant, &req.common, prompt, "chatcmpl") {
+    let p = match submit(&st, tenant, &req.common, prompt, "chatcmpl", setup) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -459,7 +527,7 @@ async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
         Prompt::Many(_) => return bad("send one prompt per request"),
     };
     let prompt = tokenize(&st, text).await;
-    let p = match submit(&st, tenant, &req.common, prompt, "cmpl") {
+    let p = match submit(&st, tenant, &req.common, prompt, "cmpl", ToolSetup::default()) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -470,6 +538,91 @@ async fn completions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: 
     }
 }
 
+/// Streams the text of a reply that may hold tool calls: text goes out as it comes,
+/// except what may be the start of a call, which is held back; once a call starts, the
+/// rest is kept and read when the reply ends.
+struct ToolStream {
+    format: crate::tools::Format,
+    full: String,
+    /// Bytes of `full` already sent as text.
+    sent: usize,
+    held: bool,
+}
+
+impl ToolStream {
+    fn new(format: crate::tools::Format) -> ToolStream {
+        ToolStream { format, full: String::new(), sent: 0, held: false }
+    }
+
+    /// Text that can go out now.
+    fn push(&mut self, t: &str) -> Option<String> {
+        self.full.push_str(t);
+        if self.held {
+            return None;
+        }
+        let pending = &self.full[self.sent..];
+        // replies that are bare JSON when they call tools: wait while undecided
+        if crate::tools::json_reply(self.format) && self.sent == 0 {
+            let tr = pending.trim_start();
+            if tr.is_empty()
+                || tr.starts_with('{')
+                || tr.starts_with("<|python_tag|>")
+                || "<|python_tag|>".starts_with(tr)
+            {
+                return None;
+            }
+        }
+        let markers = &crate::tools::ALL_MARKERS;
+        if let Some(i) = markers.iter().filter_map(|m| pending.find(m)).min() {
+            self.held = true;
+            let out = pending[..i].to_string();
+            self.sent += i;
+            return (!out.is_empty()).then_some(out);
+        }
+        // hold back an ending that may be the start of a marker
+        let mut keep = 0;
+        for m in markers {
+            for k in (1..m.len().min(pending.len()) + 1).rev() {
+                if pending.is_char_boundary(pending.len() - k) && m.starts_with(&pending[pending.len() - k..]) {
+                    keep = keep.max(k);
+                    break;
+                }
+            }
+        }
+        let n = pending.len() - keep;
+        if n == 0 {
+            return None;
+        }
+        let out = pending[..n].to_string();
+        self.sent += n;
+        Some(out)
+    }
+
+    /// The text still to send and the calls, at the end of the reply.
+    fn finish(self) -> (Option<String>, Vec<crate::tools::Call>) {
+        let (content, calls) = crate::tools::parse(self.format, &self.full);
+        let rest = if calls.is_empty() {
+            if self.sent == 0 {
+                content
+            } else {
+                self.full[self.sent..].to_string()
+            }
+        } else if self.held {
+            String::new()
+        } else {
+            // a bare JSON call: the reply is the calls alone
+            String::new()
+        };
+        ((!rest.is_empty()).then_some(rest), calls)
+    }
+}
+
+/// A tool call as the API returns it.
+fn call_json(st: &AppState, c: &crate::tools::Call) -> Value {
+    let id = new_id(st, "call").replacen('-', "_", 1);
+    json!({ "id": id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } })
+}
+
 async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
     let mut text = String::new();
     loop {
@@ -477,7 +630,24 @@ async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Respo
             Some(Event::Text(t)) => text.push_str(&t),
             Some(Event::Done(s)) => {
                 let choice = if chat {
-                    json!({ "index": 0, "message": { "role": "assistant", "content": text }, "logprobs": Value::Null, "finish_reason": s.finish_reason })
+                    let (message, finish) = match p.tools {
+                        Some(f) => {
+                            let (content, mut calls) = crate::tools::parse(f, &text);
+                            if !p.parallel {
+                                calls.truncate(1);
+                            }
+                            if calls.is_empty() {
+                                (json!({ "role": "assistant", "content": content }), s.finish_reason)
+                            } else {
+                                let content = if content.is_empty() { Value::Null } else { Value::String(content) };
+                                let calls: Vec<Value> = calls.iter().map(|c| call_json(&st, c)).collect();
+                                let finish = if s.finish_reason == "stop" { "tool_calls" } else { s.finish_reason };
+                                (json!({ "role": "assistant", "content": content, "tool_calls": calls }), finish)
+                            }
+                        }
+                        None => (json!({ "role": "assistant", "content": text }), s.finish_reason),
+                    };
+                    json!({ "index": 0, "message": message, "logprobs": Value::Null, "finish_reason": finish })
                 } else {
                     json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": s.finish_reason })
                 };
@@ -517,10 +687,18 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
                 return;
             }
         }
+        let mut ts = p.tools.map(ToolStream::new);
         while let Some(ev) = p.rx.recv().await {
             let out = match ev {
                 Event::Text(t) => {
-                    if chat {
+                    if let Some(ts) = ts.as_mut() {
+                        match ts.push(&t) {
+                            Some(c) => vec![chunk(
+                                json!({ "index": 0, "delta": { "content": c }, "finish_reason": Value::Null }),
+                            )],
+                            None => vec![],
+                        }
+                    } else if chat {
                         vec![chunk(json!({ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }))]
                     } else {
                         vec![chunk(
@@ -529,14 +707,37 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
                     }
                 }
                 Event::Done(s) => {
+                    let mut v = Vec::new();
+                    let mut finish = s.finish_reason;
+                    if let Some(ts) = ts.take() {
+                        let (rest, mut calls) = ts.finish();
+                        if !p.parallel {
+                            calls.truncate(1);
+                        }
+                        if let Some(c) = rest {
+                            v.push(chunk(
+                                json!({ "index": 0, "delta": { "content": c }, "finish_reason": Value::Null }),
+                            ));
+                        }
+                        for (i, c) in calls.iter().enumerate() {
+                            let mut call = call_json(&st, c);
+                            call["index"] = json!(i);
+                            v.push(chunk(
+                                json!({ "index": 0, "delta": { "tool_calls": [call] }, "finish_reason": Value::Null }),
+                            ));
+                        }
+                        if !calls.is_empty() && finish == "stop" {
+                            finish = "tool_calls";
+                        }
+                    }
                     let last = if chat {
-                        chunk(json!({ "index": 0, "delta": {}, "finish_reason": s.finish_reason }))
+                        chunk(json!({ "index": 0, "delta": {}, "finish_reason": finish }))
                     } else {
                         chunk(
                             json!({ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": s.finish_reason }),
                         )
                     };
-                    let mut v = vec![last];
+                    v.push(last);
                     if p.include_usage {
                         v.push(
                             SseEvent::default().data(
