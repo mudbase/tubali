@@ -49,6 +49,9 @@ pub struct Tensor {
     buf: Arc<Buffer>,
     off: usize,
     len: usize,
+    /// Each matrix laid out in packed groups of 16 rows for this CPU's kernels (see
+    /// [`tubali_core::quant::pack_rows`]); read rows with [`Tensor::row`].
+    pub packed: bool,
 }
 
 impl Tensor {
@@ -62,13 +65,33 @@ impl Tensor {
         self.shape.iter().skip(1).product()
     }
     pub fn mat(&self) -> QMat<'_> {
-        QMat { ty: self.ty, rows: self.rows(), cols: self.cols(), data: self.data() }
+        QMat { ty: self.ty, rows: self.rows(), cols: self.cols(), data: self.data(), packed: self.packed }
+    }
+    /// Row `r`'s bytes in the row-major ggml layout (also when the tensor is packed).
+    pub fn row(&self, r: usize, dst: &mut [u8]) -> Result<()> {
+        Ok(tubali_core::quant::packed_row(self.ty, self.data(), self.cols(), self.packed, r, dst)?)
     }
     /// Rows `start..start + n` of a matrix, sharing its memory (fused QKV or gate/up tensors).
     pub fn rows_view(&self, start: usize, n: usize, name: &str) -> Result<Tensor> {
         let rb = self.ty.row_bytes(self.cols()).ok_or_else(|| Error::Format(format!("bad rows in {}", self.name)))?;
         if self.shape.len() != 2 || start + n > self.rows() {
             return Err(Error::Format(format!("{} has {} rows, not {}", self.name, self.rows(), start + n)));
+        }
+        if self.packed && (start % 16 != 0 || n % 16 != 0) {
+            // the split falls inside a packed group (small test models): copy the rows out
+            let mut copy = AlignedBuf::new((n * rb).max(1), 64);
+            for (i, r) in (start..start + n).enumerate() {
+                self.row(r, &mut copy.as_mut_slice()[i * rb..(i + 1) * rb])?;
+            }
+            return Ok(Tensor {
+                name: name.to_string(),
+                ty: self.ty,
+                shape: vec![self.cols(), n],
+                buf: Arc::new(Buffer::Heap(copy)),
+                off: 0,
+                len: n * rb,
+                packed: false,
+            });
         }
         Ok(Tensor {
             name: name.to_string(),
@@ -77,6 +100,7 @@ impl Tensor {
             buf: self.buf.clone(),
             off: self.off + start * rb,
             len: n * rb,
+            packed: self.packed,
         })
     }
 
@@ -399,11 +423,33 @@ struct Loader<'a> {
     maps: Vec<Arc<Buffer>>,
     arena: Option<Arc<Buffer>>,
     arena_off: std::collections::HashMap<String, usize>,
+    packed: std::collections::HashSet<String>,
+}
+
+/// Whether a loaded tensor is laid out for this CPU's kernels: matrices (and stacks of
+/// expert matrices) in a format with packed kernels, rows in whole groups of 16, and that
+/// are only ever read as matrices or by row (TUBALI_NO_PACK=1 keeps everything as stored).
+fn packable(t: &TensorInfo) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("TUBALI_NO_PACK").is_some()) {
+        return false;
+    }
+    let rows = t.shape.get(1).copied().unwrap_or(0) as usize;
+    (t.shape.len() == 2 || t.shape.len() == 3)
+        && t.name.ends_with(".weight")
+        && tubali_core::quant::can_pack(t.ty, rows)
 }
 
 impl<'a> Loader<'a> {
     fn new(g: &'a Gguf, mode: LoadMode, progress: &dyn Fn(u64, u64)) -> Result<Loader<'a>> {
-        let mut l = Loader { g, mode, maps: Vec::new(), arena: None, arena_off: Default::default() };
+        let mut l = Loader {
+            g,
+            mode,
+            maps: Vec::new(),
+            arena: None,
+            arena_off: Default::default(),
+            packed: Default::default(),
+        };
         match mode {
             LoadMode::Mmap => {
                 for p in &g.paths {
@@ -439,6 +485,17 @@ impl<'a> Loader<'a> {
                         done += n as u64;
                         progress(done, total as u64);
                     }
+                    if packable(t) {
+                        let cols = t.shape[0] as usize;
+                        let rows = t.shape[1] as usize;
+                        let per = t.ty.row_bytes(cols).unwrap_or(0) * rows;
+                        if per > 0 {
+                            for m in dst.chunks_exact_mut(per) {
+                                tubali_core::quant::pack_rows(t.ty, m, rows, cols)?;
+                            }
+                            l.packed.insert(t.name.clone());
+                        }
+                    }
                 }
                 l.arena = Some(Arc::new(Buffer::Heap(arena)));
             }
@@ -472,6 +529,7 @@ impl<'a> Loader<'a> {
             buf,
             off,
             len: t.nbytes as usize,
+            packed: self.packed.contains(name),
         }))
     }
 

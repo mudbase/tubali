@@ -135,8 +135,8 @@ fn main() {
                 let (e, c) = (task / ng, task % ng);
                 let (r0, r1) = (c * ff / ng, (c + 1) * ff / ng);
                 let (a0, a1) = (start[e], start[e] + cnt[e]);
-                let g = QMat { ty: gate_ty, rows: ff, cols: d, data: &w[0][e * gb..(e + 1) * gb] };
-                let u = QMat { ty: gate_ty, rows: ff, cols: d, data: &w[1][e * gb..(e + 1) * gb] };
+                let g = QMat { ty: gate_ty, rows: ff, cols: d, data: &w[0][e * gb..(e + 1) * gb], packed: false };
+                let u = QMat { ty: gate_ty, rows: ff, cols: d, data: &w[1][e * gb..(e + 1) * gb], packed: false };
                 gemm_rows(&g, &act_g, a0, a1, pg, ff, r0, r1, gate_dot);
                 gemm_rows(&u, &act_g, a0, a1, pu, ff, r0, r1, gate_dot);
             });
@@ -147,7 +147,7 @@ fn main() {
                 let (e, c) = (task / nd, task % nd);
                 let (r0, r1) = (c * d / nd, (c + 1) * d / nd);
                 let (a0, a1) = (start[e], start[e] + cnt[e]);
-                let m = QMat { ty: down_ty(l), rows: d, cols: ff, data: &w[2][e * db..(e + 1) * db] };
+                let m = QMat { ty: down_ty(l), rows: d, cols: ff, data: &w[2][e * db..(e + 1) * db], packed: false };
                 gemm_rows(&m, ah, a0, a1, py, d, r0, r1, down_dot);
             });
             let t2 = Instant::now();

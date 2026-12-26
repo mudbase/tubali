@@ -971,9 +971,10 @@ impl Engine {
         // Embeddings
         let te = &w.token_embd;
         let erb = te.ty.row_bytes(d).ok_or_else(|| Error::Format("bad embedding row".into()))?;
+        let mut raw = vec![0u8; erb];
         for (r, row) in rows.iter().enumerate() {
-            let src = &te.data()[row.tok as usize * erb..(row.tok as usize + 1) * erb];
-            quant::dequantize_row(te.ty, src, &mut s.x[r * d..(r + 1) * d])?;
+            te.row(row.tok as usize, &mut raw)?;
+            quant::dequantize_row(te.ty, &raw, &mut s.x[r * d..(r + 1) * d])?;
             if cfg.embed_scale != 0.0 {
                 s.x[r * d..(r + 1) * d].iter_mut().for_each(|v| *v *= cfg.embed_scale);
             }
@@ -1789,7 +1790,7 @@ fn resident_view<'a>(res: &'a weights::Resident, ff: usize, e: usize) -> ExpertV
     let one = |t: &'a Tensor| {
         let (cols, rows) = (t.shape[0], t.shape[1]);
         let bytes = t.ty.row_bytes(cols).unwrap() * rows;
-        QMat { ty: t.ty, rows, cols, data: &t.data()[e * bytes..(e + 1) * bytes] }
+        QMat { ty: t.ty, rows, cols, data: &t.data()[e * bytes..(e + 1) * bytes], packed: t.packed }
     };
     match (&res.gate_up, &res.gate, &res.up) {
         (Some(gu), _, _) => {
@@ -1842,7 +1843,7 @@ impl MoeCtx<'_> {
         let total_rows: usize = experts.iter().map(|(e, _)| self.count[*e]).sum();
         let target = (self.threads * 3).max(1);
         // gate and up
-        let chunk = ((ff * experts.len()) / target).clamp(16, ff.max(16));
+        let chunk = ((ff * experts.len()) / target).clamp(16, ff.max(16)).next_multiple_of(16);
         let nch = (ff + chunk - 1) / chunk;
         self.pool.run(experts.len() * nch, &|task| {
             let (wi, c) = (task / nch, task % nch);
@@ -1882,7 +1883,7 @@ impl MoeCtx<'_> {
         });
         let t2 = Instant::now();
         // down
-        let chunk = ((d * experts.len()) / target).clamp(16, d.max(16));
+        let chunk = ((d * experts.len()) / target).clamp(16, d.max(16)).next_multiple_of(16);
         let nch = (d + chunk - 1) / chunk;
         let _ = total_rows;
         self.pool.run(experts.len() * nch, &|task| {
@@ -2077,18 +2078,27 @@ fn project_many(
     act: &mut Act,
     outs: &mut [(&Tensor, &mut [f32], usize)],
 ) -> Result<()> {
-    let mut done: Option<quant::ActKind> = None;
-    for (wt, out, rows) in outs.iter_mut() {
+    for (wt, _, rows) in outs.iter() {
         let m = wt.mat();
         if m.cols != cols || m.rows != *rows {
             return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));
         }
-        let kind = act_kind(wt.ty)?;
-        if done != Some(kind) {
-            act.quantize(kind, x, t, cols);
-            done = Some(kind);
+    }
+    // matrices whose weights take the same activation format run in one parallel loop
+    let mut i = 0;
+    while i < outs.len() {
+        let kind = act_kind(outs[i].0.ty)?;
+        let mut j = i + 1;
+        while j < outs.len() && act_kind(outs[j].0.ty)? == kind {
+            j += 1;
         }
-        gemm(pool, &m, act, out, *rows)?;
+        act.quantize(kind, x, t, cols);
+        let group = &mut outs[i..j];
+        let mats: Vec<QMat> = group.iter().map(|(wt, _, _)| wt.mat()).collect();
+        let ldos: Vec<usize> = group.iter().map(|(_, _, rows)| *rows).collect();
+        let mut bufs: Vec<&mut [f32]> = group.iter_mut().map(|(_, out, _)| &mut **out).collect();
+        quant::gemm_many(pool, &mats, act, &mut bufs, &ldos)?;
+        i = j;
     }
     Ok(())
 }

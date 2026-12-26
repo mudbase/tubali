@@ -49,7 +49,7 @@ fn main() {
                 _ => blk[0..2].copy_from_slice(&[0, 0x20]),
             }
         }
-        let m = QMat { ty, rows, cols: n, data: &w };
+        let m = QMat { ty, rows, cols: n, data: &w, packed: false };
         let mut act = Act::default();
         act.quantize(act_kind(ty).unwrap(), &x, toks, n);
         let dot = quant::dot_fn(ty).unwrap();

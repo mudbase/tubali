@@ -663,7 +663,7 @@ impl ExpertCache {
             let data = unsafe {
                 std::slice::from_raw_parts(inner.region.as_ptr().add(base + inner.part_off[i] + inside), p.bytes)
             };
-            QMat { ty: p.ty, rows: p.rows, cols: p.cols, data }
+            QMat { ty: p.ty, rows: p.rows, cols: p.cols, data, packed: false }
         };
         ExpertView { gate: mk(0), up: mk(1), down: mk(2) }
     }

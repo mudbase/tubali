@@ -16,7 +16,7 @@ fn main() {
     let x: Vec<f32> = (0..toks * n).map(|i| ((i * 7919 % 1000) as f32 / 500.0) - 1.0).collect();
     let mut act = Act::new();
     act.quantize(act_kind(ty).unwrap(), &x, toks, n);
-    let m = QMat { ty, rows, cols: n, data: &w };
+    let m = QMat { ty, rows, cols: n, data: &w, packed: false };
     let dot = quant::dot_fn(ty).unwrap();
     for th in [1usize, 2] {
         let pool = tubali_core::pool::ThreadPool::new(th);

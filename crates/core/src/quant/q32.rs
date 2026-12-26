@@ -267,10 +267,11 @@ struct Ahead {
 }
 
 impl Ahead {
+    /// The next group is fetched even past `r1`: the thread usually goes on with the rows
+    /// after its range (see [`super::gemm_many`]), and a prefetch never faults.
     #[inline(always)]
-    fn new(r: usize, rows: usize, r1: usize, rb: usize, steps: usize) -> Ahead {
-        let start = (r + rows) * rb;
-        Ahead { start, len: (r1 * rb).saturating_sub(start).min(rows * rb), steps: steps.max(1) }
+    fn new(r: usize, rows: usize, _r1: usize, rb: usize, steps: usize) -> Ahead {
+        Ahead { start: (r + rows) * rb, len: rows * rb, steps: steps.max(1) }
     }
     #[inline(always)]
     unsafe fn step(&self, w: *const u8, p: usize) {
@@ -825,3 +826,229 @@ amx_entry!(gemm_q4_0_amx, K_Q4_0);
 amx_entry!(gemm_q5_0_amx, K_Q5_0);
 amx_entry!(gemm_iq4_nl_amx, K_IQ4_NL);
 amx_entry!(gemm_mxfp4_amx, K_MXFP4);
+
+// ================================================================ packed groups of rows
+//
+// A Q8_0 matrix held in memory can be laid out for these kernels when it is loaded: per
+// group of 16 rows, per block, 512 bytes holding the 16 rows' values plus 128 (unsigned),
+// 4 values of each row per 64 bytes (exactly an AMX B tile, and 8 VNNI products with no
+// rearranging), then the 16 rows' f16 scales. A group takes the bytes its 16 rows took, so
+// a matrix keeps its size and place, and each thread reads one stream of whole cache lines.
+// The arithmetic is unchanged: these kernels give the bits of all the others.
+
+/// Bytes of one packed block of 16 rows.
+pub const P16_BLOCK_Q8_0: usize = 16 * 34;
+
+/// Lay out 16 Q8_0 rows (row-major at `src`, `rb` bytes each) as one packed group at `dst`.
+pub fn pack16_q8_0(src: &[u8], rb: usize, dst: &mut [u8]) {
+    let nb = rb / 34;
+    assert!(src.len() >= 16 * rb && dst.len() >= 16 * rb);
+    for i in 0..nb {
+        let o = &mut dst[i * P16_BLOCK_Q8_0..(i + 1) * P16_BLOCK_Q8_0];
+        for n in 0..16 {
+            let x = &src[n * rb + i * 34..n * rb + i * 34 + 34];
+            for k in 0..8 {
+                for b in 0..4 {
+                    o[k * 64 + n * 4 + b] = x[2 + 4 * k + b] ^ 0x80;
+                }
+            }
+            o[512 + 2 * n] = x[0];
+            o[512 + 2 * n + 1] = x[1];
+        }
+    }
+}
+
+/// Row `n` (0..16) of a packed group, back in the row-major Q8_0 layout.
+pub fn unpack16_row_q8_0(group: &[u8], rb: usize, n: usize, dst: &mut [u8]) {
+    let nb = rb / 34;
+    for i in 0..nb {
+        let o = &group[i * P16_BLOCK_Q8_0..(i + 1) * P16_BLOCK_Q8_0];
+        let x = &mut dst[i * 34..i * 34 + 34];
+        x[0] = o[512 + 2 * n];
+        x[1] = o[512 + 2 * n + 1];
+        for k in 0..8 {
+            for b in 0..4 {
+                x[2 + 4 * k + b] = o[k * 64 + n * 4 + b] ^ 0x80;
+            }
+        }
+    }
+}
+
+/// Packed Q8_0 rows `r0..r1` (multiples of 16) times activations `a0..a1` (VNNI): each
+/// block's 16 row sums come out of 8 instructions, a lane per row, with no rearranging.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn gemm_p16_q8_0_vnni(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    let gb = 16 * rb;
+    let mut g = r0;
+    if g < r1 {
+        prefetch_l2(w, g * rb, g * rb + gb);
+    }
+    while g < r1 {
+        let gp = w.add(g * rb);
+        let next = (g + 16) * rb;
+        for t in a0..a1 {
+            let y = act.add(t * stride);
+            let mut acc = _mm512_setzero_ps();
+            for i in 0..nb {
+                if t == a0 {
+                    // the next group, a slice per block (a prefetch never faults)
+                    prefetch_l2(w, next + gb * i / nb, next + gb * (i + 1) / nb);
+                }
+                let b = gp.add(i * P16_BLOCK_Q8_0);
+                let ya = y.add(i * 40);
+                let mut s0 = _mm512_setzero_si512();
+                let mut s1 = _mm512_setzero_si512();
+                for k in (0..8).step_by(2) {
+                    let x0 = std::ptr::read_unaligned(ya.add(8 + 4 * k) as *const i32);
+                    let x1 = std::ptr::read_unaligned(ya.add(12 + 4 * k) as *const i32);
+                    s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(b.add(k * 64) as *const _), _mm512_set1_epi32(x0));
+                    s1 = _mm512_dpbusd_epi32(
+                        s1,
+                        _mm512_loadu_si512(b.add(k * 64 + 64) as *const _),
+                        _mm512_set1_epi32(x1),
+                    );
+                }
+                let s = _mm512_sub_epi32(_mm512_add_epi32(s0, s1), _mm512_set1_epi32(128 * act_isum(ya)));
+                let dw = _mm512_cvtph_ps(_mm256_loadu_si256(b.add(512) as *const __m256i));
+                acc = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(s), dw), _mm512_set1_ps(rdf32(ya)), acc);
+            }
+            _mm512_storeu_ps(out.add(t * ldo + g), acc);
+        }
+        g += 16;
+    }
+}
+
+/// `C = A . B` for one block with unsigned B (packed weights).
+#[inline(always)]
+unsafe fn amx_block_u<const ODD: bool>(a: *const u8, sa: usize, b: *const u8) {
+    use std::arch::asm;
+    if ODD {
+        asm!(
+            "tileloadd tmm1, [{a} + {sa}*1]",
+            "tileloadd tmm3, [{b} + {sb}*1]",
+            "tilezero tmm5",
+            "tdpbsud tmm5, tmm1, tmm3",
+            a = in(reg) a, sa = in(reg) sa, b = in(reg) b, sb = in(reg) 64usize,
+            options(nostack, readonly)
+        );
+    } else {
+        asm!(
+            "tileloadd tmm0, [{a} + {sa}*1]",
+            "tileloadd tmm2, [{b} + {sb}*1]",
+            "tilezero tmm4",
+            "tdpbsud tmm4, tmm0, tmm2",
+            a = in(reg) a, sa = in(reg) sa, b = in(reg) b, sb = in(reg) 64usize,
+            options(nostack, readonly)
+        );
+    }
+}
+
+/// The float steps for block `i` of packed weights: the sums less `128 * sum(a)` (in
+/// `corr`, 16 tokens' worth for this block), then the usual steps.
+#[inline(always)]
+unsafe fn amx_scale_u(
+    acc: &mut [__m512; 16],
+    c: *const i32,
+    corr: *const i32,
+    dw: __m512,
+    act: *const u8,
+    sa: usize,
+    i: usize,
+) {
+    for (m, am) in acc.iter_mut().enumerate() {
+        let cv = _mm512_sub_epi32(_mm512_load_si512(c.add(m * 16) as *const _), _mm512_set1_epi32(*corr.add(m)));
+        let r = _mm512_mul_ps(_mm512_cvtepi32_ps(cv), dw);
+        *am = _mm512_fmadd_ps(r, _mm512_set1_ps(rdf32(act.add(m * sa + i * 40))), *am);
+    }
+}
+
+/// Packed Q8_0 rows `r0..r1` (multiples of 16) times activations `a0..a1` on AMX: the
+/// packed blocks are the B tiles.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn gemm_p16_q8_0_amx(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    use std::arch::asm;
+    let cfg = tile_cfg();
+    asm!("ldtilecfg [{}]", in(reg) cfg.0.as_ptr(), options(nostack, readonly));
+    // 128 * sum(a) for every token and block ([block][token], tokens padded to 16), two
+    // blocks of sums, and a last, partial group of 16 activations
+    let nt = (a1 - a0).div_ceil(16) * 16;
+    let csz = nb * nt * 4;
+    let buf = scratch(csz + 2048 + 16 * stride);
+    let corr = buf as *mut i32;
+    let cb = buf.add(csz) as *mut i32;
+    let pad = buf.add(csz + 2048);
+    for i in 0..nb {
+        for t in 0..nt {
+            *corr.add(i * nt + t) = if a0 + t < a1 { 128 * act_isum(act.add((a0 + t) * stride + i * 40)) } else { 0 };
+        }
+    }
+    let mut g = r0;
+    while g < r1 {
+        let gp = w.add(g * rb);
+        let mut t0 = a0;
+        while t0 < a1 {
+            let mm = (a1 - t0).min(16);
+            let ap = if mm == 16 {
+                act.add(t0 * stride)
+            } else {
+                std::ptr::write_bytes(pad, 0, 16 * stride);
+                std::ptr::copy_nonoverlapping(act.add(t0 * stride), pad, mm * stride);
+                pad as *const u8
+            };
+            let ct = corr.add(t0 - a0);
+            let mut acc = [_mm512_setzero_ps(); 16];
+            for i in 0..nb {
+                let ai = ap.add(i * 40 + 8);
+                let bi = gp.add(i * P16_BLOCK_Q8_0);
+                if i & 1 == 0 {
+                    amx_block_u::<false>(ai, stride, bi);
+                } else {
+                    amx_block_u::<true>(ai, stride, bi);
+                }
+                if i > 0 {
+                    let j = i - 1;
+                    let dw = _mm512_cvtph_ps(_mm256_loadu_si256(gp.add(j * P16_BLOCK_Q8_0 + 512) as *const __m256i));
+                    amx_scale_u(&mut acc, cb.add((j & 1) * 256), ct.add(j * nt), dw, ap, stride, j);
+                }
+                if i & 1 == 0 {
+                    amx_store::<false>(cb);
+                } else {
+                    amx_store::<true>(cb.add(256));
+                }
+            }
+            let j = nb - 1;
+            let dw = _mm512_cvtph_ps(_mm256_loadu_si256(gp.add(j * P16_BLOCK_Q8_0 + 512) as *const __m256i));
+            amx_scale_u(&mut acc, cb.add((j & 1) * 256), ct.add(j * nt), dw, ap, stride, j);
+            for (m, am) in acc.iter().enumerate().take(mm) {
+                _mm512_storeu_ps(out.add((t0 + m) * ldo + g), *am);
+            }
+            t0 += 16;
+        }
+        g += 16;
+    }
+    asm!("tilerelease", options(nostack, nomem));
+}

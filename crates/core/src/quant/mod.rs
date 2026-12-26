@@ -360,6 +360,8 @@ pub struct QMat<'a> {
     pub rows: usize,
     pub cols: usize,
     pub data: &'a [u8],
+    /// Laid out in packed groups of 16 rows ([`pack_rows`]) rather than row by row.
+    pub packed: bool,
 }
 
 impl<'a> QMat<'a> {
@@ -370,7 +372,7 @@ impl<'a> QMat<'a> {
         if data.len() < rb * rows {
             return Err(Error::Format(format!("matrix data is {} bytes, expected {}", data.len(), rb * rows)));
         }
-        Ok(QMat { ty, rows, cols, data })
+        Ok(QMat { ty, rows, cols, data, packed: false })
     }
     #[inline(always)]
     pub fn row_bytes(&self) -> usize {
@@ -394,6 +396,23 @@ pub fn gemm_rows(
 ) {
     let rb = w.row_bytes();
     let base = w.data.as_ptr();
+    if w.packed {
+        // packed groups: rows come in whole groups (callers split at multiples of 16)
+        assert!(r0 % 16 == 0 && (r1 % 16 == 0 || r1 == w.rows) && r1 <= w.rows && a1 <= act.rows);
+        #[cfg(target_arch = "x86_64")]
+        if a1 > a0 {
+            let nb = w.cols / w.ty.block_size();
+            let f: q32::GemmFn = if a1 >= a0 + AMX_MIN && crate::simd_x86_amx() {
+                q32::gemm_p16_q8_0_amx
+            } else {
+                q32::gemm_p16_q8_0_vnni
+            };
+            // SAFETY: matrices are packed only where these kernels run (see `can_pack`); rows
+            // and activations are in range; each task has its own outputs.
+            unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if !scalar_forced() && a1 > a0 {
         assert!(r1 <= w.rows && a1 <= act.rows);
@@ -441,6 +460,61 @@ pub fn gemm_rows(
         }
         t0 = t1;
     }
+}
+
+/// Whether matrices of `ty` with `rows` rows can be packed for this CPU's kernels (they are
+/// then used only through [`gemm`], [`gemm_many`], [`gemm_rows`] and [`packed_row`]).
+pub fn can_pack(ty: GgmlType, rows: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ty == GgmlType::Q8_0 && rows % 16 == 0 && rows > 0 && crate::simd_x86_vnni() && !scalar_forced()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ty, rows);
+        false
+    }
+}
+
+/// Pack a `rows` x `cols` matrix of `ty` in place (see [`can_pack`]).
+pub fn pack_rows(ty: GgmlType, data: &mut [u8], rows: usize, cols: usize) -> Result<()> {
+    if !can_pack(ty, rows) {
+        return Err(Error::Unsupported(format!("packing {rows} rows of {ty}")));
+    }
+    let rb = ty.row_bytes(cols).ok_or_else(|| Error::Format("bad row size".into()))?;
+    if data.len() < rows * rb {
+        return Err(Error::Format("matrix data too short".into()));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut tmp = vec![0u8; 16 * rb];
+        for g in 0..rows / 16 {
+            let grp = &mut data[g * 16 * rb..(g + 1) * 16 * rb];
+            tmp.copy_from_slice(grp);
+            q32::pack16_q8_0(&tmp, rb, grp);
+        }
+    }
+    Ok(())
+}
+
+/// Row `r` of a matrix in the row-major ggml layout, whether it is packed or not.
+pub fn packed_row(ty: GgmlType, data: &[u8], cols: usize, packed: bool, r: usize, dst: &mut [u8]) -> Result<()> {
+    let rb = ty.row_bytes(cols).ok_or_else(|| Error::Format("bad row size".into()))?;
+    let src = data.get(if packed { (r / 16) * 16 * rb..(r / 16 + 1) * 16 * rb } else { r * rb..(r + 1) * rb });
+    let src = src.ok_or_else(|| Error::Format("row outside the matrix".into()))?;
+    if dst.len() < rb {
+        return Err(Error::Format("row buffer too short".into()));
+    }
+    if !packed {
+        dst[..rb].copy_from_slice(src);
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if ty == GgmlType::Q8_0 {
+        q32::unpack16_row_q8_0(src, rb, r % 16, dst);
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!("packed rows of {ty}")))
 }
 
 /// The AMX batch kernel for `ty`, if the CPU has AMX and `ty` has one.
@@ -566,40 +640,79 @@ fn scalar_forced() -> bool {
 
 /// `out[t*ldo + r] = dot(w[r], act[t])` for every row and activation, using the pool.
 pub fn gemm(pool: &ThreadPool, w: &QMat, act: &Act, out: &mut [f32], ldo: usize) -> Result<()> {
-    let kind = act_kind(w.ty)?;
-    if kind != act.kind || act.cols != w.cols {
-        return Err(Error::Format(format!(
-            "activation ({:?}, {} cols) does not fit weights ({}, {} cols)",
-            act.kind, act.cols, w.ty, w.cols
-        )));
+    gemm_many(pool, &[*w], act, &mut [out], &[ldo])
+}
+
+/// Several matrices that read the same activations (a layer's Q, K and V, or its gate and
+/// up projections), in one parallel loop: `outs[k][t*ldos[k] + r] = dot(mats[k][r], act[t])`.
+///
+/// The rows of all the matrices are cut into units of whole 16-row groups, and each thread
+/// takes a contiguous run of units (so the weights it reads form one stream that can be
+/// fetched ahead), then helps the others with what is left of theirs.
+pub fn gemm_many(pool: &ThreadPool, mats: &[QMat], act: &Act, outs: &mut [&mut [f32]], ldos: &[usize]) -> Result<()> {
+    assert!(mats.len() == outs.len() && mats.len() == ldos.len());
+    let mut dots = Vec::with_capacity(mats.len());
+    let mut outps = Vec::with_capacity(mats.len());
+    let mut work = 0usize;
+    for ((w, out), &ldo) in mats.iter().zip(outs.iter_mut()).zip(ldos) {
+        let kind = act_kind(w.ty)?;
+        if kind != act.kind || act.cols != w.cols {
+            return Err(Error::Format(format!(
+                "activation ({:?}, {} cols) does not fit weights ({}, {} cols)",
+                act.kind, act.cols, w.ty, w.cols
+            )));
+        }
+        if act.rows > 0 {
+            assert!(ldo >= w.rows && out.len() >= (act.rows - 1) * ldo + w.rows);
+        }
+        dots.push(dot_fn(w.ty)?);
+        outps.push(SyncPtr::new(out.as_mut_ptr()));
+        work += w.rows * w.cols * act.rows;
     }
-    if act.rows == 0 {
+    let n = act.rows;
+    if n == 0 {
         return Ok(());
     }
-    assert!(ldo >= w.rows && out.len() >= (act.rows - 1) * ldo + w.rows);
-    let dot = dot_fn(w.ty)?;
-    let outp = SyncPtr::new(out.as_mut_ptr());
-    let work = w.rows * w.cols * act.rows;
     let threads = pool.active();
     if work < 1 << 15 || threads == 1 {
-        gemm_rows(w, act, 0, act.rows, outp, ldo, 0, w.rows, dot);
+        for (k, w) in mats.iter().enumerate() {
+            gemm_rows(w, act, 0, n, outps[k], ldos[k], 0, w.rows, dots[k]);
+        }
         return Ok(());
     }
-    // Enough chunks for load balancing, each a whole number of 16-row groups (the batch and
-    // many-row kernels work on 16 rows at a time) where the matrix allows.
-    let groups = w.rows / 16;
-    let n = act.rows;
-    if groups >= threads {
-        let chunks = (threads * 4).min(groups).max(1);
-        let rows = w.rows;
-        pool.run_ranges(groups, chunks, &|a, b| {
-            let end = if b == groups { rows } else { b * 16 };
-            gemm_rows(w, act, 0, n, outp, ldo, a * 16, end, dot)
-        });
-    } else {
-        let chunks = (threads * 4).min((w.rows + 7) / 8).max(1);
-        pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, 0, n, outp, ldo, a, b, dot));
+    // Units of `ug` groups of 16 rows (a matrix's leftover rows go with its last unit; a
+    // matrix of fewer than 16 rows is one unit), about 8 per thread.
+    let groups: usize = mats.iter().map(|w| (w.rows / 16).max(1)).sum();
+    let ug = (groups / (threads * 8)).max(1);
+    let mut units: Vec<(usize, usize, usize)> = Vec::new();
+    for (k, w) in mats.iter().enumerate() {
+        let g = (w.rows / 16).max(1);
+        let mut a = 0;
+        while a < g {
+            let b = (a + ug).min(g);
+            let r1 = if b == g { w.rows } else { b * 16 };
+            units.push((k, a * 16, r1));
+            a = b;
+        }
     }
+    let parts = threads.min(units.len());
+    let seg = |p: usize| (p * units.len() / parts, (p + 1) * units.len() / parts);
+    let cursors: Vec<std::sync::atomic::AtomicUsize> =
+        (0..parts).map(|p| std::sync::atomic::AtomicUsize::new(seg(p).0)).collect();
+    let run_seg = |q: usize| loop {
+        let u = cursors[q].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if u >= seg(q).1 {
+            break;
+        }
+        let (k, r0, r1) = units[u];
+        gemm_rows(&mats[k], act, 0, n, outps[k], ldos[k], r0, r1, dots[k]);
+    };
+    pool.run(parts, &|p| {
+        run_seg(p);
+        for q in (p + 1..parts).chain(0..p) {
+            run_seg(q);
+        }
+    });
     Ok(())
 }
 
@@ -749,6 +862,58 @@ mod tests {
                     assert!((f - refv).abs() / norm < 1e-5, "{ty} fast {f} vs ref {refv} (n={n})");
                 }
             }
+        }
+    }
+
+    /// Packed Q8_0 matrices give the bits of the scalar kernel, one token or many, and
+    /// their rows read back as stored.
+    #[test]
+    fn packed_rows_match_scalar_exactly() {
+        let ty = GgmlType::Q8_0;
+        if !can_pack(ty, 16) {
+            return;
+        }
+        let mut rng = Rng(77);
+        for &(rows, cols, toks) in
+            &[(32usize, 512usize, 1usize), (48, 1024, 2), (16, 544, 40), (64, 96, 17), (32, 256, 5)]
+        {
+            let data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
+            let mut packed = data.clone();
+            pack_rows(ty, &mut packed, rows, cols).unwrap();
+            let rb = ty.row_bytes(cols).unwrap();
+            let mut row = vec![0u8; rb];
+            for r in 0..rows {
+                packed_row(ty, &packed, cols, true, r, &mut row).unwrap();
+                assert_eq!(&row[..], &data[r * rb..(r + 1) * rb], "row {r} of {rows}x{cols}");
+            }
+            let x: Vec<f32> = (0..toks * cols).map(|_| rng.f() * 2.0).collect();
+            let mut act = Act::new();
+            act.quantize(ActKind::Q8, &x, toks, cols);
+            let refdot = scalar_dot_fn(ty).unwrap();
+            let expect: Vec<f32> = (0..toks * rows)
+                .map(|i| unsafe { refdot(cols, data.as_ptr().add((i % rows) * rb), act.row_ptr(i / rows)) })
+                .collect();
+            let w = QMat { ty, rows, cols, data: &packed, packed: true };
+            for (r0, r1) in [(0, rows), (16, rows)] {
+                let mut out = expect.clone();
+                for t in 0..toks {
+                    out[t * rows + r0..t * rows + r1].fill(f32::NAN);
+                }
+                gemm_rows(&w, &act, 0, toks, SyncPtr::new(out.as_mut_ptr()), rows, r0, r1, dot_fn(ty).unwrap());
+                for (i, (g, e)) in out.iter().zip(&expect).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "{rows}x{cols}, {toks} tokens: row {} token {}",
+                        i % rows,
+                        i / rows
+                    );
+                }
+            }
+            let pool = ThreadPool::new(3);
+            let mut out = vec![f32::NAN; toks * rows];
+            gemm(&pool, &w, &act, &mut out, rows).unwrap();
+            assert!(out.iter().zip(&expect).all(|(g, e)| g.to_bits() == e.to_bits()));
         }
     }
 

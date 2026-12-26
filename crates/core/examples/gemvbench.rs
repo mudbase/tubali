@@ -41,7 +41,7 @@ fn main() {
                 let t = Instant::now();
                 for _ in 0..passes {
                     for m in 0..nmat {
-                        let q = QMat { ty, rows: mrows, cols, data: &w[m * mbytes..(m + 1) * mbytes] };
+                        let q = QMat { ty, rows: mrows, cols, data: &w[m * mbytes..(m + 1) * mbytes], packed: false };
                         quant::gemm(&pool, &q, &act, &mut out, mrows).unwrap();
                     }
                 }
