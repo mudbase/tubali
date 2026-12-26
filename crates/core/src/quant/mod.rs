@@ -14,7 +14,7 @@ pub mod kq;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 #[cfg(target_arch = "x86_64")]
-mod tiled;
+pub mod q32;
 
 use crate::aligned::AlignedBuf;
 use crate::pool::{SyncPtr, ThreadPool};
@@ -25,7 +25,8 @@ use crate::{Error, GgmlType, Result};
 pub enum ActKind {
     /// Plain f32 (for F32, F16 and BF16 weights).
     F32,
-    /// 40-byte blocks of 32: f32 scale, f32 scale*sum, 32 signed bytes (for Q4_0..Q8_0).
+    /// 40-byte blocks of 32: f32 scale, f16 scale*sum, the exact i16 sum, 32 signed bytes
+    /// (for Q4_0..Q8_0, IQ4_NL and MXFP4).
     Q8,
     /// ggml's 292-byte block_q8_K (for the K-quants).
     Q8K,
@@ -68,14 +69,14 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             F32 => Some(avx2::dot_f32),
             F16 => Some(avx2::dot_f16),
             BF16 => Some(avx2::dot_bf16),
-            Q4_0 => Some(avx2::dot_q4_0),
-            Q5_0 => Some(avx2::dot_q5_0),
-            Q8_0 => Some(avx2::dot_q8_0),
+            Q4_0 => Some(q32::dot_q4_0),
+            Q5_0 => Some(q32::dot_q5_0),
+            Q8_0 => Some(q32::dot_q8_0),
             Q4_K => Some(kq::dot_q4_k),
             Q5_K => Some(kq::dot_q5_k),
             Q6_K => Some(kq::dot_q6_k),
-            IQ4_NL => Some(avx2::dot_iq4_nl),
-            MXFP4 => Some(avx2::dot_mxfp4),
+            IQ4_NL => Some(q32::dot_iq4_nl),
+            MXFP4 => Some(q32::dot_mxfp4),
             IQ4_XS => Some(avx2::dot_iq4_xs),
             IQ2_XXS => Some(avx2::dot_iq2_xxs),
             IQ2_XS => Some(avx2::dot_iq2_xs),
@@ -393,15 +394,25 @@ pub fn gemm_rows(
 ) {
     let rb = w.row_bytes();
     let base = w.data.as_ptr();
-    // Batches: unpack each weight block once for all activations (same results bit for bit).
     #[cfg(target_arch = "x86_64")]
-    if a1 >= a0 + TILED_MIN && !scalar_forced() {
-        if let Some(f) = tiled_fn(w.ty) {
-            assert!(r1 <= w.rows && a1 <= act.rows);
-            let nb = w.cols / w.ty.block_size();
-            // SAFETY: tiled_fn checked the CPU features; rows and activations are in range;
-            // callers give each task its own (row, activation) outputs.
-            unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
+    if !scalar_forced() && a1 > a0 {
+        assert!(r1 <= w.rows && a1 <= act.rows);
+        let nb = w.cols / w.ty.block_size();
+        // Batches: unpack each weight block once for all activations (same results bit for bit).
+        if a1 >= a0 + TILED_MIN {
+            if let Some(f) = tiled_fn(w.ty) {
+                // SAFETY: tiled_fn checked the CPU features; rows and activations are in
+                // range; callers give each task its own (row, activation) outputs.
+                unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
+                return;
+            }
+        }
+        // One or two activations: many rows at a time (same results bit for bit).
+        if let Some(f) = gemv_fn(w.ty) {
+            for t in a0..a1 {
+                // SAFETY: as above; row t's outputs are out[t*ldo + r0..r1].
+                unsafe { f(base, rb, nb, act.row_ptr(t), out.add(t * ldo), r0, r1) };
+            }
             return;
         }
     }
@@ -425,31 +436,55 @@ pub fn gemm_rows(
     }
 }
 
-/// The fastest batch kernel for `ty` on this CPU, if there is one.
+/// The fastest kernel for many weight rows times one activation row, if `ty` has one.
 #[cfg(target_arch = "x86_64")]
-pub fn tiled_fn(ty: GgmlType) -> Option<tiled::GemmFn> {
+pub fn gemv_fn(ty: GgmlType) -> Option<q32::GemvFn> {
     use GgmlType::*;
     if !crate::simd_x86() {
         return None;
     }
     let vnni = crate::simd_x86_vnni();
-    let f: tiled::GemmFn = match ty {
+    let f: q32::GemvFn = match ty {
+        Q8_0 if vnni => q32::gemv_q8_0_vnni,
+        Q8_0 => q32::gemv_q8_0,
+        Q4_0 if vnni => q32::gemv_q4_0_vnni,
+        Q4_0 => q32::gemv_q4_0,
+        Q5_0 if vnni => q32::gemv_q5_0_vnni,
+        Q5_0 => q32::gemv_q5_0,
+        IQ4_NL if vnni => q32::gemv_iq4_nl_vnni,
+        IQ4_NL => q32::gemv_iq4_nl,
+        MXFP4 if vnni => q32::gemv_mxfp4_vnni,
+        MXFP4 => q32::gemv_mxfp4,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// The fastest batch kernel for `ty` on this CPU, if there is one.
+#[cfg(target_arch = "x86_64")]
+pub fn tiled_fn(ty: GgmlType) -> Option<q32::GemmFn> {
+    use GgmlType::*;
+    if !crate::simd_x86() {
+        return None;
+    }
+    let vnni = crate::simd_x86_vnni();
+    let f: q32::GemmFn = match ty {
         Q4_K if vnni => kq::gemm_q4_k_vnni,
         Q4_K => kq::gemm_q4_k,
         Q5_K if vnni => kq::gemm_q5_k_vnni,
         Q5_K => kq::gemm_q5_k,
         Q6_K if vnni => kq::gemm_q6_k_vnni,
         Q6_K => kq::gemm_q6_k,
-        Q8_0 if vnni => tiled::gemm_q8_0_vnni,
-        Q8_0 => tiled::gemm_q8_0,
-        Q4_0 if vnni => tiled::gemm_q4_0_vnni,
-        Q4_0 => tiled::gemm_q4_0,
-        Q5_0 if vnni => tiled::gemm_q5_0_vnni,
-        Q5_0 => tiled::gemm_q5_0,
-        IQ4_NL if vnni => tiled::gemm_iq4_nl_vnni,
-        IQ4_NL => tiled::gemm_iq4_nl,
-        MXFP4 if vnni => tiled::gemm_mxfp4_vnni,
-        MXFP4 => tiled::gemm_mxfp4,
+        Q8_0 if vnni => q32::gemm_q8_0_vnni,
+        Q8_0 => q32::gemm_q8_0,
+        Q4_0 if vnni => q32::gemm_q4_0_vnni,
+        Q4_0 => q32::gemm_q4_0,
+        Q5_0 if vnni => q32::gemm_q5_0_vnni,
+        Q5_0 => q32::gemm_q5_0,
+        IQ4_NL if vnni => q32::gemm_iq4_nl_vnni,
+        IQ4_NL => q32::gemm_iq4_nl,
+        MXFP4 if vnni => q32::gemm_mxfp4_vnni,
+        MXFP4 => q32::gemm_mxfp4,
         _ => return None,
     };
     Some(f)
@@ -521,10 +556,21 @@ pub fn gemm(pool: &ThreadPool, w: &QMat, act: &Act, out: &mut [f32], ldo: usize)
         gemm_rows(w, act, 0, act.rows, outp, ldo, 0, w.rows, dot);
         return Ok(());
     }
-    // Enough chunks for load balancing, each a few rows at least.
-    let chunks = (threads * 4).min((w.rows + 7) / 8).max(1);
+    // Enough chunks for load balancing, each a whole number of 16-row groups (the batch and
+    // many-row kernels work on 16 rows at a time) where the matrix allows.
+    let groups = w.rows / 16;
     let n = act.rows;
-    pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, 0, n, outp, ldo, a, b, dot));
+    if groups >= threads {
+        let chunks = (threads * 4).min(groups).max(1);
+        let rows = w.rows;
+        pool.run_ranges(groups, chunks, &|a, b| {
+            let end = if b == groups { rows } else { b * 16 };
+            gemm_rows(w, act, 0, n, outp, ldo, a * 16, end, dot)
+        });
+    } else {
+        let chunks = (threads * 4).min((w.rows + 7) / 8).max(1);
+        pool.run_ranges(w.rows, chunks, &|a, b| gemm_rows(w, act, 0, n, outp, ldo, a, b, dot));
+    }
     Ok(())
 }
 
@@ -696,7 +742,7 @@ mod tests {
         let kq_shapes: &[(usize, usize, usize)] =
             &[(37, 512, 70), (9, 1024, 3), (16, 256, 5), (70, 768, 17), (8, 256, 16)];
         // Q8_0/Q4_0 blocks are 32 wide: 544 and 96 columns give odd block counts
-        let q0: &[(usize, usize, usize)] = &[(37, 512, 70), (9, 544, 3), (16, 96, 5), (5, 1024, 66)];
+        let q0: &[(usize, usize, usize)] = &[(37, 512, 70), (9, 544, 3), (16, 96, 5), (5, 1024, 66), (40, 544, 17)];
         for &ty in &[
             GgmlType::Q4_K,
             GgmlType::Q5_K,
@@ -724,8 +770,8 @@ mod tests {
                 let mut act = Act::new();
                 act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
                 let rb = w.row_bytes();
-                // the reference: the scalar kernel for K-quants, the fast single-row kernel otherwise
-                let refdot = if kquant { scalar_dot_fn(ty).unwrap() } else { dot_fn(ty).unwrap() };
+                // the reference: the scalar kernel (every kernel computes its definition)
+                let refdot = scalar_dot_fn(ty).unwrap();
                 let expect: Vec<f32> = (0..toks * rows)
                     .map(|i| unsafe { refdot(cols, data.as_ptr().add((i % rows) * rb), act.row_ptr(i / rows)) })
                     .collect();
@@ -757,18 +803,18 @@ mod tests {
                 if crate::simd_x86() {
                     let nb = cols / ty.block_size();
                     let vnni = crate::simd_x86_vnni();
-                    let variants: Vec<(&str, tiled::GemmFn, bool)> = match ty {
+                    let variants: Vec<(&str, q32::GemmFn, bool)> = match ty {
                         GgmlType::Q4_K => vec![("avx2", kq::gemm_q4_k, true), ("vnni", kq::gemm_q4_k_vnni, vnni)],
                         GgmlType::Q5_K => vec![("avx2", kq::gemm_q5_k, true), ("vnni", kq::gemm_q5_k_vnni, vnni)],
                         GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
-                        GgmlType::Q8_0 => vec![("avx2", tiled::gemm_q8_0, true), ("vnni", tiled::gemm_q8_0_vnni, vnni)],
-                        GgmlType::Q4_0 => vec![("avx2", tiled::gemm_q4_0, true), ("vnni", tiled::gemm_q4_0_vnni, vnni)],
-                        GgmlType::Q5_0 => vec![("avx2", tiled::gemm_q5_0, true), ("vnni", tiled::gemm_q5_0_vnni, vnni)],
+                        GgmlType::Q8_0 => vec![("avx2", q32::gemm_q8_0, true), ("vnni", q32::gemm_q8_0_vnni, vnni)],
+                        GgmlType::Q4_0 => vec![("avx2", q32::gemm_q4_0, true), ("vnni", q32::gemm_q4_0_vnni, vnni)],
+                        GgmlType::Q5_0 => vec![("avx2", q32::gemm_q5_0, true), ("vnni", q32::gemm_q5_0_vnni, vnni)],
                         GgmlType::IQ4_NL => {
-                            vec![("avx2", tiled::gemm_iq4_nl, true), ("vnni", tiled::gemm_iq4_nl_vnni, vnni)]
+                            vec![("avx2", q32::gemm_iq4_nl, true), ("vnni", q32::gemm_iq4_nl_vnni, vnni)]
                         }
                         GgmlType::MXFP4 => {
-                            vec![("avx2", tiled::gemm_mxfp4, true), ("vnni", tiled::gemm_mxfp4_vnni, vnni)]
+                            vec![("avx2", q32::gemm_mxfp4, true), ("vnni", q32::gemm_mxfp4_vnni, vnni)]
                         }
                         _ => vec![],
                     };
@@ -797,6 +843,40 @@ mod tests {
                                     r1,
                                 )
                             };
+                            check(name, &out);
+                        }
+                    }
+                    // many rows times one activation
+                    let gemvs: Vec<(&str, q32::GemvFn, bool)> = match ty {
+                        GgmlType::Q8_0 => {
+                            vec![("gemv avx2", q32::gemv_q8_0, true), ("gemv vnni", q32::gemv_q8_0_vnni, vnni)]
+                        }
+                        GgmlType::Q4_0 => {
+                            vec![("gemv avx2", q32::gemv_q4_0, true), ("gemv vnni", q32::gemv_q4_0_vnni, vnni)]
+                        }
+                        GgmlType::Q5_0 => {
+                            vec![("gemv avx2", q32::gemv_q5_0, true), ("gemv vnni", q32::gemv_q5_0_vnni, vnni)]
+                        }
+                        GgmlType::IQ4_NL => {
+                            vec![("gemv avx2", q32::gemv_iq4_nl, true), ("gemv vnni", q32::gemv_iq4_nl_vnni, vnni)]
+                        }
+                        GgmlType::MXFP4 => {
+                            vec![("gemv avx2", q32::gemv_mxfp4, true), ("gemv vnni", q32::gemv_mxfp4_vnni, vnni)]
+                        }
+                        _ => vec![],
+                    };
+                    for (name, f, on) in gemvs {
+                        if !on {
+                            continue;
+                        }
+                        for (r0, r1) in [(0, rows), (rows / 3, rows - rows / 4)] {
+                            let mut out = expect.clone();
+                            for t in 0..toks {
+                                out[t * rows + r0..t * rows + r1].fill(f32::NAN);
+                                unsafe {
+                                    f(data.as_ptr(), rb, nb, act.row_ptr(t), out.as_mut_ptr().add(t * rows), r0, r1)
+                                };
+                            }
                             check(name, &out);
                         }
                     }

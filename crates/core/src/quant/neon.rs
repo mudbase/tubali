@@ -9,7 +9,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use super::scalar::{iq4_xs_scale, k4_scales_mins, rd16, rdf32, KVALUES_IQ4NL, KVALUES_MXFP4};
+use super::scalar::{iq4_xs_scale, k4_scales_mins, q32_step, rd16, rdf32, KVALUES_IQ4NL, KVALUES_MXFP4};
 use crate::f16::{bf16_to_f32, f16_to_f32};
 use std::arch::aarch64::*;
 
@@ -90,7 +90,7 @@ unsafe fn q8_0_body<I: Isa>(n: usize, w: *const u8, a: *const u8) -> f32 {
         let x = w.add(i * 34);
         let y = a.add(i * 40);
         let s = isum32::<I>(vld1q_s8(x.add(2) as *const i8), vld1q_s8(x.add(18) as *const i8), y.add(8) as *const i8);
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -106,7 +106,7 @@ unsafe fn q4_0_body<I: Isa>(n: usize, w: *const u8, a: *const u8) -> f32 {
         let lo = vsubq_s8(vreinterpretq_s8_u8(lo), eight);
         let hi = vsubq_s8(vreinterpretq_s8_u8(hi), eight);
         let s = isum32::<I>(lo, hi, y.add(8) as *const i8);
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -122,7 +122,7 @@ unsafe fn table32<I: Isa, const MX: bool>(n: usize, w: *const u8, a: *const u8) 
         let (lo, hi) = nibbles(x.add(qo));
         let s = isum32::<I>(vqtbl1q_s8(table, lo), vqtbl1q_s8(table, hi), y.add(8) as *const i8);
         let dw = if MX { super::scalar::e8m0_half(*x) } else { f16_to_f32(rd16(x)) };
-        sum += dw * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, dw, rdf32(y));
     }
     sum
 }
@@ -156,7 +156,7 @@ unsafe fn q5_0_body<I: Isa>(n: usize, w: *const u8, a: *const u8) -> f32 {
         let lo = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, high_bits16(qh as u16))), sixteen);
         let hi = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(hi, high_bits16((qh >> 16) as u16))), sixteen);
         let s = isum32::<I>(lo, hi, y.add(8) as *const i8);
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }

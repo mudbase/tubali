@@ -1,0 +1,602 @@
+//! The 32-value block formats on x86: Q8_0, Q4_0, Q5_0, IQ4_NL and MXFP4 weights times Q8
+//! activations.
+//!
+//! Every kernel here, and the scalar and NEON ones, computes one definition. For each block
+//! of a weight row and an activation row, the sum `s = sum(q * a)` is an exact integer, and
+//! then, block after block,
+//!
+//!   acc = fma(f32(s) * d_w, d_a, acc)
+//!
+//! (see [`super::scalar::q32_step`]). Integer sums come out the same whatever instructions
+//! add them up, and the float steps are fixed, so every kernel gives the same bits on every
+//! CPU, and a row's result never depends on whether it was computed alone (generation) or
+//! in a batch (prompts, checking guesses).
+//!
+//! - `dot_*`: one weight row times one activation row (AVX2).
+//! - `gemv_*`: many weight rows times one activation row. Groups of 16 rows (8 with AVX2
+//!   only) are multiplied side by side and their per-block sums gathered into one vector,
+//!   a lane per row, so the float steps run 16 rows at a time. The next group is fetched
+//!   from memory while the current one is computed.
+//! - `gemm_*`: many weight rows times a few activation rows. Each group of rows is unpacked
+//!   once into a small buffer and reused for every activation.
+//! - `gemm_amx`: batches on Intel AMX (Xeon 4th generation and later): a 16x16 tile of
+//!   products per block per instruction.
+//!
+//! With VNNI the weights are made unsigned by adding `off(K)` to each value, and
+//! `off(K) * sum(a)` (kept exactly in each activation block) is taken off afterwards.
+
+#![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+
+use super::avx2::{q5_0_values, table_nibbles};
+use super::scalar::{act_isum, e8m0_half, q32_step, rd16, rdf32, KVALUES_IQ4NL, KVALUES_MXFP4};
+use crate::f16::f16_to_f32;
+use crate::pool::SyncPtr;
+use std::arch::x86_64::*;
+use std::cell::UnsafeCell;
+
+pub(super) const K_Q8_0: u8 = 0;
+pub(super) const K_Q4_0: u8 = 1;
+pub(super) const K_IQ4_NL: u8 = 2;
+pub(super) const K_MXFP4: u8 = 3;
+pub(super) const K_Q5_0: u8 = 4;
+
+/// The signature every batch kernel shares: weight rows `r0..r1` (`rb` bytes each, `nb`
+/// blocks) times activation rows `a0..a1` (`stride` bytes apart), into `out[t*ldo + r]`.
+pub type GemmFn = unsafe fn(*const u8, usize, usize, *const u8, usize, usize, usize, SyncPtr<f32>, usize, usize, usize);
+
+/// Weight rows `r0..r1` (`rb` bytes each, `nb` blocks) times one activation row, into
+/// `out[r]`.
+pub type GemvFn = unsafe fn(*const u8, usize, usize, *const u8, *mut f32, usize, usize);
+
+/// Bytes of one block.
+#[inline(always)]
+const fn bsize(k: u8) -> usize {
+    match k {
+        K_Q8_0 => 34,
+        K_Q4_0 | K_IQ4_NL => 18,
+        K_MXFP4 => 17,
+        _ => 22,
+    }
+}
+
+/// What [`ublock`] adds to every value to make it unsigned.
+#[inline(always)]
+const fn off(k: u8) -> i32 {
+    match k {
+        K_Q4_0 => 8,
+        K_Q5_0 => 16,
+        _ => 128,
+    }
+}
+
+const fn plus128(t: [i8; 16]) -> [u8; 16] {
+    let mut o = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        o[i] = (t[i] as i16 + 128) as u8;
+        i += 1;
+    }
+    o
+}
+static IQ4NL_U: [u8; 16] = plus128(KVALUES_IQ4NL);
+static MXFP4_U: [u8; 16] = plus128(KVALUES_MXFP4);
+
+/// The weight scale of the block at `x`.
+#[inline(always)]
+unsafe fn wscale<const K: u8>(x: *const u8) -> f32 {
+    if K == K_MXFP4 {
+        e8m0_half(*x)
+    } else {
+        f16_to_f32(rd16(x))
+    }
+}
+
+/// The 32 values of the block at `x`, as signed bytes.
+#[inline(always)]
+unsafe fn sblock<const K: u8>(x: *const u8) -> __m256i {
+    match K {
+        K_Q8_0 => _mm256_loadu_si256(x.add(2) as *const __m256i),
+        K_Q4_0 => {
+            let tmp = _mm_loadu_si128(x.add(2) as *const __m128i);
+            let nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp), _mm256_set1_epi8(0x0f));
+            _mm256_sub_epi8(nib, _mm256_set1_epi8(8))
+        }
+        K_Q5_0 => q5_0_values(x),
+        K_IQ4_NL => table_nibbles(x.add(2), _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i)),
+        _ => table_nibbles(x.add(1), _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i)),
+    }
+}
+
+/// The 32 values of the block at `x` plus `off(K)`, as unsigned bytes.
+#[inline(always)]
+unsafe fn ublock<const K: u8>(x: *const u8) -> __m256i {
+    match K {
+        K_Q8_0 => _mm256_xor_si256(_mm256_loadu_si256(x.add(2) as *const __m256i), _mm256_set1_epi8(-128)),
+        K_Q4_0 => {
+            let tmp = _mm_loadu_si128(x.add(2) as *const __m128i);
+            _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp), _mm256_set1_epi8(0x0f))
+        }
+        K_Q5_0 => _mm256_add_epi8(q5_0_values(x), _mm256_set1_epi8(16)),
+        K_IQ4_NL => table_nibbles(x.add(2), _mm_loadu_si128(IQ4NL_U.as_ptr() as *const __m128i)),
+        _ => table_nibbles(x.add(1), _mm_loadu_si128(MXFP4_U.as_ptr() as *const __m128i)),
+    }
+}
+
+#[inline(always)]
+unsafe fn hsum_epi32(v: __m256i) -> i32 {
+    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+    _mm_cvtsi128_si32(s)
+}
+
+/// Exact sums of products of 32 signed bytes, as 8 lanes of 4 (no VNNI needed).
+#[inline(always)]
+unsafe fn sum8(qx: __m256i, qy: __m256i) -> __m256i {
+    let p = _mm256_maddubs_epi16(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx));
+    _mm256_madd_epi16(p, _mm256_set1_epi16(1))
+}
+
+// ================================================================ one row
+
+#[inline(always)]
+unsafe fn dot_body<const K: u8>(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut acc = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * bsize(K));
+        let y = a.add(i * 40);
+        let s = hsum_epi32(sum8(sblock::<K>(x), _mm256_loadu_si256(y.add(8) as *const __m256i)));
+        acc = q32_step(acc, s, wscale::<K>(x), rdf32(y));
+    }
+    acc
+}
+
+macro_rules! dot_entry {
+    ($name:ident, $k:expr) => {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        pub unsafe fn $name(n: usize, w: *const u8, a: *const u8) -> f32 {
+            dot_body::<{ $k }>(n, w, a)
+        }
+    };
+}
+dot_entry!(dot_q8_0, K_Q8_0);
+dot_entry!(dot_q4_0, K_Q4_0);
+dot_entry!(dot_q5_0, K_Q5_0);
+dot_entry!(dot_iq4_nl, K_IQ4_NL);
+dot_entry!(dot_mxfp4, K_MXFP4);
+
+// ================================================================ scales
+
+/// The 8 weight scales at `w + idx[j]` (AVX2).
+#[inline(always)]
+unsafe fn scales8<const K: u8>(w: *const u8, idx: __m256i) -> __m256 {
+    let g = _mm256_i32gather_epi32::<1>(w as *const i32, idx);
+    if K == K_MXFP4 {
+        let e = _mm256_and_si256(g, _mm256_set1_epi32(0xff));
+        let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+        let small = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
+        let is_small = _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e);
+        _mm256_castsi256_ps(_mm256_blendv_epi8(normal, small, is_small))
+    } else {
+        // the low 16 bits of each lane, packed, as halves
+        let h = _mm256_shuffle_epi8(
+            g,
+            _mm256_setr_epi8(
+                0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1,
+                -1, -1, -1,
+            ),
+        );
+        let h = _mm256_permute4x64_epi64::<0b00_00_10_00>(h);
+        _mm256_cvtph_ps(_mm256_castsi256_si128(h))
+    }
+}
+
+/// The 16 weight scales at `w + idx[j]` (AVX-512).
+#[inline(always)]
+unsafe fn scales16<const K: u8>(w: *const u8, idx: __m512i) -> __m512 {
+    let g = _mm512_i32gather_epi32::<1>(idx, w as *const i32);
+    if K == K_MXFP4 {
+        let e = _mm512_and_si512(g, _mm512_set1_epi32(0xff));
+        let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
+        let small = _mm512_sllv_epi32(_mm512_set1_epi32(0x0020_0000), e);
+        let m = _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2));
+        _mm512_castsi512_ps(_mm512_mask_blend_epi32(m, normal, small))
+    } else {
+        _mm512_cvtph_ps(_mm512_cvtepi32_epi16(g))
+    }
+}
+
+// ================================================================ reductions
+
+/// Eight vectors of 8 partial sums (one vector per row) to one vector of 8 row sums.
+#[inline(always)]
+unsafe fn reduce8(v: &[__m256i; 8]) -> __m256i {
+    let h0 = _mm256_hadd_epi32(v[0], v[1]);
+    let h1 = _mm256_hadd_epi32(v[2], v[3]);
+    let h2 = _mm256_hadd_epi32(v[4], v[5]);
+    let h3 = _mm256_hadd_epi32(v[6], v[7]);
+    let g0 = _mm256_hadd_epi32(h0, h1);
+    let g1 = _mm256_hadd_epi32(h2, h3);
+    _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(g0, g1), _mm256_permute2x128_si256::<0x31>(g0, g1))
+}
+
+/// Sixteen vectors, each 8 partial sums of an even block and 8 of the next (one vector per
+/// row), to the 16 rows' sums of the even block and of the odd block.
+#[inline(always)]
+unsafe fn reduce16(v: &[__m512i; 16]) -> (__m512i, __m512i) {
+    let mut t = [_mm512_setzero_si512(); 8];
+    for k in 0..8 {
+        t[k] = _mm512_add_epi32(
+            _mm512_unpacklo_epi32(v[2 * k], v[2 * k + 1]),
+            _mm512_unpackhi_epi32(v[2 * k], v[2 * k + 1]),
+        );
+    }
+    let mut u = [_mm512_setzero_si512(); 4];
+    for k in 0..4 {
+        u[k] = _mm512_add_epi32(
+            _mm512_unpacklo_epi64(t[2 * k], t[2 * k + 1]),
+            _mm512_unpackhi_epi64(t[2 * k], t[2 * k + 1]),
+        );
+    }
+    let z0 = _mm512_add_epi32(_mm512_shuffle_i32x4::<0x88>(u[0], u[1]), _mm512_shuffle_i32x4::<0xdd>(u[0], u[1]));
+    let z1 = _mm512_add_epi32(_mm512_shuffle_i32x4::<0x88>(u[2], u[3]), _mm512_shuffle_i32x4::<0xdd>(u[2], u[3]));
+    (_mm512_shuffle_i32x4::<0x88>(z0, z1), _mm512_shuffle_i32x4::<0xdd>(z0, z1))
+}
+
+#[inline(always)]
+unsafe fn join(lo: __m256i, hi: __m256i) -> __m512i {
+    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+}
+
+/// Ask for `[from, to)` of `base` to be brought into L2.
+#[inline(always)]
+unsafe fn prefetch_l2(base: *const u8, from: usize, to: usize) {
+    let mut o = from & !63;
+    while o < to {
+        _mm_prefetch::<_MM_HINT_T1>(base.wrapping_add(o) as *const i8);
+        o += 64;
+    }
+}
+
+/// While group `g` of `rows` rows is computed in `steps` steps, the next group (up to row
+/// `r1`) is fetched a slice per step.
+struct Ahead {
+    start: usize,
+    len: usize,
+    steps: usize,
+}
+
+impl Ahead {
+    #[inline(always)]
+    fn new(r: usize, rows: usize, r1: usize, rb: usize, steps: usize) -> Ahead {
+        let start = (r + rows) * rb;
+        Ahead { start, len: (r1 * rb).saturating_sub(start).min(rows * rb), steps: steps.max(1) }
+    }
+    #[inline(always)]
+    unsafe fn step(&self, w: *const u8, p: usize) {
+        if self.len > 0 {
+            prefetch_l2(w, self.start + self.len * p / self.steps, self.start + self.len * (p + 1) / self.steps);
+        }
+    }
+}
+
+// ================================================================ many rows, one activation
+
+#[inline(always)]
+unsafe fn gemv_avx2_body<const K: u8>(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    a: *const u8,
+    out: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    let bs = bsize(K);
+    let idx = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(rb as i32));
+    let mut r = r0;
+    if r + 8 <= r1 {
+        prefetch_l2(w, r * rb, (r + 8) * rb);
+    }
+    while r + 8 <= r1 {
+        let g = w.add(r * rb);
+        let ahead = Ahead::new(r, 8, r1, rb, nb);
+        let mut acc = _mm256_setzero_ps();
+        for i in 0..nb {
+            ahead.step(w, i);
+            let y = a.add(i * 40);
+            let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
+            let mut v = [_mm256_setzero_si256(); 8];
+            for (k, vk) in v.iter_mut().enumerate() {
+                *vk = sum8(sblock::<K>(g.add(k * rb + i * bs)), qy);
+            }
+            let s = reduce8(&v);
+            let dw = scales8::<K>(g, _mm256_add_epi32(idx, _mm256_set1_epi32((i * bs) as i32)));
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(s), dw), _mm256_set1_ps(rdf32(y)), acc);
+        }
+        _mm256_storeu_ps(out.add(r), acc);
+        r += 8;
+    }
+    while r < r1 {
+        *out.add(r) = dot_body::<K>(nb * 32, w.add(r * rb), a);
+        r += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn gemv_vnni_body<const K: u8>(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    a: *const u8,
+    out: *mut f32,
+    r0: usize,
+    r1: usize,
+) {
+    let bs = bsize(K);
+    let np = nb.div_ceil(2);
+    let idx = _mm512_mullo_epi32(
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        _mm512_set1_epi32(rb as i32),
+    );
+    let zero = _mm512_setzero_si512();
+    let z256 = _mm256_setzero_si256();
+    let mut r = r0;
+    if r + 16 <= r1 {
+        prefetch_l2(w, r * rb, (r + 16) * rb);
+    }
+    while r + 16 <= r1 {
+        let g = w.add(r * rb);
+        let ahead = Ahead::new(r, 16, r1, rb, np);
+        let mut acc = _mm512_setzero_ps();
+        for p in 0..np {
+            ahead.step(w, p);
+            let i = 2 * p;
+            let two = i + 1 < nb;
+            let y0 = a.add(i * 40);
+            let y1 = y0.add(40);
+            let q0 = _mm256_loadu_si256(y0.add(8) as *const __m256i);
+            let aq = join(q0, if two { _mm256_loadu_si256(y1.add(8) as *const __m256i) } else { z256 });
+            let mut v = [zero; 16];
+            for (k, vk) in v.iter_mut().enumerate() {
+                let x = g.add(k * rb + i * bs);
+                let wq = join(ublock::<K>(x), if two { ublock::<K>(x.add(bs)) } else { z256 });
+                *vk = _mm512_dpbusd_epi32(zero, wq, aq);
+            }
+            let (e, o) = reduce16(&v);
+            let ie = _mm512_add_epi32(idx, _mm512_set1_epi32((i * bs) as i32));
+            let se = _mm512_sub_epi32(e, _mm512_set1_epi32(off(K) * act_isum(y0)));
+            let re = _mm512_mul_ps(_mm512_cvtepi32_ps(se), scales16::<K>(g, ie));
+            acc = _mm512_fmadd_ps(re, _mm512_set1_ps(rdf32(y0)), acc);
+            if two {
+                let so = _mm512_sub_epi32(o, _mm512_set1_epi32(off(K) * act_isum(y1)));
+                let ro = _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(so),
+                    scales16::<K>(g, _mm512_add_epi32(ie, _mm512_set1_epi32(bs as i32))),
+                );
+                acc = _mm512_fmadd_ps(ro, _mm512_set1_ps(rdf32(y1)), acc);
+            }
+        }
+        _mm512_storeu_ps(out.add(r), acc);
+        r += 16;
+    }
+    while r < r1 {
+        *out.add(r) = dot_body::<K>(nb * 32, w.add(r * rb), a);
+        r += 1;
+    }
+}
+
+macro_rules! gemv_entries {
+    ($avx2:ident, $vnni:ident, $k:expr) => {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        pub unsafe fn $avx2(w: *const u8, rb: usize, nb: usize, a: *const u8, out: *mut f32, r0: usize, r1: usize) {
+            gemv_avx2_body::<{ $k }>(w, rb, nb, a, out, r0, r1)
+        }
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+        pub unsafe fn $vnni(w: *const u8, rb: usize, nb: usize, a: *const u8, out: *mut f32, r0: usize, r1: usize) {
+            gemv_vnni_body::<{ $k }>(w, rb, nb, a, out, r0, r1)
+        }
+    };
+}
+gemv_entries!(gemv_q8_0, gemv_q8_0_vnni, K_Q8_0);
+gemv_entries!(gemv_q4_0, gemv_q4_0_vnni, K_Q4_0);
+gemv_entries!(gemv_q5_0, gemv_q5_0_vnni, K_Q5_0);
+gemv_entries!(gemv_iq4_nl, gemv_iq4_nl_vnni, K_IQ4_NL);
+gemv_entries!(gemv_mxfp4, gemv_mxfp4_vnni, K_MXFP4);
+
+// ================================================================ batches
+
+thread_local! {
+    /// Per-thread buffer for unpacked weight rows and their scales.
+    static SCRATCH: UnsafeCell<Vec<u8>> = const { UnsafeCell::new(Vec::new()) };
+}
+
+/// A 64-byte aligned per-thread buffer of at least `n` bytes (valid until the next call).
+unsafe fn scratch(n: usize) -> *mut u8 {
+    SCRATCH.with(|s| {
+        let v = &mut *s.get();
+        if v.len() < n + 64 {
+            *v = vec![0u8; n + 64];
+        }
+        let p = v.as_mut_ptr();
+        p.add(p.align_offset(64))
+    })
+}
+
+#[inline(always)]
+unsafe fn gemm_avx2_body<const K: u8>(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    let bs = bsize(K);
+    let kb = nb * 32;
+    // 8 rows of signed values, then the scales [block][8]
+    let buf = scratch(8 * kb + nb * 32);
+    let dws = buf.add(8 * kb) as *mut f32;
+    let idx = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(rb as i32));
+    let mut r = r0;
+    while r + 8 <= r1 {
+        let g = w.add(r * rb);
+        for k in 0..8 {
+            for i in 0..nb {
+                _mm256_store_si256(buf.add(k * kb + i * 32) as *mut __m256i, sblock::<K>(g.add(k * rb + i * bs)));
+            }
+        }
+        for i in 0..nb {
+            let dw = scales8::<K>(g, _mm256_add_epi32(idx, _mm256_set1_epi32((i * bs) as i32)));
+            _mm256_store_ps(dws.add(i * 8), dw);
+        }
+        for t in a0..a1 {
+            let y = act.add(t * stride);
+            let mut acc = _mm256_setzero_ps();
+            for i in 0..nb {
+                let yb = y.add(i * 40);
+                let qy = _mm256_loadu_si256(yb.add(8) as *const __m256i);
+                let mut v = [_mm256_setzero_si256(); 8];
+                for (k, vk) in v.iter_mut().enumerate() {
+                    *vk = sum8(_mm256_load_si256(buf.add(k * kb + i * 32) as *const __m256i), qy);
+                }
+                let s = reduce8(&v);
+                let rr = _mm256_mul_ps(_mm256_cvtepi32_ps(s), _mm256_load_ps(dws.add(i * 8)));
+                acc = _mm256_fmadd_ps(rr, _mm256_set1_ps(rdf32(yb)), acc);
+            }
+            _mm256_storeu_ps(out.add(t * ldo + r), acc);
+        }
+        r += 8;
+    }
+    while r < r1 {
+        for t in a0..a1 {
+            *out.add(t * ldo + r) = dot_body::<K>(kb, w.add(r * rb), act.add(t * stride));
+        }
+        r += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn gemm_vnni_body<const K: u8>(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    let bs = bsize(K);
+    let np = nb.div_ceil(2);
+    let kp = np * 64;
+    // 16 rows of unsigned values (padded to whole pairs of blocks), then the scales [block][16]
+    let buf = scratch(16 * kp + nb * 64);
+    let dws = buf.add(16 * kp) as *mut f32;
+    let idx = _mm512_mullo_epi32(
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        _mm512_set1_epi32(rb as i32),
+    );
+    let zero = _mm512_setzero_si512();
+    let z256 = _mm256_setzero_si256();
+    let mut r = r0;
+    while r + 16 <= r1 {
+        let g = w.add(r * rb);
+        for k in 0..16 {
+            let row = buf.add(k * kp);
+            for i in 0..nb {
+                _mm256_store_si256(row.add(i * 32) as *mut __m256i, ublock::<K>(g.add(k * rb + i * bs)));
+            }
+            if nb % 2 == 1 {
+                _mm256_store_si256(row.add(nb * 32) as *mut __m256i, z256);
+            }
+        }
+        for i in 0..nb {
+            let dw = scales16::<K>(g, _mm512_add_epi32(idx, _mm512_set1_epi32((i * bs) as i32)));
+            _mm512_store_ps(dws.add(i * 16), dw);
+        }
+        for t in a0..a1 {
+            let y = act.add(t * stride);
+            let mut acc = _mm512_setzero_ps();
+            for p in 0..np {
+                let i = 2 * p;
+                let two = i + 1 < nb;
+                let y0 = y.add(i * 40);
+                let y1 = y0.add(40);
+                let q0 = _mm256_loadu_si256(y0.add(8) as *const __m256i);
+                let aq = join(q0, if two { _mm256_loadu_si256(y1.add(8) as *const __m256i) } else { z256 });
+                let mut v = [zero; 16];
+                for (k, vk) in v.iter_mut().enumerate() {
+                    *vk = _mm512_dpbusd_epi32(zero, _mm512_load_si512(buf.add(k * kp + p * 64) as *const _), aq);
+                }
+                let (e, o) = reduce16(&v);
+                let se = _mm512_sub_epi32(e, _mm512_set1_epi32(off(K) * act_isum(y0)));
+                let re = _mm512_mul_ps(_mm512_cvtepi32_ps(se), _mm512_load_ps(dws.add(i * 16)));
+                acc = _mm512_fmadd_ps(re, _mm512_set1_ps(rdf32(y0)), acc);
+                if two {
+                    let so = _mm512_sub_epi32(o, _mm512_set1_epi32(off(K) * act_isum(y1)));
+                    let ro = _mm512_mul_ps(_mm512_cvtepi32_ps(so), _mm512_load_ps(dws.add((i + 1) * 16)));
+                    acc = _mm512_fmadd_ps(ro, _mm512_set1_ps(rdf32(y1)), acc);
+                }
+            }
+            _mm512_storeu_ps(out.add(t * ldo + r), acc);
+        }
+        r += 16;
+    }
+    while r < r1 {
+        for t in a0..a1 {
+            *out.add(t * ldo + r) = dot_body::<K>(nb * 32, w.add(r * rb), act.add(t * stride));
+        }
+        r += 1;
+    }
+}
+
+macro_rules! gemm_entries {
+    ($avx2:ident, $vnni:ident, $k:expr) => {
+        #[target_feature(enable = "avx2,fma,f16c")]
+        pub unsafe fn $avx2(
+            w: *const u8,
+            rb: usize,
+            nb: usize,
+            act: *const u8,
+            stride: usize,
+            a0: usize,
+            a1: usize,
+            out: SyncPtr<f32>,
+            ldo: usize,
+            r0: usize,
+            r1: usize,
+        ) {
+            gemm_avx2_body::<{ $k }>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
+        }
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+        pub unsafe fn $vnni(
+            w: *const u8,
+            rb: usize,
+            nb: usize,
+            act: *const u8,
+            stride: usize,
+            a0: usize,
+            a1: usize,
+            out: SyncPtr<f32>,
+            ldo: usize,
+            r0: usize,
+            r1: usize,
+        ) {
+            gemm_vnni_body::<{ $k }>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
+        }
+    };
+}
+gemm_entries!(gemm_q8_0, gemm_q8_0_vnni, K_Q8_0);
+gemm_entries!(gemm_q4_0, gemm_q4_0_vnni, K_Q4_0);
+gemm_entries!(gemm_q5_0, gemm_q5_0_vnni, K_Q5_0);
+gemm_entries!(gemm_iq4_nl, gemm_iq4_nl_vnni, K_IQ4_NL);
+gemm_entries!(gemm_mxfp4, gemm_mxfp4_vnni, K_MXFP4);

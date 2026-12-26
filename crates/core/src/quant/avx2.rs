@@ -15,15 +15,6 @@ pub(super) unsafe fn hsum_ps(v: __m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
-/// Sum of products of signed bytes, as 8 floats (pairwise partial sums).
-#[inline(always)]
-unsafe fn mul_sum_i8_pairs_float(x: __m256i, y: __m256i) -> __m256 {
-    let ax = _mm256_sign_epi8(x, x);
-    let sy = _mm256_sign_epi8(y, x);
-    let dot = _mm256_maddubs_epi16(ax, sy);
-    _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_set1_epi16(1), dot))
-}
-
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
     let w = w as *const f32;
@@ -98,51 +89,6 @@ pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
         i += 1;
     }
     s
-}
-
-#[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_q4_0(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let nb = n / 32;
-    let m4 = _mm256_set1_epi8(0x0f);
-    let off = _mm256_set1_epi8(8);
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut i = 0;
-    while i < nb {
-        let x = w.add(i * 18);
-        let y = a.add(i * 40);
-        let d = _mm256_set1_ps(f16_to_f32(rd16(x)) * rdf32(y));
-        let tmp = _mm_loadu_si128(x.add(2) as *const __m128i);
-        let qx = _mm256_sub_epi8(_mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp), m4), off);
-        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
-        if i & 1 == 0 {
-            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
-        } else {
-            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
-        }
-        i += 1;
-    }
-    hsum_ps(_mm256_add_ps(acc0, acc1))
-}
-
-#[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_q8_0(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let nb = n / 32;
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    for i in 0..nb {
-        let x = w.add(i * 34);
-        let y = a.add(i * 40);
-        let d = _mm256_set1_ps(f16_to_f32(rd16(x)) * rdf32(y));
-        let qx = _mm256_loadu_si256(x.add(2) as *const __m256i);
-        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
-        if i & 1 == 0 {
-            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
-        } else {
-            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
-        }
-    }
-    hsum_ps(_mm256_add_ps(acc0, acc1))
 }
 
 /// Q4_K/Q5_K scales (low 128 bits) and mins (high 128 bits) as 16-bit lanes.
@@ -270,9 +216,9 @@ pub unsafe fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
         let bytes = _mm256_permutevar8x32_epi32(bytes, perm);
         let o = out.as_mut_ptr().add(i * 40);
         let d16 = f16_to_f32(crate::f16::f32_to_f16(d));
-        let s16 = f16_to_f32(crate::f16::f32_to_f16(d * isum as f32));
         std::ptr::write_unaligned(o as *mut f32, d16);
-        std::ptr::write_unaligned(o.add(4) as *mut f32, s16);
+        std::ptr::write_unaligned(o.add(4) as *mut u16, crate::f16::f32_to_f16(d * isum as f32));
+        std::ptr::write_unaligned(o.add(6) as *mut i16, isum as i16);
         _mm256_storeu_si256(o.add(8) as *mut __m256i, bytes);
     }
 }
@@ -287,45 +233,6 @@ pub(super) unsafe fn table_nibbles(qs: *const u8, table: __m128i) -> __m256i {
     let lo = _mm_shuffle_epi8(table, _mm_and_si128(tmp, m4));
     let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(tmp, 4), m4));
     _mm256_set_m128i(hi, lo)
-}
-
-/// IQ4_NL (`MX = false`) or MXFP4 (`MX = true`) against Q8 activations, with the lane
-/// structure of [`dot_q4_0`] (even blocks in one accumulator, odd in another), which the
-/// batch kernels in `tiled.rs` reproduce exactly.
-#[inline(always)]
-unsafe fn dot_table32<const MX: bool>(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let nb = n / 32;
-    let (table, bs, qo) = if MX {
-        (_mm_loadu_si128(super::scalar::KVALUES_MXFP4.as_ptr() as *const __m128i), 17, 1)
-    } else {
-        (_mm_loadu_si128(super::scalar::KVALUES_IQ4NL.as_ptr() as *const __m128i), 18, 2)
-    };
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    for i in 0..nb {
-        let x = w.add(i * bs);
-        let y = a.add(i * 40);
-        let dw = if MX { super::scalar::e8m0_half(*x) } else { f16_to_f32(rd16(x)) };
-        let d = _mm256_set1_ps(dw * rdf32(y));
-        let qx = table_nibbles(x.add(qo), table);
-        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
-        if i & 1 == 0 {
-            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
-        } else {
-            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
-        }
-    }
-    hsum_ps(_mm256_add_ps(acc0, acc1))
-}
-
-#[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_iq4_nl(n: usize, w: *const u8, a: *const u8) -> f32 {
-    dot_table32::<false>(n, w, a)
-}
-
-#[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_mxfp4(n: usize, w: *const u8, a: *const u8) -> f32 {
-    dot_table32::<true>(n, w, a)
 }
 
 #[inline(always)]
@@ -508,24 +415,4 @@ pub(super) unsafe fn q5_0_values(x: *const u8) -> __m256i {
     let bits =
         _mm256_cmpeq_epi8(_mm256_or_si256(bytes, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe)), _mm256_set1_epi64x(-1));
     _mm256_or_si256(nib, _mm256_andnot_si256(bits, _mm256_set1_epi8(0xF0u8 as i8)))
-}
-
-/// Q5_0 against Q8 activations, with the lane structure of [`dot_q4_0`].
-#[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_q5_0(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    for i in 0..n / 32 {
-        let x = w.add(i * 22);
-        let y = a.add(i * 40);
-        let d = _mm256_set1_ps(f16_to_f32(rd16(x)) * rdf32(y));
-        let qx = q5_0_values(x);
-        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
-        if i & 1 == 0 {
-            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
-        } else {
-            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
-        }
-    }
-    hsum_ps(_mm256_add_ps(acc0, acc1))
 }

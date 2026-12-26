@@ -69,9 +69,9 @@ pub fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
         }
         // ggml keeps these scales as f16; round them the same way so results match it.
         let d16 = crate::f16::f16_to_f32(crate::f16::f32_to_f16(d));
-        let s16 = crate::f16::f16_to_f32(crate::f16::f32_to_f16(d * sum as f32));
         o[0..4].copy_from_slice(&d16.to_le_bytes());
-        o[4..8].copy_from_slice(&s16.to_le_bytes());
+        o[4..6].copy_from_slice(&crate::f16::f32_to_f16(d * sum as f32).to_le_bytes());
+        o[6..8].copy_from_slice(&(sum as i16).to_le_bytes());
     }
 }
 
@@ -158,6 +158,28 @@ pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
     dot_float(n, |i| bf16_to_f32(rd16(w.add(i * 2))), a as *const f32)
 }
 
+/// The float step every kernel for the 32-value formats (Q4_0, Q5_0, Q8_0, IQ4_NL, MXFP4)
+/// takes after a block's exact integer sum `s`, block after block:
+/// `acc = fma(f32(s) * d_w, d_a, acc)`. The scalar, NEON, AVX2, AVX-512 and AMX kernels
+/// all take exactly these steps, so they give the same bits on every CPU, and a row's result
+/// does not depend on whether it was computed alone or in a batch.
+#[inline(always)]
+pub(crate) fn q32_step(acc: f32, s: i32, dw: f32, da: f32) -> f32 {
+    (s as f32 * dw).mul_add(da, acc)
+}
+
+/// A Q8 activation block's `d * sum(q)` (rounded to f16, as ggml keeps it).
+#[inline(always)]
+pub(crate) unsafe fn act_s(y: *const u8) -> f32 {
+    f16_to_f32(rd16(y.add(4)))
+}
+
+/// A Q8 activation block's exact `sum(q)`.
+#[inline(always)]
+pub(crate) unsafe fn act_isum(y: *const u8) -> i32 {
+    rd16(y.add(6)) as i16 as i32
+}
+
 pub unsafe fn dot_q4_0(n: usize, w: *const u8, a: *const u8) -> f32 {
     let mut sum = 0f32;
     for i in 0..n / 32 {
@@ -170,7 +192,7 @@ pub unsafe fn dot_q4_0(n: usize, w: *const u8, a: *const u8) -> f32 {
             s += ((b & 0xf) as i32 - 8) * *yq.add(j) as i32;
             s += ((b >> 4) as i32 - 8) * *yq.add(j + 16) as i32;
         }
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -187,7 +209,7 @@ pub unsafe fn dot_q4_1(n: usize, w: *const u8, a: *const u8) -> f32 {
             s += (b & 0xf) as i32 * *yq.add(j) as i32;
             s += (b >> 4) as i32 * *yq.add(j + 16) as i32;
         }
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * rdf32(y.add(4));
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * act_s(y);
     }
     sum
 }
@@ -207,7 +229,7 @@ pub unsafe fn dot_q5_0(n: usize, w: *const u8, a: *const u8) -> f32 {
             s += (((b & 0xf) as u32 | h0) as i32 - 16) * *yq.add(j) as i32;
             s += (((b >> 4) as u32 | h1) as i32 - 16) * *yq.add(j + 16) as i32;
         }
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -227,7 +249,7 @@ pub unsafe fn dot_q5_1(n: usize, w: *const u8, a: *const u8) -> f32 {
             s += ((b & 0xf) as u32 | h0) as i32 * *yq.add(j) as i32;
             s += ((b >> 4) as u32 | h1) as i32 * *yq.add(j + 16) as i32;
         }
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * rdf32(y.add(4));
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32 + f16_to_f32(rd16(x.add(2))) * act_s(y);
     }
     sum
 }
@@ -243,7 +265,7 @@ pub unsafe fn dot_q8_0(n: usize, w: *const u8, a: *const u8) -> f32 {
         for j in 0..32 {
             s += *xq.add(j) as i32 * *yq.add(j) as i32;
         }
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -712,7 +734,7 @@ pub unsafe fn dot_iq4_nl(n: usize, w: *const u8, a: *const u8) -> f32 {
         let x = w.add(i * 18);
         let y = a.add(i * 40);
         let s = table_block_isum(x.add(2), y.add(8) as *const i8, &KVALUES_IQ4NL);
-        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, f16_to_f32(rd16(x)), rdf32(y));
     }
     sum
 }
@@ -723,7 +745,7 @@ pub unsafe fn dot_mxfp4(n: usize, w: *const u8, a: *const u8) -> f32 {
         let x = w.add(i * 17);
         let y = a.add(i * 40);
         let s = table_block_isum(x.add(1), y.add(8) as *const i8, &KVALUES_MXFP4);
-        sum += e8m0_half(*x) * rdf32(y) * s as f32;
+        sum = q32_step(sum, s, e8m0_half(*x), rdf32(y));
     }
     sum
 }
