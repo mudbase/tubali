@@ -22,6 +22,8 @@ use tubali_engine::SamplingParams;
 use tubali_tokenizer::Tokenizer;
 
 pub struct AppState {
+    /// Token bytes and a trie of them, built for the first constrained request.
+    pub vocab: std::sync::OnceLock<Arc<crate::grammar::Vocab>>,
     pub registry: Arc<Registry>,
     pub sched: Arc<Scheduler>,
     pub tok: Arc<Tokenizer>,
@@ -151,6 +153,12 @@ struct Common {
     n: Option<usize>,
     logprobs: Option<Value>,
     echo: Option<bool>,
+    /// `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": ...}}`.
+    response_format: Option<Value>,
+    /// A JSON schema for the output (llama.cpp's extension).
+    json_schema: Option<Value>,
+    /// A GBNF grammar for the output (llama.cpp's extension).
+    grammar: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +198,39 @@ struct Prepared {
     include_usage: bool,
 }
 
+/// The grammar a request's output must follow, if it asks for one.
+fn output_grammar(c: &Common) -> Result<Option<crate::grammar::Grammar>, Response> {
+    use crate::json_schema::{object_grammar, schema_grammar};
+    let given = [c.grammar.is_some(), c.json_schema.is_some(), c.response_format.is_some()];
+    if given.iter().filter(|&&x| x).count() > 1 {
+        return Err(bad("give only one of response_format, json_schema and grammar"));
+    }
+    let g = if let Some(text) = &c.grammar {
+        crate::grammar::Grammar::parse(text).map_err(bad)?
+    } else if let Some(schema) = &c.json_schema {
+        schema_grammar(schema).map_err(|e| bad(format!("json_schema: {e}")))?
+    } else if let Some(rf) = &c.response_format {
+        match rf.get("type").and_then(|t| t.as_str()) {
+            None | Some("text") => return Ok(None),
+            Some("json_object") => match rf.get("schema") {
+                Some(schema) => schema_grammar(schema).map_err(|e| bad(format!("response_format.schema: {e}")))?,
+                None => object_grammar().map_err(bad)?,
+            },
+            Some("json_schema") => {
+                let schema = rf
+                    .pointer("/json_schema/schema")
+                    .or_else(|| rf.get("schema"))
+                    .ok_or_else(|| bad("response_format.json_schema.schema is missing"))?;
+                schema_grammar(schema).map_err(|e| bad(format!("response_format.json_schema: {e}")))?
+            }
+            Some(t) => return Err(bad(format!("response_format type {t} is not supported"))),
+        }
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(g))
+}
+
 fn new_id(st: &AppState, prefix: &str) -> String {
     let n = st.counter.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -216,6 +257,13 @@ fn submit(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty"));
     }
+    let constraint = match output_grammar(c)? {
+        None => None,
+        Some(g) => {
+            let vocab = st.vocab.get_or_init(|| Arc::new(crate::grammar::Vocab::new(&st.tok))).clone();
+            Some(crate::grammar::Constraint::new(Arc::new(g), vocab).map_err(bad)?)
+        }
+    };
     if prompt.len() >= st.max_context {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -316,6 +364,7 @@ fn submit(
         id: id.clone(),
         tenant: tenant.clone(),
         prompt,
+        constraint,
         max_tokens,
         params,
         stop,

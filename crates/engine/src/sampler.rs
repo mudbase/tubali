@@ -43,6 +43,14 @@ pub struct Sampler {
     state: u64,
 }
 
+/// Which tokens may come next (for constrained generation).
+pub trait TokenFilter {
+    /// Whether token `t` may come next.
+    fn allows(&mut self, t: u32) -> bool;
+    /// Every token that may come next, as a bitmap (bit `t % 64` of word `t / 64`).
+    fn mask(&mut self) -> std::sync::Arc<Vec<u64>>;
+}
+
 impl Sampler {
     pub fn new(params: SamplingParams) -> Sampler {
         let seed = if params.seed == 0 {
@@ -67,6 +75,12 @@ impl Sampler {
     /// The distribution the next token is drawn from: penalties, temperature, top-k, min-p
     /// and top-p applied, in that order.
     fn dist(&self, logits: &mut [f32], history: &[u32]) -> Dist {
+        self.penalize(logits, history);
+        self.truncate(logits)
+    }
+
+    /// Repetition, presence and frequency penalties, applied to `logits` in place.
+    fn penalize(&self, logits: &mut [f32], history: &[u32]) {
         let p = &self.params;
         if p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 {
             let start = history.len().saturating_sub(p.repeat_last_n);
@@ -83,6 +97,11 @@ impl Sampler {
                 }
             }
         }
+    }
+
+    /// Temperature, top-k, min-p and top-p, over logits already penalized.
+    fn truncate(&self, logits: &[f32]) -> Dist {
+        let p = &self.params;
         if p.temperature <= 0.0 {
             return Dist::Greedy(argmax(logits));
         }
@@ -140,6 +159,71 @@ impl Sampler {
         match self.dist(logits, history) {
             Dist::Greedy(t) => t,
             Dist::Probs { tokens, probs } => self.draw(&tokens, &probs),
+        }
+    }
+
+    /// Sample among the tokens `filter` allows (a grammar, say); `None` when it allows none.
+    ///
+    /// Greedy: the likeliest allowed token. Sampling: the usual distribution (penalties,
+    /// temperature, top-k, min-p, top-p) restricted to allowed tokens; when none of the
+    /// tokens that distribution keeps is allowed, the filter's full list of allowed tokens
+    /// is taken and the distribution is made again from those alone. Most steps only check
+    /// a few likely tokens, which is cheap.
+    pub fn sample_with(&mut self, logits: &mut [f32], history: &[u32], filter: &mut dyn TokenFilter) -> Option<u32> {
+        self.penalize(logits, history);
+        if self.params.temperature <= 0.0 {
+            let n = logits.len().min(64);
+            let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+            let by = |a: &u32, b: &u32| {
+                logits[*b as usize]
+                    .partial_cmp(&logits[*a as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            };
+            if n < idx.len() {
+                idx.select_nth_unstable_by(n - 1, by);
+                idx.truncate(n);
+            }
+            idx.sort_by(by);
+            for &t in &idx {
+                if filter.allows(t) {
+                    return Some(t);
+                }
+            }
+            let mask = filter.mask();
+            let mut best: Option<u32> = None;
+            for (i, &l) in logits.iter().enumerate() {
+                if mask[i / 64] >> (i % 64) & 1 != 0 && best.is_none_or(|b| l > logits[b as usize]) {
+                    best = Some(i as u32);
+                }
+            }
+            return best;
+        }
+        if let Dist::Probs { tokens, mut probs } = self.truncate(logits) {
+            for (i, &t) in tokens.iter().enumerate() {
+                if !filter.allows(t) {
+                    probs[i] = 0.0;
+                }
+            }
+            if probs.iter().any(|&x| x > 0.0) {
+                return Some(self.draw(&tokens, &probs));
+            }
+        }
+        let mask = filter.mask();
+        let mut any = false;
+        for (i, l) in logits.iter_mut().enumerate() {
+            if mask[i / 64] >> (i % 64) & 1 == 0 {
+                *l = f32::NEG_INFINITY;
+            } else {
+                any = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        match self.truncate(logits) {
+            Dist::Greedy(t) => Some(t),
+            Dist::Probs { tokens, probs } => Some(self.draw(&tokens, &probs)),
         }
     }
 
@@ -206,6 +290,41 @@ mod tests {
         };
         assert_eq!(a, b);
         assert!(a.iter().any(|&x| x != a[0]));
+    }
+
+    struct Only(Vec<u32>, usize);
+    impl TokenFilter for Only {
+        fn allows(&mut self, t: u32) -> bool {
+            self.0.contains(&t)
+        }
+        fn mask(&mut self) -> std::sync::Arc<Vec<u64>> {
+            let mut m = vec![0u64; self.1.div_ceil(64)];
+            for &t in &self.0 {
+                m[t as usize / 64] |= 1 << (t % 64);
+            }
+            std::sync::Arc::new(m)
+        }
+    }
+
+    #[test]
+    fn constrained_sampling() {
+        // greedy: the likeliest allowed token, also beyond the first candidates checked
+        let mut logits: Vec<f32> = (0..200).map(|i| i as f32).collect();
+        let mut g = Sampler::new(SamplingParams::greedy());
+        assert_eq!(g.sample_with(&mut logits.clone(), &[], &mut Only(vec![3, 150], 200)), Some(150));
+        assert_eq!(g.sample_with(&mut logits.clone(), &[], &mut Only(vec![3, 5], 200)), Some(5));
+        assert_eq!(g.sample_with(&mut logits.clone(), &[], &mut Only(vec![], 200)), None);
+        // sampling: only allowed tokens, in proportion, even when top-k keeps none of them
+        let params =
+            SamplingParams { seed: 3, temperature: 1.0, top_k: 2, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        let mut s = Sampler::new(params);
+        logits = vec![5.0, 4.0, 0.0, 0.0];
+        let mut counts = [0usize; 4];
+        for _ in 0..20_000 {
+            counts[s.sample_with(&mut logits.clone(), &[], &mut Only(vec![2, 3], 4)).unwrap() as usize] += 1;
+        }
+        assert_eq!(counts[0] + counts[1], 0);
+        assert!((counts[2] as f32 / 20_000.0 - 0.5).abs() < 0.02, "{counts:?}");
     }
 
     #[test]

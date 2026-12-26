@@ -9,6 +9,8 @@
 pub mod api;
 pub mod chat;
 pub mod config;
+pub mod grammar;
+pub mod json_schema;
 pub mod prefix;
 pub mod scheduler;
 pub mod tenants;
@@ -133,6 +135,7 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
         },
     ));
     let state = Arc::new(api::AppState {
+        vocab: std::sync::OnceLock::new(),
         registry: registry.clone(),
         sched: sched.clone(),
         tok,

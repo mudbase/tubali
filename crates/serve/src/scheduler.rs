@@ -24,6 +24,8 @@ pub struct Job {
     pub id: String,
     pub tenant: Arc<Tenant>,
     pub prompt: Vec<u32>,
+    /// A grammar the output must follow (JSON mode, a JSON schema, GBNF).
+    pub constraint: Option<crate::grammar::Constraint>,
     pub max_tokens: usize,
     pub params: SamplingParams,
     pub stop: Vec<String>,
@@ -436,6 +438,10 @@ fn run(
         {
             for &i in &order {
                 let r = &mut running[i];
+                if r.job.constraint.is_some() {
+                    // guesses are not checked against grammars
+                    continue;
+                }
                 let room =
                     (r.job.max_tokens.saturating_sub(r.generated)).min(r.seq.remaining()).saturating_sub(2).min(budget);
                 let want = r.planner.plan(&step_costs).min(room);
@@ -523,11 +529,34 @@ fn run(
                     match r.step_logits {
                         Logits::None => {}
                         Logits::Last => {
-                            let t = r.sampler.sample(&mut logits[li], &r.seq.tokens);
-                            r.planner.observe(t);
+                            let t = match r.job.constraint.as_mut() {
+                                None => Some(r.sampler.sample(&mut logits[li], &r.seq.tokens)),
+                                Some(c) => r.sampler.sample_with(&mut logits[li], &r.seq.tokens, c),
+                            };
                             li += 1;
+                            let Some(t) = t else {
+                                // the grammar allows no token at all from here
+                                record(r, "error", &ledger, &opts.model_name);
+                                let _ = r
+                                    .job
+                                    .events
+                                    .send(Event::Error("the output cannot continue in the requested format".into()));
+                                r.finished = Some("error");
+                                continue;
+                            };
+                            if let Some(c) = r.job.constraint.as_mut() {
+                                c.accept(t);
+                            }
+                            r.planner.observe(t);
                             if emit(r, t, true, &tok, &ledger, &opts.model_name) {
-                                r.next = Some(t);
+                                if r.job.constraint.as_ref().is_some_and(|c| c.must_end()) {
+                                    // complete, and nothing may follow: no need to ask the model
+                                    let rest = r.decoder.finish();
+                                    r.text.push_str(&rest);
+                                    finish(r, "stop", &ledger, &opts.model_name);
+                                } else {
+                                    r.next = Some(t);
+                                }
                             }
                         }
                         Logits::All => {
