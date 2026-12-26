@@ -201,6 +201,14 @@ pub struct Act {
     cols: usize,
     stride: usize,
     buf: AlignedBuf,
+    /// Changes whenever the contents may have (so kernels can keep work derived from them).
+    version: std::sync::atomic::AtomicU64,
+}
+
+static ACT_VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn new_version() -> u64 {
+    ACT_VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for Act {
@@ -211,7 +219,14 @@ impl Default for Act {
 
 impl Act {
     pub fn new() -> Act {
-        Act { kind: ActKind::F32, rows: 0, cols: 0, stride: 0, buf: AlignedBuf::new(64, 64) }
+        Act {
+            kind: ActKind::F32,
+            rows: 0,
+            cols: 0,
+            stride: 0,
+            buf: AlignedBuf::new(64, 64),
+            version: std::sync::atomic::AtomicU64::new(new_version()),
+        }
     }
     pub fn kind(&self) -> ActKind {
         self.kind
@@ -226,7 +241,15 @@ impl Act {
     pub fn stride(&self) -> usize {
         self.stride
     }
+    /// A number that changes whenever the rows may have changed.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn touch(&self) {
+        self.version.store(new_version(), std::sync::atomic::Ordering::Relaxed);
+    }
     fn reserve(&mut self, kind: ActKind, rows: usize, cols: usize) {
+        self.touch();
         let stride = (act_row_bytes(kind, cols) + 63) / 64 * 64;
         let need = stride * rows;
         if self.buf.len() < need {
@@ -244,6 +267,7 @@ impl Act {
         unsafe { self.buf.as_ptr().add(r * self.stride) }
     }
     fn row_mut(&mut self, r: usize) -> &mut [u8] {
+        self.touch();
         let s = self.stride;
         &mut self.buf.as_mut_slice()[r * s..(r + 1) * s]
     }
@@ -304,6 +328,7 @@ impl Act {
 
     /// Raw pointer to row `r` for writing from parallel tasks (each task owns its rows).
     pub fn row_mut_ptr(&self, r: usize) -> SyncPtr<u8> {
+        self.touch();
         assert!(r < self.rows);
         // SAFETY: inside the buffer.
         SyncPtr::new(unsafe { self.buf.as_ptr().add(r * self.stride) as *mut u8 })
@@ -422,6 +447,7 @@ pub fn gemm_rows(
         // Batches: unpack each weight block once for all activations (same results bit for bit).
         if a1 >= a0 + AMX_MIN {
             if let Some(f) = amx_fn(w.ty) {
+                kamx::set_act_version(act.version());
                 // SAFETY: amx_fn checked the CPU features (and the tile permission); as below.
                 unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
                 return;

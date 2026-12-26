@@ -21,12 +21,24 @@ use std::arch::x86_64::*;
 use std::cell::UnsafeCell;
 
 thread_local! {
-    static SCRATCH: UnsafeCell<Vec<u8>> = const { UnsafeCell::new(Vec::new()) };
+    /// Weight tiles and constants for 16 rows.
+    static WBUF: UnsafeCell<Vec<u8>> = const { UnsafeCell::new(Vec::new()) };
+    /// Activations laid out as B tiles, and what they were laid out from.
+    static ABUF: UnsafeCell<(Vec<u8>, [usize; 6])> = const { UnsafeCell::new((Vec::new(), [0; 6])) };
+    /// The version of the activations the next call gets (see [`set_act_version`]).
+    static ACT_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tell this thread's next call which version of its activations it gets
+/// ([`super::Act::version`]): a thread working through several row ranges of the same
+/// activations then lays them out once.
+pub fn set_act_version(v: u64) {
+    ACT_VERSION.with(|c| c.set(v));
 }
 
 /// A 64-byte aligned per-thread buffer of at least `n` bytes (valid until the next call).
-unsafe fn scratch(n: usize) -> *mut u8 {
-    SCRATCH.with(|s| {
+unsafe fn wbuf(n: usize) -> *mut u8 {
+    WBUF.with(|s| {
         let v = &mut *s.get();
         if v.len() < n + 64 {
             *v = vec![0u8; n + 64];
@@ -36,14 +48,30 @@ unsafe fn scratch(n: usize) -> *mut u8 {
     })
 }
 
+/// The activation buffer (at least `n` bytes), and whether it already holds `key`'s layout.
+unsafe fn abuf(n: usize, key: [usize; 6]) -> (*mut u8, bool) {
+    ABUF.with(|s| {
+        let (v, k) = &mut *s.get();
+        let mut fresh = *k == key && key[0] != 0;
+        if v.len() < n + 64 {
+            *v = vec![0u8; n + 64];
+            fresh = false;
+        }
+        *k = key;
+        let p = v.as_mut_ptr();
+        (p.add(p.align_offset(64)), fresh)
+    })
+}
+
 #[repr(C, align(64))]
 struct TileCfg([u8; 64]);
 
-/// tmm0/tmm1: weights (hi and lo), tmm2: activations, tmm4/tmm5: sums; all 16 x 64 bytes.
+/// tmm0/tmm1: weights (hi and lo), tmm2/tmm3: two groups of 16 tokens, tmm4-tmm7: the
+/// hi and lo sums for each; all 16 x 64 bytes.
 fn tile_cfg() -> TileCfg {
     let mut c = [0u8; 64];
     c[0] = 1;
-    for t in [0usize, 1, 2, 4, 5] {
+    for t in 0..8 {
         c[16 + 2 * t..18 + 2 * t].copy_from_slice(&64u16.to_le_bytes());
         c[48 + t] = 16;
     }
@@ -121,6 +149,53 @@ unsafe fn scaled(v: __m512i, s0: u8, s1: u8) -> __m512i {
     _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
 }
 
+/// The integer and float steps for one block of 16 rows times 16 tokens: `hi` and `lo`
+/// are the tile sums (row n's 16 tokens at n * 16), `bsv` the tokens' pairs of activation
+/// sums, `da` their scales; `dw`, `dm` (negated) and `mp` are the rows' constants.
+#[inline(always)]
+unsafe fn epilogue(
+    acc: &mut [__m512; 16],
+    hi: *const i32,
+    lo: *const i32,
+    bsv: &[__m512i; 4],
+    da: __m512,
+    dw: *const f32,
+    dm: *const f32,
+    mp: *const u32,
+) {
+    for (n, an) in acc.iter_mut().enumerate() {
+        let s1 = _mm512_add_epi32(
+            _mm512_slli_epi32::<3>(_mm512_load_si512(hi.add(n * 16) as *const _)),
+            _mm512_load_si512(lo.add(n * 16) as *const _),
+        );
+        let mut s2 = _mm512_setzero_si512();
+        for (p, bv) in bsv.iter().enumerate() {
+            s2 = _mm512_dpwssd_epi32(s2, *bv, _mm512_set1_epi32(*mp.add(p * 16 + n) as i32));
+        }
+        let t = _mm512_mul_ps(_mm512_cvtepi32_ps(s1), _mm512_set1_ps(*dw.add(n)));
+        let r = _mm512_fmadd_ps(_mm512_set1_ps(*dm.add(n)), _mm512_cvtepi32_ps(s2), t);
+        *an = _mm512_fmadd_ps(r, da, *an);
+    }
+}
+
+/// Write 16 rows' results (`acc[n]` holds row n for 16 tokens) to `out[(t0 + t) * ldo + n0 + n]`.
+#[inline(always)]
+unsafe fn store_tile(
+    acc: &[__m512; 16],
+    out: SyncPtr<f32>,
+    ldo: usize,
+    t0: usize,
+    tokens: usize,
+    n0: usize,
+    nn: usize,
+) {
+    let rows: [__m512i; 16] = std::array::from_fn(|n| _mm512_castps_si512(acc[n]));
+    let mask: u16 = if nn == 16 { 0xffff } else { (1u16 << nn) - 1 };
+    for (t, v) in transpose16(&rows).iter().enumerate().take(tokens.min(16)) {
+        _mm512_mask_storeu_ps(out.add((t0 + t) * ldo + n0), mask, _mm512_castsi512_ps(*v));
+    }
+}
+
 #[inline(always)]
 unsafe fn gemm_body<const Q5: bool>(
     w: *const u8,
@@ -141,18 +216,18 @@ unsafe fn gemm_body<const Q5: bool>(
     let nt = a1 - a0;
     let mt = nt.div_ceil(16);
     // activations: B tiles [m tile][block][chunk] (1 KiB each), d_a [m tile][block][16],
-    // pairs of 32-value sums as words [m tile][block][4][16]; weights for 16 rows: A tiles
-    // [block][chunk][hi, lo], d and dmin [block][16], pairs of mins [block][4][16]
+    // pairs of 32-value sums as words [m tile][block][4][16]
     let b_bytes = mt * nb * 4 * 1024;
     let da_bytes = mt * nb * 64;
     let bs_bytes = mt * nb * 256;
+    let version = ACT_VERSION.with(|c| c.replace(0)) as usize;
+    let (bt, laid_out) = abuf(b_bytes + da_bytes + bs_bytes, [version, act as usize, stride, a0, a1, nb]);
+    let das = bt.add(b_bytes) as *mut f32;
+    let bss = bt.add(b_bytes + da_bytes) as *mut u32;
+    // weights for 16 rows: A tiles [block][chunk][hi, lo], d and -dmin [block][16], pairs
+    // of mins [block][4][16]; then four tiles of sums
     let a_bytes = nb * 8 * 1024;
-    let wc_bytes = nb * (64 + 64 + 256);
-    let buf = scratch(b_bytes + da_bytes + bs_bytes + a_bytes + wc_bytes + 2048);
-    let bt = buf;
-    let das = buf.add(b_bytes) as *mut f32;
-    let bss = buf.add(b_bytes + da_bytes) as *mut u32;
-    let at = buf.add(b_bytes + da_bytes + bs_bytes);
+    let at = wbuf(a_bytes + nb * (64 + 64 + 256) + 4096);
     let dws = at.add(a_bytes) as *mut f32;
     let dms = dws.add(nb * 16);
     let mps = dms.add(nb * 16) as *mut u32;
@@ -160,42 +235,48 @@ unsafe fn gemm_body<const Q5: bool>(
 
     // ---- activations, laid out once: per chunk, 16 tokens' 64 bytes transposed so that
     // line k holds the 4-value group k of each token
-    for m in 0..mt {
-        for i in 0..nb {
-            let blk = (m * nb + i) * 4;
-            for c in 0..4 {
-                let rows: [__m512i; 16] = std::array::from_fn(|t| {
+    if !laid_out {
+        for m in 0..mt {
+            for i in 0..nb {
+                let blk = (m * nb + i) * 4;
+                for c in 0..4 {
+                    let rows: [__m512i; 16] = std::array::from_fn(|t| {
+                        let tok = a0 + m * 16 + t;
+                        if tok < a1 {
+                            _mm512_loadu_si512(act.add(tok * stride + i * 292 + 4 + 64 * c) as *const _)
+                        } else {
+                            _mm512_setzero_si512()
+                        }
+                    });
+                    for (k, line) in transpose16(&rows).iter().enumerate() {
+                        _mm512_store_si512(bt.add((blk + c) * 1024 + k * 64) as *mut _, *line);
+                    }
+                }
+                for t in 0..16 {
                     let tok = a0 + m * 16 + t;
                     if tok < a1 {
-                        _mm512_loadu_si512(act.add(tok * stride + i * 292 + 4 + 64 * c) as *const _)
+                        let y = act.add(tok * stride + i * 292);
+                        *das.add((m * nb + i) * 16 + t) = rdf32(y);
+                        let bsum = |j: usize| std::ptr::read_unaligned(y.add(260 + 2 * j) as *const i16) as i32;
+                        for p in 0..4 {
+                            let s0 = bsum(4 * p) + bsum(4 * p + 1);
+                            let s1 = bsum(4 * p + 2) + bsum(4 * p + 3);
+                            *bss.add(((m * nb + i) * 4 + p) * 16 + t) = (s0 as u16 as u32) | ((s1 as u16 as u32) << 16);
+                        }
                     } else {
-                        _mm512_setzero_si512()
-                    }
-                });
-                for (k, line) in transpose16(&rows).iter().enumerate() {
-                    _mm512_store_si512(bt.add((blk + c) * 1024 + k * 64) as *mut _, *line);
-                }
-            }
-            for t in 0..16 {
-                let tok = a0 + m * 16 + t;
-                if tok < a1 {
-                    let y = act.add(tok * stride + i * 292);
-                    *das.add((m * nb + i) * 16 + t) = rdf32(y);
-                    let bsum = |j: usize| std::ptr::read_unaligned(y.add(260 + 2 * j) as *const i16) as i32;
-                    for p in 0..4 {
-                        let s0 = bsum(4 * p) + bsum(4 * p + 1);
-                        let s1 = bsum(4 * p + 2) + bsum(4 * p + 3);
-                        *bss.add(((m * nb + i) * 4 + p) * 16 + t) = (s0 as u16 as u32) | ((s1 as u16 as u32) << 16);
-                    }
-                } else {
-                    *das.add((m * nb + i) * 16 + t) = 0.0;
-                    for p in 0..4 {
-                        *bss.add(((m * nb + i) * 4 + p) * 16 + t) = 0;
+                        *das.add((m * nb + i) * 16 + t) = 0.0;
+                        for p in 0..4 {
+                            *bss.add(((m * nb + i) * 4 + p) * 16 + t) = 0;
+                        }
                     }
                 }
             }
         }
     }
+    let bs_of = |m: usize, i: usize| -> [__m512i; 4] {
+        let mb = (m * nb + i) * 4;
+        std::array::from_fn(|p| _mm512_load_si512(bss.add((mb + p) * 16) as *const _))
+    };
 
     let mut n0 = r0;
     while n0 < r1 {
@@ -230,59 +311,67 @@ unsafe fn gemm_body<const Q5: bool>(
                 }
             }
         }
-        // ---- every group of 16 tokens
-        for m in 0..mt {
-            let mut acc = [_mm512_setzero_ps(); 16];
+        // ---- two groups of 16 tokens at a time: each weight tile loaded once for both
+        let mut m = 0;
+        while m < mt {
+            let two = m + 1 < mt;
+            let mut acc0 = [_mm512_setzero_ps(); 16];
+            let mut acc1 = [_mm512_setzero_ps(); 16];
             for i in 0..nb {
-                asm!("tilezero tmm4", "tilezero tmm5", options(nostack, nomem));
+                asm!("tilezero tmm4", "tilezero tmm5", "tilezero tmm6", "tilezero tmm7", options(nostack, nomem));
                 for c in 0..4 {
                     let a_hi = at.add(i * 8 * 1024 + (2 * c) * 1024);
                     let a_lo = a_hi.add(1024);
-                    let b = bt.add(((m * nb + i) * 4 + c) * 1024);
-                    asm!(
-                        "tileloadd tmm2, [{b} + {s}*1]",
-                        "tileloadd tmm0, [{h} + {s}*1]",
-                        "tileloadd tmm1, [{l} + {s}*1]",
-                        "tdpbusd tmm4, tmm0, tmm2",
-                        "tdpbusd tmm5, tmm1, tmm2",
-                        b = in(reg) b, h = in(reg) a_hi, l = in(reg) a_lo, s = in(reg) 64usize,
-                        options(nostack, readonly)
-                    );
+                    let b0 = bt.add(((m * nb + i) * 4 + c) * 1024);
+                    if two {
+                        let b1 = bt.add((((m + 1) * nb + i) * 4 + c) * 1024);
+                        asm!(
+                            "tileloadd tmm0, [{h} + {s}*1]",
+                            "tileloadd tmm1, [{l} + {s}*1]",
+                            "tileloadd tmm2, [{b0} + {s}*1]",
+                            "tileloadd tmm3, [{b1} + {s}*1]",
+                            "tdpbusd tmm4, tmm0, tmm2",
+                            "tdpbusd tmm5, tmm1, tmm2",
+                            "tdpbusd tmm6, tmm0, tmm3",
+                            "tdpbusd tmm7, tmm1, tmm3",
+                            h = in(reg) a_hi, l = in(reg) a_lo, b0 = in(reg) b0, b1 = in(reg) b1, s = in(reg) 64usize,
+                            options(nostack, readonly)
+                        );
+                    } else {
+                        asm!(
+                            "tileloadd tmm0, [{h} + {s}*1]",
+                            "tileloadd tmm1, [{l} + {s}*1]",
+                            "tileloadd tmm2, [{b0} + {s}*1]",
+                            "tdpbusd tmm4, tmm0, tmm2",
+                            "tdpbusd tmm5, tmm1, tmm2",
+                            h = in(reg) a_hi, l = in(reg) a_lo, b0 = in(reg) b0, s = in(reg) 64usize,
+                            options(nostack, readonly)
+                        );
+                    }
                 }
                 asm!(
                     "tilestored [{c} + {s}*1], tmm4",
                     "tilestored [{d} + {s}*1], tmm5",
-                    c = in(reg) cb, d = in(reg) cb.add(256), s = in(reg) 64usize,
+                    "tilestored [{e} + {s}*1], tmm6",
+                    "tilestored [{f} + {s}*1], tmm7",
+                    c = in(reg) cb, d = in(reg) cb.add(256), e = in(reg) cb.add(512), f = in(reg) cb.add(768),
+                    s = in(reg) 64usize,
                     options(nostack)
                 );
-                let mb = (m * nb + i) * 4;
-                let bsv = [
-                    _mm512_load_si512(bss.add(mb * 16) as *const _),
-                    _mm512_load_si512(bss.add((mb + 1) * 16) as *const _),
-                    _mm512_load_si512(bss.add((mb + 2) * 16) as *const _),
-                    _mm512_load_si512(bss.add((mb + 3) * 16) as *const _),
-                ];
-                let da = _mm512_load_ps(das.add((m * nb + i) * 16));
-                for (n, an) in acc.iter_mut().enumerate() {
-                    let hi = _mm512_load_si512(cb.add(n * 16) as *const _);
-                    let lo = _mm512_load_si512(cb.add(256 + n * 16) as *const _);
-                    let s1 = _mm512_add_epi32(_mm512_slli_epi32::<3>(hi), lo);
-                    let mut s2 = _mm512_setzero_si512();
-                    for (p, bv) in bsv.iter().enumerate() {
-                        s2 = _mm512_dpwssd_epi32(s2, *bv, _mm512_set1_epi32(*mps.add((i * 4 + p) * 16 + n) as i32));
-                    }
-                    let t = _mm512_mul_ps(_mm512_cvtepi32_ps(s1), _mm512_set1_ps(*dws.add(i * 16 + n)));
-                    let r = _mm512_fmadd_ps(_mm512_set1_ps(*dms.add(i * 16 + n)), _mm512_cvtepi32_ps(s2), t);
-                    *an = _mm512_fmadd_ps(r, da, *an);
+                let (dw, dm, mp) = (dws.add(i * 16), dms.add(i * 16), mps.add(i * 64));
+                let da0 = _mm512_load_ps(das.add((m * nb + i) * 16));
+                epilogue(&mut acc0, cb, cb.add(256), &bs_of(m, i), da0, dw, dm, mp);
+                if two {
+                    let da1 = _mm512_load_ps(das.add(((m + 1) * nb + i) * 16));
+                    epilogue(&mut acc1, cb.add(512), cb.add(768), &bs_of(m + 1, i), da1, dw, dm, mp);
                 }
             }
-            // acc[n] holds row n for 16 tokens: transposed, token t's 16 rows are contiguous
             let t0 = a0 + m * 16;
-            let rows: [__m512i; 16] = std::array::from_fn(|n| _mm512_castps_si512(acc[n]));
-            let mask: u16 = if nn == 16 { 0xffff } else { (1u16 << nn) - 1 };
-            for (t, v) in transpose16(&rows).iter().enumerate().take((a1 - t0).min(16)) {
-                _mm512_mask_storeu_ps(out.add((t0 + t) * ldo + n0), mask, _mm512_castsi512_ps(*v));
+            store_tile(&acc0, out, ldo, t0, a1 - t0, n0, nn);
+            if two {
+                store_tile(&acc1, out, ldo, t0 + 16, a1 - t0 - 16, n0, nn);
             }
+            m += 2;
         }
         n0 += 16;
     }
