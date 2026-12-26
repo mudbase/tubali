@@ -57,10 +57,20 @@ enum Cmd {
     /// Generate text from a prompt.
     Run {
         model: PathBuf,
+        /// A question or instruction, sent as a chat message when the model has a chat
+        /// template (most instruct models do); with --raw, text to continue.
         #[arg(short, long)]
         prompt: String,
-        #[arg(short = 'n', long, default_value_t = 128)]
-        max_tokens: usize,
+        /// Most tokens to generate (default: 512 in chat, 128 with --raw).
+        #[arg(short = 'n', long)]
+        max_tokens: Option<usize>,
+        /// Continue the prompt as plain text, without the model's chat template.
+        #[arg(long)]
+        raw: bool,
+        /// Let models that can reason first do so (Qwen3's thinking, gpt-oss at medium
+        /// effort). Reasoning goes to stderr, the answer to stdout.
+        #[arg(long)]
+        think: bool,
         #[arg(long, default_value_t = 0.7)]
         temp: f32,
         #[arg(long, default_value_t = 0)]
@@ -555,21 +565,52 @@ fn run(mut cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Cmd::Run { model, prompt, max_tokens, temp, seed, stats, eng } => {
+        Cmd::Run { model, prompt, max_tokens, raw, think, temp, seed, stats, eng } => {
             let mut e = load(&model, &eng, false)?;
-            let ids = e.tokenizer.encode(&prompt, true, true);
+            let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
+            let template = if raw { None } else { tok.chat_template.clone() };
+            if !raw && template.is_none() {
+                eprintln!("this model has no chat template, so the prompt is continued as plain text");
+            }
+            // In chat, the prompt goes in as a user message and the reply is split into
+            // reasoning (to stderr, dimmed on a terminal) and the answer (to stdout).
+            let (ids, mut reply) = match &template {
+                Some(src) => {
+                    let (text, reply) = chat_prompt(&tok, src, &prompt, think)?;
+                    (tubali_serve::encode_prompt(&tok, &text), Some(reply))
+                }
+                None => {
+                    print!("{prompt}");
+                    (e.tokenizer.encode(&prompt, true, true), None)
+                }
+            };
+            let max_tokens = max_tokens.unwrap_or(if reply.is_some() { 512 } else { 128 });
             let mut sampler = Sampler::new(SamplingParams { temperature: temp, seed, ..Default::default() });
             let mut dec = tubali_tokenizer::StreamDecoder::new(&e.tokenizer, false);
-            let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
-            print!("{prompt}");
+            let mut shown = Shown::default();
             let st = e
                 .generate(&ids, max_tokens, &mut sampler, &mut |t| {
-                    print!("{}", dec.push(&tok, t));
+                    let text = dec.push(&tok, t);
+                    match reply.as_mut() {
+                        Some(r) => shown.show(r.push(&text)),
+                        None => print!("{text}"),
+                    }
                     let _ = std::io::stdout().flush();
                     true
                 })
                 .map_err(|e| e.to_string())?;
-            println!("{}", dec.finish());
+            let rest = dec.finish();
+            match reply.take() {
+                Some(mut r) => {
+                    shown.show(r.push(&rest));
+                    shown.show(r.finish().0);
+                    shown.end();
+                }
+                None => println!("{rest}"),
+            }
+            if st.generated_tokens >= max_tokens {
+                eprintln!("stopped at the limit of {max_tokens} tokens (-n sets it)");
+            }
             eprintln!(
                 "\nprompt {} tokens at {:.1} tok/s, generated {} tokens at {:.2} tok/s",
                 st.prompt_tokens,
@@ -687,6 +728,79 @@ fn bench_random(
     }
     st.decode_seconds = t1.elapsed().as_secs_f64();
     Ok(st)
+}
+
+/// The prompt as a user message in the model's chat template, and a parser that splits
+/// the reply into reasoning and answer.
+fn chat_prompt(
+    tok: &tubali_tokenizer::Tokenizer,
+    source: &str,
+    prompt: &str,
+    think: bool,
+) -> Result<(String, tubali_serve::reply::ReplyStream), String> {
+    let text_of = |t: Option<u32>| t.and_then(|t| tok.token_text(t)).unwrap_or("").to_string();
+    let tmpl = tubali_serve::chat::ChatTemplate::new(Some(source), &text_of(tok.bos), &text_of(tok.eos))?;
+    let msgs = vec![tubali_serve::chat::Message {
+        role: "user".into(),
+        content: tubali_serve::chat::Content::Text(prompt.to_string()),
+        ..Default::default()
+    }];
+    // Each template reads only the variables it knows: Qwen3's `enable_thinking`,
+    // gpt-oss's `reasoning_effort`.
+    let mut extra = serde_json::Map::new();
+    extra.insert("enable_thinking".into(), think.into());
+    extra.insert("reasoning_effort".into(), (if think { "medium" } else { "low" }).into());
+    let text = tmpl.render_with(&msgs, None, true, &extra)?;
+    let style = tubali_serve::reply::style_for(source);
+    let open = tubali_serve::reply::opens_thinking(&text);
+    Ok((text, tubali_serve::reply::ReplyStream::new(style, open)))
+}
+
+/// Prints a chat reply as it comes: reasoning to stderr (dimmed on a terminal), the answer
+/// to stdout, so `> file` keeps only the answer.
+#[derive(Default)]
+struct Shown {
+    reasoning: bool,
+    answer: bool,
+}
+
+impl Shown {
+    fn show(&mut self, pieces: Vec<tubali_serve::reply::Piece>) {
+        use std::io::IsTerminal;
+        use tubali_serve::reply::Piece;
+        for p in pieces {
+            match p {
+                Piece::Reasoning(s) => {
+                    if std::io::stderr().is_terminal() {
+                        eprint!("\x1b[2m{s}\x1b[0m");
+                    } else {
+                        eprint!("{s}");
+                    }
+                    self.reasoning = true;
+                }
+                Piece::Content(s) => {
+                    let s = if self.answer { s.as_str() } else { s.trim_start() };
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if !self.answer && self.reasoning {
+                        eprint!("\n\n");
+                    }
+                    self.answer = true;
+                    print!("{s}");
+                }
+            }
+        }
+        let _ = std::io::stderr().flush();
+        let _ = std::io::stdout().flush();
+    }
+
+    fn end(&self) {
+        if self.reasoning && !self.answer {
+            eprintln!();
+        }
+        println!();
+    }
 }
 
 fn print_stats(e: &Engine) {

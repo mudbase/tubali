@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2 (26 December 2026)
+
+New
+- `tubali run` talks to instruct models the way they were trained: the prompt goes in as a chat message through the model's own chat template, and the answer comes out without the template's markers. Reasoning is off unless `--think` asks for it (Qwen3's thinking, gpt-oss at medium effort instead of low); when there is reasoning it goes to stderr, dimmed on a terminal, and the answer to stdout. `--raw` continues the prompt as plain text, as before. In chat the default length is 512 tokens (128 with `--raw`), and a reply cut short by `-n` says so
+
+Docs
+- README: what the memory limit covers. The budget holds the whole process; the KV cache is a fixed pool shared by all requests; a request that doesn't fit drops cached prompts first and then waits, so more requests mean more waiting, never more memory. With the plan gpt-oss-20b gets at three KV sizes
+
 ## 0.2.1 (26 December 2026)
 
 New

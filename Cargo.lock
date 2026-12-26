@@ -835,7 +835,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tubali"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "serde",
@@ -848,14 +848,14 @@ dependencies = [
 
 [[package]]
 name = "tubali-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tubali-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "serde",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "tubali-serve"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "minijinja",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "tubali-tokenizer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fancy-regex",
  "tubali-core",

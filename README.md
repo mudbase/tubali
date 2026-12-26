@@ -81,10 +81,12 @@ Releases have Linux binaries for x86-64 and ARM64. Or build it with a recent sta
 T=./tubali/tubali    # or ./target/release/tubali
 
 $T info model.gguf --budget 1G             # will it fit, and how
-$T run model.gguf -p "Hello" --budget 1G   # generate text within 1 GiB
+$T run model.gguf -p "Hello" --budget 1G   # ask the model, within 1 GiB
 $T bench model.gguf --budget 400M --json   # speed, memory and cache statistics
 $T serve model.gguf                        # OpenAI-compatible API on 127.0.0.1:8080, no keys
 ```
+
+`run` sends the prompt as a chat message when the model has a chat template, which instruct models do, and prints the answer. Add `--think` to let models that can reason do so first (Qwen3's thinking, gpt-oss at medium effort): the reasoning goes to stderr and the answer to stdout. `--raw` continues the prompt as plain text instead.
 
 Models can come straight from Hugging Face: give `owner/repo:QUANT` (or `hf:owner/repo`, `hf:owner/repo/file.gguf`, or a huggingface.co link) wherever a command takes a model file. The GGUF file, every shard of a split one, is downloaded once with curl into `~/.cache/tubali` (or `TUBALI_CACHE`) and later runs use that copy, offline too. Without a quantization Tubali picks Q4_K_M, then Q4_K_S, Q4_0, MXFP4, Q5_K_M, Q8_0 or IQ4_XS. `HF_TOKEN` is sent for gated repositories and `HF_ENDPOINT` picks a mirror. Tubali contacts nothing else: no telemetry, no update checks.
 
