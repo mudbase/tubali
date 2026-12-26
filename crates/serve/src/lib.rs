@@ -12,6 +12,7 @@ pub mod config;
 pub mod grammar;
 pub mod json_schema;
 pub mod prefix;
+pub mod reply;
 pub mod scheduler;
 pub mod tenants;
 pub mod tools;

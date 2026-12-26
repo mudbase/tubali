@@ -178,6 +178,13 @@ struct ChatRequest {
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
+    /// "none" leaves reasoning in the content; anything else splits it out (llama.cpp's
+    /// option).
+    reasoning_format: Option<String>,
+    /// "low", "medium" or "high" for models that take it (gpt-oss).
+    reasoning_effort: Option<String>,
+    /// More variables for the chat template, such as `{"enable_thinking": false}`.
+    chat_template_kwargs: Option<serde_json::Map<String, Value>>,
     #[serde(flatten)]
     common: Common,
 }
@@ -214,6 +221,8 @@ struct Prepared {
     tools: Option<crate::tools::Format>,
     /// More than one call allowed in a reply.
     parallel: bool,
+    /// How to split reasoning from the answer, and whether the prompt opened a `<think>`.
+    reply: Option<(crate::reply::Style, bool)>,
 }
 
 /// What a chat request adds for tools: a grammar for forced calls, control tokens shown.
@@ -423,6 +432,7 @@ fn submit(
         include_usage: c.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false),
         tools: tools.format,
         parallel: tools.parallel,
+        reply: None,
     })
 }
 
@@ -500,8 +510,16 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         setup.parallel = req.parallel_tool_calls.unwrap_or(true);
     }
     let pass_tools = use_tools && setup.format != Some(crate::tools::Format::Generic);
+    let mut extra = req.chat_template_kwargs.unwrap_or_default();
+    if let Some(e) = req.reasoning_effort {
+        extra.insert("reasoning_effort".into(), Value::String(e));
+    }
+    let style = match req.reasoning_format.as_deref() {
+        Some("none") => crate::reply::Style::Plain,
+        _ => crate::reply::style_for(&template.source),
+    };
     let text = match tokio::task::spawn_blocking(move || {
-        template.render_with(&messages, if pass_tools { Some(tools.as_slice()) } else { None }, true)
+        template.render_with(&messages, if pass_tools { Some(tools.as_slice()) } else { None }, true, &extra)
     })
     .await
     {
@@ -509,11 +527,15 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         Ok(Err(e)) => return bad(e),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "template task failed"),
     };
+    let thinking_open = crate::reply::opens_thinking(&text);
     let prompt = tokenize(&st, text).await;
-    let p = match submit(&st, tenant, &req.common, prompt, "chatcmpl", setup) {
+    let mut p = match submit(&st, tenant, &req.common, prompt, "chatcmpl", setup) {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if style != crate::reply::Style::Plain {
+        p.reply = Some((style, thinking_open));
+    }
     if p.stream {
         stream_response(st, p, true)
     } else {
@@ -640,9 +662,18 @@ async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Respo
             Some(Event::Vector(_)) => {}
             Some(Event::Done(s)) => {
                 let choice = if chat {
-                    let (message, finish) = match p.tools {
+                    // reasoning apart from the answer, and calls a harmony reply addressed
+                    let (reasoning, text, harmony_calls) = match p.reply {
+                        Some((style, open)) => crate::reply::split(style, open, &text),
+                        None => (String::new(), text.clone(), Vec::new()),
+                    };
+                    let (mut message, finish) = match p.tools {
                         Some(f) => {
-                            let (content, mut calls) = crate::tools::parse(f, &text);
+                            let (content, mut calls) = if f == crate::tools::Format::Harmony {
+                                (text.trim().to_string(), harmony_calls)
+                            } else {
+                                crate::tools::parse(f, &text)
+                            };
                             if !p.parallel {
                                 calls.truncate(1);
                             }
@@ -657,6 +688,9 @@ async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Respo
                         }
                         None => (json!({ "role": "assistant", "content": text }), s.finish_reason),
                     };
+                    if !reasoning.is_empty() {
+                        message["reasoning_content"] = Value::String(reasoning);
+                    }
                     json!({ "index": 0, "message": message, "logprobs": Value::Null, "finish_reason": finish })
                 } else {
                     json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": s.finish_reason })
@@ -697,31 +731,59 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
                 return;
             }
         }
-        let mut ts = p.tools.map(ToolStream::new);
+        // harmony calls come from the reply parser, other formats' from the tool stream
+        let harmony = p.tools == Some(crate::tools::Format::Harmony);
+        let mut ts = p.tools.filter(|_| !harmony).map(ToolStream::new);
+        let mut rs = p.reply.map(|(style, open)| crate::reply::ReplyStream::new(style, open));
+        // answer text through the tool stream (when there is one) into chunks
+        let content_chunks = |ts: &mut Option<ToolStream>, t: &str| -> Vec<SseEvent> {
+            if let Some(ts) = ts.as_mut() {
+                match ts.push(t) {
+                    Some(c) => {
+                        vec![chunk(json!({ "index": 0, "delta": { "content": c }, "finish_reason": Value::Null }))]
+                    }
+                    None => vec![],
+                }
+            } else if chat {
+                vec![chunk(json!({ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }))]
+            } else {
+                vec![chunk(json!({ "index": 0, "text": t, "logprobs": Value::Null, "finish_reason": Value::Null }))]
+            }
+        };
+        let piece_chunks = |ts: &mut Option<ToolStream>, pieces: Vec<crate::reply::Piece>| -> Vec<SseEvent> {
+            let mut v = Vec::new();
+            for piece in pieces {
+                match piece {
+                    crate::reply::Piece::Reasoning(r) => v.push(chunk(
+                        json!({ "index": 0, "delta": { "reasoning_content": r }, "finish_reason": Value::Null }),
+                    )),
+                    crate::reply::Piece::Content(c) => v.extend(content_chunks(ts, &c)),
+                }
+            }
+            v
+        };
         while let Some(ev) = p.rx.recv().await {
             let out = match ev {
                 Event::Vector(_) => vec![],
-                Event::Text(t) => {
-                    if let Some(ts) = ts.as_mut() {
-                        match ts.push(&t) {
-                            Some(c) => vec![chunk(
-                                json!({ "index": 0, "delta": { "content": c }, "finish_reason": Value::Null }),
-                            )],
-                            None => vec![],
-                        }
-                    } else if chat {
-                        vec![chunk(json!({ "index": 0, "delta": { "content": t }, "finish_reason": Value::Null }))]
-                    } else {
-                        vec![chunk(
-                            json!({ "index": 0, "text": t, "logprobs": Value::Null, "finish_reason": Value::Null }),
-                        )]
-                    }
-                }
+                Event::Text(t) => match rs.as_mut() {
+                    Some(r) => piece_chunks(&mut ts, r.push(&t)),
+                    None => content_chunks(&mut ts, &t),
+                },
                 Event::Done(s) => {
                     let mut v = Vec::new();
                     let mut finish = s.finish_reason;
-                    if let Some(ts) = ts.take() {
-                        let (rest, mut calls) = ts.finish();
+                    let mut harmony_calls = Vec::new();
+                    if let Some(r) = rs.take() {
+                        let (pieces, calls) = r.finish();
+                        v.extend(piece_chunks(&mut ts, pieces));
+                        harmony_calls = calls;
+                    }
+                    let tool_end = match ts.take() {
+                        Some(ts) => Some(ts.finish()),
+                        None if harmony => Some((None, harmony_calls)),
+                        None => None,
+                    };
+                    if let Some((rest, mut calls)) = tool_end {
                         if !p.parallel {
                             calls.truncate(1);
                         }

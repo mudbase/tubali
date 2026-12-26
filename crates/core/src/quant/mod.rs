@@ -32,9 +32,9 @@ pub fn act_kind(ty: GgmlType) -> Result<ActKind> {
     use GgmlType::*;
     Ok(match ty {
         F32 | F16 | BF16 => ActKind::F32,
-        Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => ActKind::Q8,
-        Q2_K | Q3_K | Q4_K | Q5_K | Q6_K => ActKind::Q8K,
-        t => return Err(Error::Unsupported(format!("weights of type {t} (supported: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K)"))),
+        Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | IQ4_NL | MXFP4 => ActKind::Q8,
+        Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_XS => ActKind::Q8K,
+        t => return Err(Error::Unsupported(format!("weights of type {t} (supported: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)"))),
     })
 }
 
@@ -68,6 +68,9 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             Q4_K => Some(kq::dot_q4_k),
             Q5_K => Some(kq::dot_q5_k),
             Q6_K => Some(kq::dot_q6_k),
+            IQ4_NL => Some(avx2::dot_iq4_nl),
+            MXFP4 => Some(avx2::dot_mxfp4),
+            IQ4_XS => Some(avx2::dot_iq4_xs),
             _ => None,
         };
         if let Some(f) = f {
@@ -94,6 +97,9 @@ pub fn scalar_dot_fn(ty: GgmlType) -> Result<DotFn> {
         Q4_K => scalar::dot_q4_k,
         Q5_K => scalar::dot_q5_k,
         Q6_K => scalar::dot_q6_k,
+        IQ4_NL => scalar::dot_iq4_nl,
+        MXFP4 => scalar::dot_mxfp4,
+        IQ4_XS => scalar::dot_iq4_xs,
         t => return Err(Error::Unsupported(format!("weights of type {t}"))),
     })
 }
@@ -136,6 +142,9 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             Q4_K => scalar::dequant_q4_k(p, dst),
             Q5_K => scalar::dequant_q5_k(p, dst),
             Q6_K => scalar::dequant_q6_k(p, dst),
+            IQ4_NL => scalar::dequant_iq4_nl(p, dst),
+            MXFP4 => scalar::dequant_mxfp4(p, dst),
+            IQ4_XS => scalar::dequant_iq4_xs(p, dst),
             t => return Err(Error::Unsupported(format!("dequantizing {t}"))),
         }
     }
@@ -395,6 +404,10 @@ pub fn tiled_fn(ty: GgmlType) -> Option<tiled::GemmFn> {
         Q8_0 => tiled::gemm_q8_0,
         Q4_0 if vnni => tiled::gemm_q4_0_vnni,
         Q4_0 => tiled::gemm_q4_0,
+        IQ4_NL if vnni => tiled::gemm_iq4_nl_vnni,
+        IQ4_NL => tiled::gemm_iq4_nl,
+        MXFP4 if vnni => tiled::gemm_mxfp4_vnni,
+        MXFP4 => tiled::gemm_mxfp4,
         _ => return None,
     };
     Some(f)
@@ -518,6 +531,10 @@ mod tests {
                 }
                 Q3_K => put(&mut v, o + 108, s1 * 0.1),
                 Q6_K => put(&mut v, o + 208, s1 * 0.01),
+                IQ4_NL => put(&mut v, o, s1 * 0.1),
+                IQ4_XS => put(&mut v, o, s1 * 0.01),
+                // exponents around 2^-6
+                MXFP4 => v[o] = 118 + (rng.next() % 6) as u8,
                 _ => unreachable!(),
             }
         }
@@ -570,6 +587,9 @@ mod tests {
         GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
+        GgmlType::IQ4_NL,
+        GgmlType::IQ4_XS,
+        GgmlType::MXFP4,
     ];
 
     #[test]
@@ -616,7 +636,16 @@ mod tests {
             &[(37, 512, 70), (9, 1024, 3), (16, 256, 5), (70, 768, 17), (8, 256, 16)];
         // Q8_0/Q4_0 blocks are 32 wide: 544 and 96 columns give odd block counts
         let q0: &[(usize, usize, usize)] = &[(37, 512, 70), (9, 544, 3), (16, 96, 5), (5, 1024, 66)];
-        for &ty in &[GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q4_0] {
+        for &ty in &[
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::IQ4_NL,
+            GgmlType::MXFP4,
+            GgmlType::IQ4_XS,
+        ] {
             let kquant = ty.block_size() == 256;
             let shapes = if kquant { kq_shapes } else { q0 };
             for &(rows, cols, toks) in shapes {
@@ -664,7 +693,14 @@ mod tests {
                         GgmlType::Q5_K => vec![("avx2", kq::gemm_q5_k, true), ("vnni", kq::gemm_q5_k_vnni, vnni)],
                         GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
                         GgmlType::Q8_0 => vec![("avx2", tiled::gemm_q8_0, true), ("vnni", tiled::gemm_q8_0_vnni, vnni)],
-                        _ => vec![("avx2", tiled::gemm_q4_0, true), ("vnni", tiled::gemm_q4_0_vnni, vnni)],
+                        GgmlType::Q4_0 => vec![("avx2", tiled::gemm_q4_0, true), ("vnni", tiled::gemm_q4_0_vnni, vnni)],
+                        GgmlType::IQ4_NL => {
+                            vec![("avx2", tiled::gemm_iq4_nl, true), ("vnni", tiled::gemm_iq4_nl_vnni, vnni)]
+                        }
+                        GgmlType::MXFP4 => {
+                            vec![("avx2", tiled::gemm_mxfp4, true), ("vnni", tiled::gemm_mxfp4_vnni, vnni)]
+                        }
+                        _ => vec![],
                     };
                     for (name, f, on) in variants {
                         if !on {
@@ -698,6 +734,7 @@ mod tests {
                         let avx2dot: DotFn = match ty {
                             GgmlType::Q4_K => kq::dot_q4_k,
                             GgmlType::Q5_K => kq::dot_q5_k,
+                            GgmlType::IQ4_XS => avx2::dot_iq4_xs,
                             _ => kq::dot_q6_k,
                         };
                         let got: Vec<f32> = (0..toks * rows)

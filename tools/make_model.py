@@ -30,6 +30,12 @@ ARCHES = {
     "qwen3moe": ("qwen2", True, "head", False, False, False),
     "olmoe": ("qwen2", True, "full", False, False, False),
     "granitemoe": ("refact", True, None, False, False, True),
+    # Gemma 3: post norms, GELU, sliding-window layers with their own rope, tied output
+    "gemma3": ("llama-spm", False, "head", False, False, False),
+    # Phi-3: fused QKV and gate/up, LongRoPE factors, partial rotary
+    "phi3": ("phi-3", False, None, False, False, False),
+    # gpt-oss: biases everywhere, attention sinks, alternating sliding window, YaRN, expert biases
+    "gpt-oss": ("qwen2", True, None, True, False, False),
 }
 
 
@@ -85,6 +91,8 @@ def main():
     vocab_name, moe, qk_norm, biases, shared, granite = ARCHES[a.arch]
     if a.arch == "olmoe":
         a.kv_heads = a.heads  # OLMoE has no grouped-query attention
+    if a.arch == "gemma3":
+        a.layers = max(a.layers, 4)
     gguf_arch = "llama" if a.arch == "mixtral" else a.arch
     rng = np.random.default_rng(a.seed)
     dt = np.float32 if a.dtype == "f32" else np.float16
@@ -97,14 +105,35 @@ def main():
     w.add_context_length(a.ctx)
     w.add_embedding_length(d)
     # Mixtral, Granite MoE and OLMoE describe the expert width with feed_forward_length.
-    w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe", "olmoe") else a.ff_exp * a.used))
+    w.add_feed_forward_length(a.ff if not moe else (a.ff_exp if gguf_arch in ("llama", "granitemoe", "olmoe", "gpt-oss") else a.ff_exp * a.used))
     w.add_head_count(a.heads)
     w.add_head_count_kv(a.kv_heads)
     w.add_key_length(hd)
     w.add_value_length(hd)
-    w.add_rope_dimension_count(hd)
-    w.add_rope_freq_base(10000.0 if a.arch in ("llama", "mixtral") else 1000000.0)
-    w.add_layer_norm_rms_eps(1e-6 if a.arch.startswith("qwen") else 1e-5)
+    rope_dim = hd * 3 // 4 if a.arch == "phi3" else hd
+    w.add_rope_dimension_count(rope_dim)
+    base = {"llama": 10000.0, "mixtral": 10000.0, "gpt-oss": 150000.0, "phi3": 10000.0}.get(a.arch, 1000000.0)
+    w.add_rope_freq_base(base)
+    w.add_layer_norm_rms_eps(1e-6 if a.arch.startswith("qwen") or a.arch == "gemma3" else 1e-5)
+    arch_key = lambda k: f"{gguf_arch}.{k}"  # noqa: E731
+    if a.arch == "gemma3":
+        # a small window so a 15-token test crosses it; global layers every second layer
+        w.add_uint32(arch_key("attention.sliding_window"), 5)
+        w.add_uint32(arch_key("attention.sliding_window_pattern"), 2)
+        w.add_float32(arch_key("rope.freq_base_swa"), 10000.0)
+        w.add_string(arch_key("rope.scaling.type"), "linear")
+        w.add_float32(arch_key("rope.scaling.factor"), 8.0)
+        w.add_float32(arch_key("final_logit_softcapping"), 4.0)
+    if a.arch == "phi3":
+        # original context shorter than the test context, so the long factors apply
+        w.add_uint32(arch_key("rope.scaling.original_context_length"), 16)
+        w.add_float32(arch_key("rope.scaling.attn_factor"), 1.19)
+        w.add_uint32(arch_key("attention.sliding_window"), 7)  # llama.cpp ignores it for Phi-3
+    if a.arch == "gpt-oss":
+        w.add_uint32(arch_key("attention.sliding_window"), 5)
+        w.add_string(arch_key("rope.scaling.type"), "yarn")
+        w.add_float32(arch_key("rope.scaling.factor"), 32.0)
+        w.add_uint32(arch_key("rope.scaling.original_context_length"), 64)
     w.add_vocab_size(n_vocab)
     w.add_file_type(gguf.LlamaFileType.ALL_F32 if a.dtype == "f32" else gguf.LlamaFileType.MOSTLY_F16)
     if moe:
@@ -127,38 +156,63 @@ def main():
     def norm(n):
         return (1.0 + rng.standard_normal(n) * 0.05).astype(np.float32)
 
-    w.add_tensor("token_embd.weight", rnd(n_vocab, d, std=0.5))
+    w.add_tensor("token_embd.weight", rnd(n_vocab, d, std=0.05 if a.arch == "gemma3" else 0.5))
     w.add_tensor("output_norm.weight", norm(d))
-    w.add_tensor("output.weight", rnd(n_vocab, d, std=0.05))
+    if a.arch != "gemma3":  # Gemma ties the output to the embeddings
+        w.add_tensor("output.weight", rnd(n_vocab, d, std=0.05))
+    if a.arch == "phi3":
+        w.add_tensor("rope_factors_long.weight", (1.0 + np.arange(rope_dim // 2) * 0.5).astype(np.float32))
+        w.add_tensor("rope_factors_short.weight", (1.0 + np.arange(rope_dim // 2) * 0.1).astype(np.float32))
     for i in range(a.layers):
         p = f"blk.{i}."
         w.add_tensor(p + "attn_norm.weight", norm(d))
-        w.add_tensor(p + "attn_q.weight", rnd(a.heads * hd, d, std=0.05))
-        w.add_tensor(p + "attn_k.weight", rnd(a.kv_heads * hd, d, std=0.05))
-        w.add_tensor(p + "attn_v.weight", rnd(a.kv_heads * hd, d, std=0.05))
+        if a.arch == "phi3":
+            w.add_tensor(p + "attn_qkv.weight", rnd((a.heads + 2 * a.kv_heads) * hd, d, std=0.05))
+        else:
+            w.add_tensor(p + "attn_q.weight", rnd(a.heads * hd, d, std=0.05))
+            w.add_tensor(p + "attn_k.weight", rnd(a.kv_heads * hd, d, std=0.05))
+            w.add_tensor(p + "attn_v.weight", rnd(a.kv_heads * hd, d, std=0.05))
         w.add_tensor(p + "attn_output.weight", rnd(d, a.heads * hd, std=0.05))
         if biases:
             w.add_tensor(p + "attn_q.bias", rnd(a.heads * hd, std=0.1).astype(np.float32))
             w.add_tensor(p + "attn_k.bias", rnd(a.kv_heads * hd, std=0.1).astype(np.float32))
             w.add_tensor(p + "attn_v.bias", rnd(a.kv_heads * hd, std=0.1).astype(np.float32))
+        if a.arch == "gpt-oss":
+            w.add_tensor(p + "attn_output.bias", rnd(d, std=0.1).astype(np.float32))
+            w.add_tensor(p + "attn_sinks.weight", rnd(a.heads, std=1.0).astype(np.float32))
         if qk_norm == "head":
             w.add_tensor(p + "attn_q_norm.weight", norm(hd))
             w.add_tensor(p + "attn_k_norm.weight", norm(hd))
         elif qk_norm == "full":
             w.add_tensor(p + "attn_q_norm.weight", norm(a.heads * hd))
             w.add_tensor(p + "attn_k_norm.weight", norm(a.kv_heads * hd))
-        w.add_tensor(p + "ffn_norm.weight", norm(d))
+        if a.arch == "gpt-oss":
+            # gpt-oss's pre-feed-forward norm is called post_attention_norm
+            w.add_tensor(p + "post_attention_norm.weight", norm(d))
+        else:
+            w.add_tensor(p + "ffn_norm.weight", norm(d))
+        if a.arch == "gemma3":
+            w.add_tensor(p + "post_attention_norm.weight", norm(d))
+            w.add_tensor(p + "post_ffw_norm.weight", norm(d))
         if moe:
             w.add_tensor(p + "ffn_gate_inp.weight", rnd(a.experts, d, std=a.router_std).astype(np.float32))
             w.add_tensor(p + "ffn_gate_exps.weight", rnd(a.experts, a.ff_exp, d, std=0.05))
             w.add_tensor(p + "ffn_up_exps.weight", rnd(a.experts, a.ff_exp, d, std=0.05))
             w.add_tensor(p + "ffn_down_exps.weight", rnd(a.experts, d, a.ff_exp, std=0.05))
+            if a.arch == "gpt-oss":
+                w.add_tensor(p + "ffn_gate_inp.bias", rnd(a.experts, std=0.5).astype(np.float32))
+                w.add_tensor(p + "ffn_gate_exps.bias", rnd(a.experts, a.ff_exp, std=0.3).astype(np.float32))
+                w.add_tensor(p + "ffn_up_exps.bias", rnd(a.experts, a.ff_exp, std=0.3).astype(np.float32))
+                w.add_tensor(p + "ffn_down_exps.bias", rnd(a.experts, d, std=0.1).astype(np.float32))
             if shared:
                 w.add_tensor(p + "ffn_gate_shexp.weight", rnd(a.ff_shexp, d, std=0.05))
                 w.add_tensor(p + "ffn_up_shexp.weight", rnd(a.ff_shexp, d, std=0.05))
                 w.add_tensor(p + "ffn_down_shexp.weight", rnd(d, a.ff_shexp, std=0.05))
                 if a.arch == "qwen2moe":
                     w.add_tensor(p + "ffn_gate_inp_shexp.weight", rnd(d, std=0.1).astype(np.float32))
+        elif a.arch == "phi3":
+            w.add_tensor(p + "ffn_up.weight", rnd(2 * a.ff, d, std=0.05))
+            w.add_tensor(p + "ffn_down.weight", rnd(d, a.ff, std=0.05))
         else:
             w.add_tensor(p + "ffn_gate.weight", rnd(a.ff, d, std=0.05))
             w.add_tensor(p + "ffn_up.weight", rnd(a.ff, d, std=0.05))

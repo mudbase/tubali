@@ -654,3 +654,125 @@ pub unsafe fn dequant_q6_k(x: *const u8, y: &mut [f32]) {
         }
     }
 }
+
+// ---------------------------------------------------------------- 4-bit table formats
+//
+// IQ4_NL and MXFP4 keep Q4_0's layout (16 bytes of nibbles per 32 values: low nibbles
+// are values 0..16, high nibbles 16..32) but look each nibble up in a table of signed
+// values. IQ4_NL blocks start with an f16 scale; MXFP4 blocks with an E8M0 exponent.
+// IQ4_XS groups eight IQ4_NL-style sub-blocks under one f16 scale with 6-bit sub-scales.
+
+/// IQ4_NL's non-linear 4-bit values.
+pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+/// FP4 (E2M1) values, doubled so they are integers; MXFP4 scales are halved to match.
+pub const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half of an E8M0 scale, `2^(e - 128)` (MXFP4's values are stored doubled).
+#[inline(always)]
+pub fn e8m0_half(e: u8) -> f32 {
+    if e < 2 {
+        f32::from_bits(0x0020_0000 << e)
+    } else {
+        f32::from_bits(((e as u32) - 1) << 23)
+    }
+}
+
+#[inline(always)]
+unsafe fn table_block_isum(qs: *const u8, yq: *const i8, t: &[i8; 16]) -> i32 {
+    let mut s = 0i32;
+    for j in 0..16 {
+        let b = *qs.add(j);
+        s += t[(b & 0xf) as usize] as i32 * *yq.add(j) as i32;
+        s += t[(b >> 4) as usize] as i32 * *yq.add(j + 16) as i32;
+    }
+    s
+}
+
+pub unsafe fn dot_iq4_nl(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 18);
+        let y = a.add(i * 40);
+        let s = table_block_isum(x.add(2), y.add(8) as *const i8, &KVALUES_IQ4NL);
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
+pub unsafe fn dot_mxfp4(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    for i in 0..n / 32 {
+        let x = w.add(i * 17);
+        let y = a.add(i * 40);
+        let s = table_block_isum(x.add(1), y.add(8) as *const i8, &KVALUES_MXFP4);
+        sum += e8m0_half(*x) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
+/// IQ4_XS sub-block `ib`'s scale minus 32.
+#[inline(always)]
+pub(crate) unsafe fn iq4_xs_scale(x: *const u8, ib: usize) -> i32 {
+    let sh = rd16(x.add(2)) as i32;
+    let sl = *x.add(4 + ib / 2) as i32;
+    (((sl >> (4 * (ib % 2))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4)) - 32
+}
+
+/// IQ4_XS against Q8_K activations. Each 256-value block's sum is an exact integer
+/// (`sum_ib scale_ib * sum_j value * a`), so every implementation agrees bit for bit:
+/// `acc = (s * d_w).mul_add(d_a, acc)` in block order.
+pub unsafe fn dot_iq4_xs(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut acc = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * 136);
+        let y = a.add(i * 292);
+        let yq = y.add(4) as *const i8;
+        let mut s = 0i32;
+        for ib in 0..8 {
+            s += iq4_xs_scale(x, ib) * table_block_isum(x.add(8 + ib * 16), yq.add(ib * 32), &KVALUES_IQ4NL);
+        }
+        acc = (s as f32 * f16_to_f32(rd16(x))).mul_add(rdf32(y), acc);
+    }
+    acc
+}
+
+pub unsafe fn dequant_iq4_nl(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 18);
+        let d = f16_to_f32(rd16(b));
+        for j in 0..16 {
+            let q = *b.add(2 + j);
+            y[i * 32 + j] = d * KVALUES_IQ4NL[(q & 0xf) as usize] as f32;
+            y[i * 32 + j + 16] = d * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+        }
+    }
+}
+
+pub unsafe fn dequant_mxfp4(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 32 {
+        let b = x.add(i * 17);
+        let d = e8m0_half(*b);
+        for j in 0..16 {
+            let q = *b.add(1 + j);
+            y[i * 32 + j] = KVALUES_MXFP4[(q & 0xf) as usize] as f32 * d;
+            y[i * 32 + j + 16] = KVALUES_MXFP4[(q >> 4) as usize] as f32 * d;
+        }
+    }
+}
+
+pub unsafe fn dequant_iq4_xs(x: *const u8, y: &mut [f32]) {
+    for i in 0..y.len() / 256 {
+        let b = x.add(i * 136);
+        let d = f16_to_f32(rd16(b));
+        for ib in 0..8 {
+            let dl = d * iq4_xs_scale(b, ib) as f32;
+            let qs = b.add(8 + ib * 16);
+            let o = &mut y[i * 256 + ib * 32..i * 256 + ib * 32 + 32];
+            for j in 0..16 {
+                let q = *qs.add(j);
+                o[j] = dl * KVALUES_IQ4NL[(q & 0xf) as usize] as f32;
+                o[j + 16] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+            }
+        }
+    }
+}

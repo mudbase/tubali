@@ -129,6 +129,9 @@ enum Cmd {
         /// Print the token ids too.
         #[arg(long)]
         tokens: bool,
+        /// Use this Jinja template file instead of the model's.
+        #[arg(long)]
+        template: Option<PathBuf>,
     },
     /// Make a new API key and print the line to put in the server config.
     Keygen {
@@ -313,16 +316,16 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Template { model, messages, tokens } => {
+        Cmd::Template { model, messages, tokens, template } => {
             let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
             let msgs: Vec<tubali_serve::chat::Message> =
                 serde_json::from_str(&messages).map_err(|e| format!("messages: {e}"))?;
             let text_of = |t: Option<u32>| t.and_then(|t| tok.token_text(t)).unwrap_or("").to_string();
-            let tmpl = tubali_serve::chat::ChatTemplate::new(
-                tok.chat_template.as_deref(),
-                &text_of(tok.bos),
-                &text_of(tok.eos),
-            )?;
+            let source = match &template {
+                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => tok.chat_template.clone(),
+            };
+            let tmpl = tubali_serve::chat::ChatTemplate::new(source.as_deref(), &text_of(tok.bos), &text_of(tok.eos))?;
             let text = tmpl.render(&msgs, true)?;
             println!("{text}");
             if tokens {

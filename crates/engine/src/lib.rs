@@ -13,6 +13,7 @@ pub mod experts;
 pub mod governor;
 pub mod kv;
 pub mod predict;
+pub mod rope;
 pub mod sampler;
 pub mod spec;
 pub mod weights;

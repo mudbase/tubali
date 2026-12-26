@@ -38,6 +38,49 @@ pub enum Pooling {
 pub enum Gating {
     Softmax,
     Sigmoid,
+    /// Pick the top experts by raw score, then softmax over just those (gpt-oss).
+    SoftmaxWeight,
+}
+
+/// The gated activation of a feed-forward block: `h = act(gate) * up`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub enum Glu {
+    /// SiLU (Llama, Qwen, Mistral, Granite, Phi).
+    Silu,
+    /// GELU with the tanh approximation (Gemma).
+    Gelu,
+    /// gpt-oss: `x * sigmoid(alpha * x) * (clamp(up, -limit, limit) + 1)` where `x = min(gate, limit)`.
+    SwigluOai { alpha: f32, limit: f32 },
+}
+
+/// Rotary position settings for a group of layers (ggml's rope, with YaRN).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Rope {
+    pub base: f32,
+    /// Positions are multiplied by this (1 / the linear or YaRN scaling factor).
+    pub freq_scale: f32,
+    /// YaRN's blend of interpolated and original frequencies (0: plain rope).
+    pub ext_factor: f32,
+    /// Multiplies cos and sin (YaRN's magnitude correction, LongRoPE's attention factor).
+    pub attn_factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    /// The context the model was trained at before scaling.
+    pub n_ctx_orig: usize,
+}
+
+impl Default for Rope {
+    fn default() -> Rope {
+        Rope {
+            base: 10000.0,
+            freq_scale: 1.0,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            n_ctx_orig: 4096,
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -54,10 +97,16 @@ pub struct Config {
     pub n_ff: usize,
     pub ctx_train: usize,
     pub rms_eps: f32,
-    pub rope_base: f32,
     pub rope_dim: usize,
     pub rope_style: RopeStyle,
-    pub rope_freq_scale: f32,
+    /// Rope for full-attention layers.
+    pub rope: Rope,
+    /// Rope for sliding-window layers.
+    pub rope_swa: Rope,
+    /// Sliding window size (0: none).
+    pub n_swa: usize,
+    /// Which layers use the sliding window.
+    pub swa: Vec<bool>,
     pub qk_norm: QkNorm,
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -66,6 +115,12 @@ pub struct Config {
     pub norm_topk: bool,
     pub expert_weights_scale: f32,
     pub gating: Gating,
+    /// Activation of dense feed-forward blocks and shared experts.
+    pub glu: Glu,
+    /// Activation of routed experts.
+    pub glu_exp: Glu,
+    /// Logits become `cap * tanh(logits / cap)` (0: off).
+    pub final_softcap: f32,
     pub embed_scale: f32,
     pub residual_scale: f32,
     pub attn_scale: f32,
@@ -89,10 +144,12 @@ impl Default for Config {
             n_ff: 128,
             ctx_train: 2048,
             rms_eps: 1e-5,
-            rope_base: 10000.0,
             rope_dim: 64,
             rope_style: RopeStyle::Interleaved,
-            rope_freq_scale: 1.0,
+            rope: Rope::default(),
+            rope_swa: Rope::default(),
+            n_swa: 0,
+            swa: vec![false],
             qk_norm: QkNorm::None,
             n_expert: 0,
             n_expert_used: 0,
@@ -101,6 +158,9 @@ impl Default for Config {
             norm_topk: false,
             expert_weights_scale: 1.0,
             gating: Gating::Softmax,
+            glu: Glu::Silu,
+            glu_exp: Glu::Silu,
+            final_softcap: 0.0,
             embed_scale: 0.0,
             residual_scale: 0.0,
             attn_scale: 0.125,
@@ -121,6 +181,9 @@ const SUPPORTED: &[&str] = &[
     "granite",
     "granitemoe",
     "granitemoeshared",
+    "gemma3",
+    "phi3",
+    "gpt-oss",
 ];
 
 impl Config {
@@ -166,11 +229,11 @@ impl Config {
             .unwrap_or(0);
         let n_ff_shexp = g.get_u64(&k("expert_shared_feed_forward_length")).unwrap_or(0) as usize;
         let rope_style = match arch.as_str() {
-            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" => RopeStyle::Halves,
+            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "gemma3" | "phi3" | "gpt-oss" => RopeStyle::Halves,
             _ => RopeStyle::Interleaved,
         };
         let qk_norm = match arch.as_str() {
-            "qwen3" | "qwen3moe" => QkNorm::PerHead,
+            "qwen3" | "qwen3moe" | "gemma3" => QkNorm::PerHead,
             "olmoe" => QkNorm::Full,
             _ => QkNorm::None,
         };
@@ -178,29 +241,108 @@ impl Config {
             matches!(arch.as_str(), "llama" | "mistral" | "qwen3moe" | "granitemoe" | "granitemoeshared");
         let norm_topk = g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
         let gating = match g.get_u64(&k("expert_gating_func")) {
+            _ if arch == "gpt-oss" => Gating::SoftmaxWeight,
             Some(2) => Gating::Sigmoid,
+            Some(3) => Gating::SoftmaxWeight,
             _ => Gating::Softmax,
         };
-        let mut rope_freq_scale = 1.0f32;
-        match g.get_str(&k("rope.scaling.type")) {
-            Some("linear") => {
-                if let Some(f) = g.get_f64(&k("rope.scaling.factor")) {
-                    if f > 0.0 {
-                        rope_freq_scale = (1.0 / f) as f32;
-                    }
+        let f32k = |s: &str| g.get_f64(&k(s)).map(|v| v as f32);
+        let ctx_train = g.get_u64(&k("context_length")).unwrap_or(4096) as usize;
+
+        // Rope, as llama.cpp sets it up (llama-model.cpp load_hparams, llama-context.cpp).
+        let scaling = g.get_str(&k("rope.scaling.type")).unwrap_or("linear").to_string();
+        let factor = f32k("rope.scaling.factor").or(f32k("rope.scale_linear")).unwrap_or(0.0);
+        let freq_scale = match scaling.as_str() {
+            "none" => 1.0,
+            "linear" | "yarn" => {
+                if factor == 0.0 {
+                    1.0
+                } else {
+                    1.0 / factor
                 }
             }
-            Some("none") | None => {}
-            Some(other) => {
+            other => {
                 eprintln!("note: rope scaling '{other}' is not applied; quality may drop past the training context");
+                1.0
+            }
+        };
+        let ext_factor = f32k("rope.scaling.yarn_ext_factor").filter(|&v| v >= 0.0).unwrap_or(if scaling == "yarn" {
+            1.0
+        } else {
+            0.0
+        });
+        let mscale = |s: f32, m: f32| if s <= 1.0 { 1.0 } else { 0.1 * m * s.ln() + 1.0 };
+        let mut attn_factor = f32k("rope.scaling.yarn_attn_factor").unwrap_or(1.0);
+        if ext_factor != 0.0 {
+            let fac = 1.0 / freq_scale;
+            let log_mul = f32k("rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
+            attn_factor = if log_mul != 0.0 { mscale(fac, 1.0) / mscale(fac, log_mul) } else { mscale(fac, 1.0) };
+            // ggml multiplies by (1 + 0.1 ln(1 / freq_scale)) again when ext_factor is set
+            attn_factor *= 1.0 / (1.0 + 0.1 * fac.ln());
+        }
+        attn_factor *= f32k("rope.scaling.attn_factor").unwrap_or(1.0);
+        let rope = Rope {
+            base: f32k("rope.freq_base").unwrap_or(10000.0),
+            freq_scale,
+            ext_factor,
+            attn_factor,
+            beta_fast: f32k("rope.scaling.yarn_beta_fast").unwrap_or(32.0),
+            beta_slow: f32k("rope.scaling.yarn_beta_slow").unwrap_or(1.0),
+            n_ctx_orig: g
+                .get_u64(&k("rope.scaling.original_context_length"))
+                .map(|v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(ctx_train),
+        };
+
+        // Sliding-window layers: gpt-oss alternates (even layers slide); Gemma 3 slides five
+        // layers in six. A per-layer array in the file overrides the pattern.
+        let n_swa = match arch.as_str() {
+            "gemma3" | "gpt-oss" => g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize,
+            // llama.cpp turns Phi-3's window off (the converted files describe it wrongly)
+            _ => 0,
+        };
+        let mut swa = vec![false; n_layer];
+        let mut rope_swa = rope.clone();
+        if n_swa > 0 {
+            let pattern = match g.get(&k("attention.sliding_window_pattern")) {
+                Some(tubali_core::gguf::Value::Arr(a)) => {
+                    let v: Vec<bool> = a.iter().map(|x| x.as_u64().unwrap_or(0) != 0).collect();
+                    if v.len() == n_layer {
+                        swa = v;
+                    }
+                    None
+                }
+                Some(v) => v.as_u64().map(|x| x as usize),
+                None => Some(if arch == "gpt-oss" { 2 } else { 6 }),
+            };
+            if let Some(p) = pattern {
+                for (il, s) in swa.iter_mut().enumerate() {
+                    *s = p == 0 || il % p < p - 1;
+                }
+            }
+            if arch == "gemma3" {
+                // llama.cpp: local layers keep plain rope at base 10000 unless the file says otherwise
+                rope_swa.base = f32k("rope.freq_base_swa").unwrap_or(10000.0);
+                rope_swa.freq_scale = 1.0;
+            } else {
+                rope_swa.base = f32k("rope.freq_base_swa").unwrap_or(rope.base);
             }
         }
-        if let Some(f) = g.get_f64(&k("rope.scale_linear")) {
-            if f > 0.0 {
-                rope_freq_scale = (1.0 / f) as f32;
-            }
-        }
-        let attn_scale_meta = g.get_f64(&k("attention.scale")).unwrap_or(0.0) as f32;
+        let (glu, glu_exp) = match arch.as_str() {
+            "gemma3" => (Glu::Gelu, Glu::Gelu),
+            "gpt-oss" => (Glu::Silu, Glu::SwigluOai { alpha: 1.702, limit: 7.0 }),
+            _ => (Glu::Silu, Glu::Silu),
+        };
+        let attn_scale_meta = f32k("attention.scale").unwrap_or(0.0);
+        let attn_scale = if attn_scale_meta != 0.0 {
+            attn_scale_meta
+        } else if arch == "gemma3" && n_layer == 62 {
+            // Gemma 3 27B scales queries by 1/sqrt(n_embd / n_head) rather than the head size
+            1.0 / ((n_embd / n_head) as f32).sqrt()
+        } else {
+            1.0 / (head_dim as f32).sqrt()
+        };
         let cfg = Config {
             name: g.get_str("general.name").unwrap_or("").to_string(),
             n_vocab,
@@ -211,12 +353,14 @@ impl Config {
             head_dim,
             head_dim_v,
             n_ff,
-            ctx_train: g.get_u64(&k("context_length")).unwrap_or(4096) as usize,
+            ctx_train,
             rms_eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6) as f32,
-            rope_base: g.get_f64(&k("rope.freq_base")).unwrap_or(10000.0) as f32,
             rope_dim: g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim),
             rope_style,
-            rope_freq_scale,
+            rope,
+            rope_swa,
+            n_swa,
+            swa,
             qk_norm,
             n_expert,
             n_expert_used,
@@ -225,9 +369,15 @@ impl Config {
             norm_topk,
             expert_weights_scale: g.get_f64(&k("expert_weights_scale")).unwrap_or(1.0) as f32,
             gating,
-            embed_scale: g.get_f64(&k("embedding_scale")).unwrap_or(0.0) as f32,
+            glu,
+            glu_exp,
+            final_softcap: f32k("final_logit_softcapping").unwrap_or(0.0),
+            embed_scale: match arch.as_str() {
+                "gemma3" => (n_embd as f32).sqrt(),
+                _ => f32k("embedding_scale").unwrap_or(0.0),
+            },
             residual_scale: g.get_f64(&k("residual_scale")).unwrap_or(0.0) as f32,
-            attn_scale: if attn_scale_meta != 0.0 { attn_scale_meta } else { 1.0 / (head_dim as f32).sqrt() },
+            attn_scale,
             logit_scale: g.get_f64(&k("logit_scale")).unwrap_or(0.0) as f32,
             pooling: match g.get_u64(&k("pooling_type")) {
                 Some(1) => Pooling::Mean,
@@ -252,6 +402,24 @@ impl Config {
 
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0
+    }
+
+    /// The sliding window of layer `l` (0: it sees the whole context).
+    pub fn window(&self, l: usize) -> usize {
+        if self.swa.get(l).copied().unwrap_or(false) {
+            self.n_swa
+        } else {
+            0
+        }
+    }
+
+    /// The rope settings of layer `l`.
+    pub fn rope_of(&self, l: usize) -> &Rope {
+        if self.window(l) > 0 {
+            &self.rope_swa
+        } else {
+            &self.rope
+        }
     }
 
     /// KV cache bytes per token (f16 keys and values, all layers).

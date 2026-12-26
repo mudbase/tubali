@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// gpt-oss: calls are messages addressed `to=functions.NAME` (see `reply.rs`).
+    Harmony,
     Hermes,
     Granite,
     Mistral,
@@ -30,7 +32,9 @@ pub enum Format {
 
 /// The tool-call format a chat template's model uses.
 pub fn detect(template: &str) -> Format {
-    if template.contains("<tool_call>") {
+    if template.contains("<|channel|>") && template.contains("functions.") {
+        Format::Harmony
+    } else if template.contains("<tool_call>") {
         Format::Hermes
     } else if template.contains("<|tool_call|>") {
         Format::Granite
@@ -96,7 +100,7 @@ pub fn markers(f: Format) -> &'static [&'static str] {
         Format::Granite => &["<|tool_call|>", "<tool_call>"],
         Format::Mistral => &["[TOOL_CALLS]"],
         Format::Llama3 => &["<|python_tag|>"],
-        Format::Generic => &[],
+        Format::Generic | Format::Harmony => &[],
     }
 }
 
@@ -250,7 +254,8 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         _ => None,
     };
     let forced = matches!(choice, Choice::Required | Choice::Named(_));
-    if !forced && f != Format::Generic {
+    if (!forced && f != Format::Generic) || f == Format::Harmony {
+        // a harmony reply reasons first; its calls are read from the message headers
         return Ok(None);
     }
     let one = call_schema(tools, only, if f == Format::Llama3 { "parameters" } else { "arguments" })?;
@@ -262,6 +267,7 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         Format::Granite => schema_grammar_wrapped(&many, "<|tool_call|>", "", 1, "")?,
         Format::Mistral => schema_grammar_wrapped(&many, "[TOOL_CALLS]", "", 1, "")?,
         Format::Llama3 => schema_grammar(&one)?,
+        Format::Harmony => unreachable!(),
         Format::Generic => {
             let calls = json!({"type": "object", "properties": {"tool_calls": many}, "required": ["tool_calls"], "additionalProperties": false});
             let schema = if forced {
@@ -321,6 +327,17 @@ pub fn render_calls(f: Format, calls: &[Value]) -> String {
             .collect::<Vec<_>>()
             .join("; "),
         Format::Generic => json!({ "tool_calls": parsed }).to_string(),
+        Format::Harmony => parsed
+            .iter()
+            .map(|c| {
+                format!(
+                    "<|start|>assistant to=functions.{}<|channel|>commentary json<|message|>{}<|call|>",
+                    c["name"].as_str().unwrap_or(""),
+                    c["arguments"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(""),
     }
 }
 

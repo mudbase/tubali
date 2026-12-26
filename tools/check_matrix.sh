@@ -13,7 +13,7 @@ for m in "$DIR"/t-*.gguf; do
   name=$(basename "$m" .gguf)
   case "$name" in *llama*|*mixtral*) IDS="1,15043,3186,29991,450,4996,17354,1701,29916,432,17204,975,278,17366,11203";;
                   *) IDS="9707,1879,0,11,1234,567,890,12,3456,7890,111,222,333,4444,555";; esac
-  nv=$($T info "$m" 2>/dev/null | python3 -c "import sys,json; t=sys.stdin.read(); print(json.loads(t[:t.index('}')+1])['n_vocab'])")
+  read -r nv ne < <($T info "$m" 2>/dev/null | python3 -c "import sys,json; c=json.JSONDecoder().raw_decode(sys.stdin.read())[0]; print(c['n_vocab'], c['n_expert'])")
   case "$name" in *f32) tol=1e-3;; *Q8_0) tol=3e-2;; *) tol=6e-2;; esac
   rm -f /tmp/ref_last.bin /tmp/ref_all.bin
   if ! $LL "$m" /tmp/ref_last.bin 2 "$IDS" >/tmp/ll_err.txt 2>&1 || ! $LL "$m" /tmp/ref_all.bin 2 "$IDS" all >/dev/null 2>&1; then
@@ -28,7 +28,7 @@ for m in "$DIR"/t-*.gguf; do
 import sys
 a=open('/tmp/t_last.bin','rb').read(); b=open('/tmp/t_all.bin','rb').read()
 sys.exit(0 if a == b[len(b)-len(a):] else 1)"; then line="$line | batch-invariant"; else line="$line | BATCH-DEPENDENT"; fail=1; fi
-  if [[ "$name" != *llama-* && "$name" != *qwen2-* && "$name" != *qwen3-* ]]; then
+  if [[ "$ne" != "0" ]]; then
     # streaming with only 6 expert slots must give bit-identical logits to RAM mode
     $T logits "$m" --tokens "$IDS" --out /tmp/t_stream.bin -t 2 --all --mode stream --cache-slots 6 --ctx 64 2>/tmp/stream_err.txt
     if cmp -s /tmp/t_stream.bin /tmp/t_all.bin; then line="$line | stream: identical"; else line="$line | stream: DIFFERENT $(tail -1 /tmp/stream_err.txt)"; fail=1; fi

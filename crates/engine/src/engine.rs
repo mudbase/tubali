@@ -1,13 +1,14 @@
 //! Loading, memory planning and the forward pass.
 
 use crate::attn::{self, AttnShape, QVec};
-use crate::config::{Config, Gating, QkNorm, RopeStyle};
+use crate::config::{Config, Gating, Glu, QkNorm};
 use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
 use crate::governor::{Governor, GovernorOptions};
 use crate::kv::{KvCache, KvType};
 use crate::predict::{Predictor, PredictorSummary};
+use crate::rope::{self, RopeTable};
 use crate::sampler::Sampler;
-use crate::weights::{self, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
+use crate::weights::{self, ExpertBias, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
 use crate::{fmt_bytes, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,8 +291,8 @@ impl Scratch {
             eg: vec![0.0; t * k * cfg.n_ff_exp],
             eu: vec![0.0; t * k * cfg.n_ff_exp],
             ey: vec![0.0; t * k * d],
-            cos: vec![0.0; t * cfg.rope_dim / 2],
-            sin: vec![0.0; t * cfg.rope_dim / 2],
+            cos: vec![0.0; 2 * t * cfg.rope_dim / 2],
+            sin: vec![0.0; 2 * t * cfg.rope_dim / 2],
             a: Act::new(),
             b: Act::new(),
             c: Act::new(),
@@ -311,7 +312,7 @@ impl Scratch {
                 + cfg.n_expert
                 + 2 * k * cfg.n_ff_exp
                 + k * d
-                + cfg.rope_dim);
+                + 2 * cfg.rope_dim);
         // activations quantized (at most f32-sized) for a few of those buffers
         (floats * 4 + t * (2 * d + k * cfg.n_ff_exp.max(ff)) * 4) as u64
     }
@@ -375,7 +376,10 @@ pub struct Engine {
     prof: Option<Box<Prof>>,
     /// How many times each (layer, expert) was chosen.
     routes: Vec<u64>,
-    inv_freq: Vec<f32>,
+    /// Rope tables (full-attention layers first, then sliding-window layers if they differ).
+    ropes: Vec<RopeTable>,
+    /// Which table each layer uses.
+    layer_rope: Vec<usize>,
     kv_used: Arc<AtomicU64>,
     kv_limit: u64,
     /// Experts predicted for each layer during the current forward call.
@@ -601,18 +605,20 @@ impl Engine {
         if opts.batch_sched {
             let _ = tubali_core::sys::set_thread_sched_batch();
         }
-        let half = cfg.rope_dim / 2;
-        let mut inv_freq: Vec<f32> = (0..half)
-            .map(|i| cfg.rope_freq_scale * cfg.rope_base.powf(-2.0 * i as f32 / cfg.rope_dim as f32))
-            .collect();
-        if let Some(ff) = &w.rope_freqs {
-            for (i, f) in inv_freq.iter_mut().enumerate() {
-                if let Some(&div) = ff.get(i) {
-                    if div != 0.0 {
-                        *f /= div;
-                    }
-                }
+        // Frequency divisors: Llama 3.1's, or Phi-3's long or short LongRoPE factors (long
+        // when a sequence may run past the original context, as llama.cpp decides).
+        let factors = w.rope_freqs.clone().or_else(|| {
+            if opts.kv_tokens > cfg.rope.n_ctx_orig {
+                w.rope_long.clone()
+            } else {
+                w.rope_short.clone()
             }
+        });
+        let mut ropes = vec![RopeTable::new(&cfg.rope, cfg.rope_dim, factors.clone())];
+        let layer_rope: Vec<usize> =
+            (0..cfg.n_layer).map(|l| if cfg.window(l) > 0 && cfg.rope_swa != cfg.rope { 1 } else { 0 }).collect();
+        if layer_rope.contains(&1) {
+            ropes.push(RopeTable::new(&cfg.rope_swa, cfg.rope_dim, factors));
         }
         let s = Scratch::new(&cfg, max_batch);
         let n_layer = cfg.n_layer;
@@ -633,7 +639,8 @@ impl Engine {
             s,
             prof: std::env::var_os("TUBALI_PROFILE").map(|_| Box::new(Prof { t: Instant::now(), acc: [0.0; 14] })),
             routes: vec![0; if cfg.is_moe() { cfg.n_layer * cfg.n_expert } else { 0 }],
-            inv_freq,
+            ropes,
+            layer_rope,
             kv_used: Arc::new(AtomicU64::new(0)),
             kv_limit: kv_bytes,
             predicted: vec![Vec::new(); n_layer],
@@ -787,7 +794,9 @@ impl Engine {
     }
 
     fn forward_inner(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
-        let Engine { cfg, w, cache, pool, s, inv_freq, predicted, stats, opts, prof, routes, predictor, .. } = self;
+        let Engine {
+            cfg, w, cache, pool, s, ropes, layer_rope, predicted, stats, opts, prof, routes, predictor, ..
+        } = self;
         if let Some(p) = prof.as_mut() {
             p.t = Instant::now();
         }
@@ -829,13 +838,13 @@ impl Engine {
                 s.x[r * d..(r + 1) * d].iter_mut().for_each(|v| *v *= cfg.embed_scale);
             }
         }
-        // Rotary tables for each row's position
+        // Rotary tables for each row's position (one set per rope table)
         let half = cfg.rope_dim / 2;
-        for (r, row) in rows.iter().enumerate() {
-            for i in 0..half {
-                let th = row.pos as f32 * inv_freq[i];
-                s.cos[r * half + i] = th.cos();
-                s.sin[r * half + i] = th.sin();
+        for (ti, table) in ropes.iter().enumerate() {
+            let base = ti * t * half;
+            for (r, row) in rows.iter().enumerate() {
+                let o = base + r * half;
+                table.fill(row.pos, &mut s.cos[o..o + half], &mut s.sin[o..o + half]);
             }
         }
         for p in predicted.iter_mut() {
@@ -912,13 +921,15 @@ impl Engine {
                     }
                 }
             }
+            let rbase = layer_rope[l] * t * half;
             for r in 0..t {
-                let (c, sn) = (&s.cos[r * half..(r + 1) * half], &s.sin[r * half..(r + 1) * half]);
+                let o = rbase + r * half;
+                let (c, sn) = (&s.cos[o..o + half], &s.sin[o..o + half]);
                 for h in 0..nh {
-                    rope(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
+                    rope::apply(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
                 }
                 for h in 0..nkv {
-                    rope(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
+                    rope::apply(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
                 }
             }
             for (r, row) in rows.iter().enumerate() {
@@ -929,16 +940,22 @@ impl Engine {
                 let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
                 let q = &s.q;
                 let att = SyncPtr::new(s.att.as_mut_ptr());
-                let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: 0 };
+                let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: cfg.window(l) };
                 let atasks = &atasks;
+                let sinks = lw.sinks.as_deref();
                 pool.run(atasks.len(), &|ti| {
                     let (it, kvh, qv) = &atasks[ti];
-                    attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, None);
+                    attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, sinks);
                 });
             }
             lap!(3);
             project(pool, &lw.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
             add_bias(&mut s.proj, &lw.bo, t, d);
+            if let Some(pn) = &lw.attn_post_norm {
+                for r in 0..t {
+                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, eps);
+                }
+            }
             for i in 0..t * d {
                 s.x[i] += s.proj[i] * rscale;
             }
@@ -950,14 +967,15 @@ impl Engine {
                 Ffn::Dense { gate, up, down } => {
                     let ff = gate.rows();
                     project_many(pool, &s.xn, t, d, &mut s.a, &mut [(gate, &mut s.g[..], ff), (up, &mut s.u[..], ff)])?;
-                    crate::attn::silu_mul_inplace(&mut s.g[..t * ff], &s.u[..t * ff]);
+                    crate::attn::glu_mul_inplace(cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                     project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
                     lap!(13);
                 }
-                Ffn::Moe { router, shared, layout, resident } => {
+                Ffn::Moe { router, router_b, shared, layout, resident, bias } => {
                     let ne = cfg.n_expert;
                     let k = cfg.n_expert_used;
                     project(pool, router, &s.xn, t, d, &mut s.a, &mut s.router, ne)?;
+                    add_bias(&mut s.router, router_b, t, ne);
                     // routing
                     let mut sel = vec![(0usize, 0f32); t * k];
                     for r in 0..t {
@@ -970,9 +988,16 @@ impl Engine {
                                 e.iter().map(|v| v / sum).collect()
                             }
                             Gating::Sigmoid => lg.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
+                            Gating::SoftmaxWeight => lg.to_vec(),
                         };
                         let top = top_k(&probs, k);
                         let mut ws: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
+                        if cfg.gating == Gating::SoftmaxWeight {
+                            let mx = ws.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            ws.iter_mut().for_each(|v| *v = (*v - mx).exp());
+                            let sum: f32 = ws.iter().sum();
+                            ws.iter_mut().for_each(|v| *v /= sum);
+                        }
                         if cfg.norm_topk {
                             let sum: f32 = ws.iter().sum::<f32>().max(6.103_515_6e-5);
                             ws.iter_mut().for_each(|v| *v /= sum);
@@ -1029,7 +1054,7 @@ impl Engine {
                             if tl >= cfg.n_layer {
                                 break;
                             }
-                            let Ffn::Moe { router: nr, .. } = &w.layers[tl].ffn else { continue };
+                            let Ffn::Moe { router: nr, router_b: nrb, .. } = &w.layers[tl].ffn else { continue };
                             let nw = &w.layers[tl].ffn_norm;
                             let mut xp = vec![0f32; t * d];
                             for r in 0..t {
@@ -1040,6 +1065,7 @@ impl Engine {
                             }
                             let mut lg = vec![0f32; t * ne];
                             project(pool, nr, &xp, t, d, &mut s.c, &mut lg, ne)?;
+                            add_bias(&mut lg, nrb, t, ne);
                             // Chance that no token in the batch wants each expert, for experts not
                             // in memory (the only ones a read ahead is for).
                             let cached = cache.as_ref().map(|c| c.cached_mask(tl)).unwrap_or_default();
@@ -1086,6 +1112,8 @@ impl Engine {
                     let ctx = MoeCtx {
                         pool,
                         threads,
+                        glu: cfg.glu_exp,
+                        bias: bias.as_ref(),
                         act_g: &s.a,
                         act_u: if ku != kg { &s.b } else { &s.a },
                         act_h: &s.h,
@@ -1200,7 +1228,7 @@ impl Engine {
                             &mut s.a,
                             &mut [(&sh.gate, &mut s.g[..], ff), (&sh.up, &mut s.u[..], ff)],
                         )?;
-                        crate::attn::silu_mul_inplace(&mut s.g[..t * ff], &s.u[..t * ff]);
+                        crate::attn::glu_mul_inplace(cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                         let mut so = vec![0f32; t * d];
                         project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
                         for r in 0..t {
@@ -1216,6 +1244,11 @@ impl Engine {
                             }
                         }
                     }
+                }
+            }
+            if let Some(pn) = &lw.ffn_post_norm {
+                for r in 0..t {
+                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, eps);
                 }
             }
             for i in 0..t * d {
@@ -1259,6 +1292,10 @@ impl Engine {
             project(pool, &w.output, &xl, want.len(), d, &mut s.a, &mut logits, nvocab)?;
             if cfg.logit_scale != 0.0 {
                 logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
+            }
+            if cfg.final_softcap != 0.0 {
+                let cap = cfg.final_softcap;
+                logits.iter_mut().for_each(|v| *v = (*v * (1.0 / cap)).tanh() * cap);
             }
         }
         lap!(12);
@@ -1446,6 +1483,8 @@ fn resident_view<'a>(tg: &'a Tensor, tu: &'a Tensor, tdn: &'a Tensor, e: usize) 
 struct MoeCtx<'a> {
     pool: &'a ThreadPool,
     threads: usize,
+    glu: Glu,
+    bias: Option<&'a ExpertBias>,
     act_g: &'a Act,
     act_u: &'a Act,
     act_h: &'a Act,
@@ -1486,21 +1525,27 @@ impl MoeCtx<'_> {
         });
         let t1 = Instant::now();
         // activation, quantized for the down projection
-        let assigned: Vec<usize> =
-            experts.iter().flat_map(|(e, _)| self.start[*e]..self.start[*e] + self.count[*e]).collect();
+        let assigned: Vec<(usize, usize)> = experts
+            .iter()
+            .flat_map(|(e, _)| (self.start[*e]..self.start[*e] + self.count[*e]).map(move |slot| (slot, *e)))
+            .collect();
         let hb = act_row_bytes(self.kd, ff);
         let kd = self.kd;
         self.pool.run_ranges(assigned.len(), self.threads.min(assigned.len()), &|a, b| {
             let mut h = vec![0f32; ff];
-            for &slot in &assigned[a..b] {
+            for &(slot, e) in &assigned[a..b] {
                 // SAFETY: each assignment slot is handled by one task; rows hold ff values.
                 let (g, u) = unsafe {
                     (
-                        std::slice::from_raw_parts(self.eg.add(slot * ff), ff),
-                        std::slice::from_raw_parts(self.eu.add(slot * ff), ff),
+                        std::slice::from_raw_parts_mut(self.eg.add(slot * ff), ff),
+                        std::slice::from_raw_parts_mut(self.eu.add(slot * ff), ff),
                     )
                 };
-                crate::attn::silu_mul(g, u, &mut h);
+                if let Some(bias) = self.bias {
+                    g.iter_mut().zip(&bias.gate[e * ff..(e + 1) * ff]).for_each(|(x, b)| *x += b);
+                    u.iter_mut().zip(&bias.up[e * ff..(e + 1) * ff]).for_each(|(x, b)| *x += b);
+                }
+                crate::attn::glu_mul(self.glu, g, u, &mut h);
                 // SAFETY: the row belongs to this task.
                 let o = unsafe { std::slice::from_raw_parts_mut(self.act_h.row_mut_ptr(slot).0, hb) };
                 quant::quantize_into(kd, &h, o);
@@ -1518,6 +1563,13 @@ impl MoeCtx<'_> {
             let (r0, r1) = (c * chunk, ((c + 1) * chunk).min(d));
             gemm_rows(&v.down, self.act_h, a0, a1, self.ey, d, r0, r1, down_dot);
         });
+        if let Some(bias) = self.bias {
+            for &(slot, e) in &assigned {
+                // SAFETY: the down products above are done; each slot holds d values.
+                let y = unsafe { std::slice::from_raw_parts_mut(self.ey.add(slot * d), d) };
+                y.iter_mut().zip(&bias.down[e * d..(e + 1) * d]).for_each(|(x, b)| *x += b);
+            }
+        }
         let t3 = Instant::now();
         Ok([(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64()])
     }
@@ -1593,26 +1645,6 @@ fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>, t: usize, n: usize) {
         for r in 0..t {
             for i in 0..n {
                 x[r * n + i] += b[i];
-            }
-        }
-    }
-}
-
-fn rope(x: &mut [f32], cos: &[f32], sin: &[f32], style: RopeStyle) {
-    let half = cos.len();
-    match style {
-        RopeStyle::Interleaved => {
-            for i in 0..half {
-                let (a, b) = (x[2 * i], x[2 * i + 1]);
-                x[2 * i] = a * cos[i] - b * sin[i];
-                x[2 * i + 1] = a * sin[i] + b * cos[i];
-            }
-        }
-        RopeStyle::Halves => {
-            for i in 0..half {
-                let (a, b) = (x[i], x[i + half]);
-                x[i] = a * cos[i] - b * sin[i];
-                x[i + half] = a * sin[i] + b * cos[i];
             }
         }
     }

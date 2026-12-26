@@ -270,3 +270,86 @@ pub unsafe fn quantize_q8_0_act(x: &[f32], out: &mut [u8]) {
         _mm256_storeu_si256(o.add(8) as *mut __m256i, bytes);
     }
 }
+
+// ---------------------------------------------------------------- 4-bit table formats
+
+/// The 32 signed values of a nibble block (Q4_0 layout) looked up in `table`.
+#[inline(always)]
+pub(super) unsafe fn table_nibbles(qs: *const u8, table: __m128i) -> __m256i {
+    let m4 = _mm_set1_epi8(0x0f);
+    let tmp = _mm_loadu_si128(qs as *const __m128i);
+    let lo = _mm_shuffle_epi8(table, _mm_and_si128(tmp, m4));
+    let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(tmp, 4), m4));
+    _mm256_set_m128i(hi, lo)
+}
+
+/// IQ4_NL (`MX = false`) or MXFP4 (`MX = true`) against Q8 activations, with the lane
+/// structure of [`dot_q4_0`] (even blocks in one accumulator, odd in another), which the
+/// batch kernels in `tiled.rs` reproduce exactly.
+#[inline(always)]
+unsafe fn dot_table32<const MX: bool>(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let nb = n / 32;
+    let (table, bs, qo) = if MX {
+        (_mm_loadu_si128(super::scalar::KVALUES_MXFP4.as_ptr() as *const __m128i), 17, 1)
+    } else {
+        (_mm_loadu_si128(super::scalar::KVALUES_IQ4NL.as_ptr() as *const __m128i), 18, 2)
+    };
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    for i in 0..nb {
+        let x = w.add(i * bs);
+        let y = a.add(i * 40);
+        let dw = if MX { super::scalar::e8m0_half(*x) } else { f16_to_f32(rd16(x)) };
+        let d = _mm256_set1_ps(dw * rdf32(y));
+        let qx = table_nibbles(x.add(qo), table);
+        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
+        if i & 1 == 0 {
+            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
+        } else {
+            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
+        }
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_iq4_nl(n: usize, w: *const u8, a: *const u8) -> f32 {
+    dot_table32::<false>(n, w, a)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_mxfp4(n: usize, w: *const u8, a: *const u8) -> f32 {
+    dot_table32::<true>(n, w, a)
+}
+
+#[inline(always)]
+unsafe fn hsum_epi32(v: __m256i) -> i32 {
+    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+    _mm_cvtsi128_si32(s)
+}
+
+/// IQ4_XS against Q8_K activations: each block's exact integer sum, then the same float
+/// step as the scalar kernel.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_iq4_xs(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let table = _mm_loadu_si128(super::scalar::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let mut acc = 0f32;
+    for i in 0..n / 256 {
+        let x = w.add(i * 136);
+        let y = a.add(i * 292);
+        let yq = y.add(4);
+        let mut sumi = _mm256_setzero_si256();
+        for ib in 0..8 {
+            let qx = table_nibbles(x.add(8 + ib * 16), table);
+            let qy = _mm256_loadu_si256(yq.add(ib * 32) as *const __m256i);
+            let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(qx, qx), _mm256_sign_epi8(qy, qx));
+            let ls = super::scalar::iq4_xs_scale(x, ib) as i16;
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p16, _mm256_set1_epi16(ls)));
+        }
+        let s = hsum_epi32(sumi);
+        acc = (s as f32 * f16_to_f32(rd16(x))).mul_add(rdf32(y), acc);
+    }
+    acc
+}

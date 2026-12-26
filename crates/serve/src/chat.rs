@@ -17,6 +17,9 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// An assistant turn's reasoning (`thinking` in gpt-oss's template).
+    #[serde(default, alias = "thinking", skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// OpenAI allows a string or a list of typed parts.
@@ -169,17 +172,19 @@ impl ChatTemplate {
     /// Render the prompt. Templates that refuse a system message (Gemma 2, for one) get it
     /// folded into the next user message instead, as llama.cpp does.
     pub fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String, String> {
-        self.render_with(messages, None, add_generation_prompt)
+        self.render_with(messages, None, add_generation_prompt, &serde_json::Map::new())
     }
 
     /// Render with tool definitions (OpenAI `tools` entries) for templates that take them.
+    /// `extra` holds more template variables (`enable_thinking`, `reasoning_effort`, ...).
     pub fn render_with(
         &self,
         messages: &[Message],
         tools: Option<&[serde_json::Value]>,
         add_generation_prompt: bool,
+        extra: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String> {
-        match self.render_raw(messages, tools, add_generation_prompt) {
+        match self.render_raw(messages, tools, add_generation_prompt, extra) {
             Ok(s) => Ok(s),
             Err(e) if messages.iter().any(|m| m.role == "system") => {
                 let mut out: Vec<Message> = Vec::new();
@@ -212,7 +217,7 @@ impl ChatTemplate {
                 if !pending.is_empty() {
                     out.push(Message { role: "user".into(), content: Content::Text(pending), ..Default::default() });
                 }
-                self.render_raw(&out, tools, add_generation_prompt).map_err(|_| e)
+                self.render_raw(&out, tools, add_generation_prompt, extra).map_err(|_| e)
             }
             Err(e) => Err(e),
         }
@@ -223,18 +228,25 @@ impl ChatTemplate {
         messages: &[Message],
         tools: Option<&[serde_json::Value]>,
         add_generation_prompt: bool,
+        extra: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String> {
         let msgs: Vec<Value> = messages.iter().map(message_value).collect();
         let t = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let tools = tools.map(|t| Value::from(minijinja::value::Serde(t)));
-        t.render(minijinja::context! {
+        let base = minijinja::context! {
             messages => msgs,
             tools => tools,
             add_generation_prompt => add_generation_prompt,
             bos_token => self.bos.as_str(),
             eos_token => self.eos.as_str(),
-        })
-        .map_err(|e| format!("chat template failed: {e}"))
+        };
+        let ctx = if extra.is_empty() {
+            base
+        } else {
+            // the request's variables first, so they cannot replace the messages
+            minijinja::context! { ..base, ..Value::from(minijinja::value::Serde(extra)) }
+        };
+        t.render(ctx).map_err(|e| format!("chat template failed: {e}"))
     }
 }
 
@@ -271,6 +283,11 @@ fn message_value(m: &Message) -> Value {
     }
     if let Some(n) = &m.name {
         o.insert("name".into(), n.clone().into());
+    }
+    if let Some(r) = m.reasoning_content.as_ref().filter(|r| !r.is_empty()) {
+        // Qwen3's templates read reasoning_content, gpt-oss's read thinking
+        o.insert("reasoning_content".into(), r.clone().into());
+        o.insert("thinking".into(), r.clone().into());
     }
     Value::from(minijinja::value::Serde(serde_json::Value::Object(o)))
 }

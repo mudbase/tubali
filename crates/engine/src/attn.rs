@@ -15,6 +15,7 @@
 //! query gives bit-identical output alone (generation) or in a batch (a prompt, or a
 //! verification step), whatever else shares its tasks.
 
+use crate::config::Glu;
 use crate::kv::{KeyChunk, KvCache, ValueRows};
 use std::cell::RefCell;
 use tubali_core::pool::SyncPtr;
@@ -222,6 +223,58 @@ pub fn silu_mul_inplace(g: &mut [f32], u: &[f32]) {
     }
 }
 
+/// `h = act(g) * u` for any gated activation ([`Glu`]); SiLU is [`silu_mul`]. Each value is
+/// computed with the same operations on every CPU (vector or scalar).
+pub fn glu_mul(kind: Glu, g: &[f32], u: &[f32], h: &mut [f32]) {
+    let n = h.len().min(g.len()).min(u.len());
+    glu_ptr(kind, g.as_ptr(), u.as_ptr(), h.as_mut_ptr(), n);
+}
+
+/// [`glu_mul`] writing over the gate values.
+pub fn glu_mul_inplace(kind: Glu, g: &mut [f32], u: &[f32]) {
+    let n = g.len().min(u.len());
+    let p = g.as_mut_ptr();
+    glu_ptr(kind, p, u.as_ptr(), p, n);
+}
+
+fn glu_ptr(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) {
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: features checked; each vector is read before it is written.
+        if tubali_core::simd_x86_512() {
+            i = unsafe { x86::glu_512(kind, g, u, h, n) };
+        } else if tubali_core::simd_x86() {
+            i = unsafe { x86::glu_avx2(kind, g, u, h, n) };
+        }
+    }
+    for j in i..n {
+        // SAFETY: j < n, the length of all three.
+        unsafe { *h.add(j) = glu_s(kind, *g.add(j), *u.add(j)) };
+    }
+}
+
+/// GELU (tanh form) is `x * sigmoid(2 sqrt(2/pi) (x + 0.044715 x^3))`.
+pub(crate) const GELU_K1: f32 = 1.595_769_2;
+pub(crate) const GELU_K2: f32 = 0.071_354_82;
+
+/// One value of a gated activation.
+#[inline(always)]
+pub fn glu_s(kind: Glu, g: f32, u: f32) -> f32 {
+    match kind {
+        Glu::Silu => silu_s(g) * u,
+        Glu::Gelu => {
+            let b = (g * g).mul_add(GELU_K2, GELU_K1);
+            g / (1.0 + exp_s(-(g * b))) * u
+        }
+        Glu::SwigluOai { alpha, limit } => {
+            let x = g.min(limit);
+            let y = u.max(-limit).min(limit) + 1.0;
+            x / (1.0 + exp_s(x * -alpha)) * y
+        }
+    }
+}
+
 /// SiLU of one value: `x / (1 + exp(-x))`.
 #[inline(always)]
 pub fn silu_s(x: f32) -> f32 {
@@ -384,7 +437,8 @@ impl Ops for Scalar {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Ops, C1, C2, EXP_MAX, EXP_MIN, KB, LOG2E, P};
+    use super::{Ops, C1, C2, EXP_MAX, EXP_MIN, GELU_K1, GELU_K2, KB, LOG2E, P};
+    use crate::config::Glu;
     use std::arch::x86_64::*;
 
     pub struct Avx512;
@@ -447,6 +501,70 @@ mod x86 {
             let s = _mm512_div_ps(x, _mm512_add_ps(one, e));
             _mm512_storeu_ps(h.add(i), _mm512_mul_ps(s, _mm512_loadu_ps(u.add(i))));
             i += 16;
+        }
+        i
+    }
+
+    /// Any gated activation for the first multiple of 16 values; returns how many were done.
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    pub unsafe fn glu_512(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) -> usize {
+        let (one, sign) = (_mm512_set1_ps(1.0), _mm512_set1_ps(-0.0));
+        let mut i = 0;
+        while i + 16 <= n {
+            let x = _mm512_loadu_ps(g.add(i));
+            let y = _mm512_loadu_ps(u.add(i));
+            let out = match kind {
+                Glu::Silu => {
+                    let e = exp512(_mm512_xor_ps(x, sign));
+                    _mm512_mul_ps(_mm512_div_ps(x, _mm512_add_ps(one, e)), y)
+                }
+                Glu::Gelu => {
+                    let b = _mm512_fmadd_ps(_mm512_mul_ps(x, x), _mm512_set1_ps(GELU_K2), _mm512_set1_ps(GELU_K1));
+                    let e = exp512(_mm512_xor_ps(_mm512_mul_ps(x, b), sign));
+                    _mm512_mul_ps(_mm512_div_ps(x, _mm512_add_ps(one, e)), y)
+                }
+                Glu::SwigluOai { alpha, limit } => {
+                    let lim = _mm512_set1_ps(limit);
+                    let xc = _mm512_min_ps(x, lim);
+                    let yc = _mm512_add_ps(_mm512_min_ps(_mm512_max_ps(y, _mm512_set1_ps(-limit)), lim), one);
+                    let e = exp512(_mm512_mul_ps(xc, _mm512_set1_ps(-alpha)));
+                    _mm512_mul_ps(_mm512_div_ps(xc, _mm512_add_ps(one, e)), yc)
+                }
+            };
+            _mm512_storeu_ps(h.add(i), out);
+            i += 16;
+        }
+        i
+    }
+
+    /// Any gated activation for the first multiple of 8 values; returns how many were done.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn glu_avx2(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) -> usize {
+        let (one, sign) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-0.0));
+        let mut i = 0;
+        while i + 8 <= n {
+            let x = _mm256_loadu_ps(g.add(i));
+            let y = _mm256_loadu_ps(u.add(i));
+            let out = match kind {
+                Glu::Silu => {
+                    let e = exp256(_mm256_xor_ps(x, sign));
+                    _mm256_mul_ps(_mm256_div_ps(x, _mm256_add_ps(one, e)), y)
+                }
+                Glu::Gelu => {
+                    let b = _mm256_fmadd_ps(_mm256_mul_ps(x, x), _mm256_set1_ps(GELU_K2), _mm256_set1_ps(GELU_K1));
+                    let e = exp256(_mm256_xor_ps(_mm256_mul_ps(x, b), sign));
+                    _mm256_mul_ps(_mm256_div_ps(x, _mm256_add_ps(one, e)), y)
+                }
+                Glu::SwigluOai { alpha, limit } => {
+                    let lim = _mm256_set1_ps(limit);
+                    let xc = _mm256_min_ps(x, lim);
+                    let yc = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(y, _mm256_set1_ps(-limit)), lim), one);
+                    let e = exp256(_mm256_mul_ps(xc, _mm256_set1_ps(-alpha)));
+                    _mm256_mul_ps(_mm256_div_ps(xc, _mm256_add_ps(one, e)), yc)
+                }
+            };
+            _mm256_storeu_ps(h.add(i), out);
+            i += 8;
         }
         i
     }
@@ -774,6 +892,36 @@ mod tests {
             let r = g[i] as f64 / (1.0 + (-(g[i] as f64)).exp()) * u[i] as f64;
             if r.is_finite() {
                 assert!((h[i] as f64 - r).abs() <= 1e-6 * r.abs().max(1e-30), "{} -> {} vs {}", g[i], h[i], r);
+            }
+        }
+    }
+
+    #[test]
+    fn gated_activations_are_the_same_everywhere() {
+        use crate::config::Glu;
+        let g: Vec<f32> = (0..1003).map(|i| (i as f32 - 500.0) * 0.037).collect();
+        let u: Vec<f32> = (0..g.len()).map(|i| -9.0 + i as f32 * 0.018).collect();
+        for kind in [Glu::Silu, Glu::Gelu, Glu::SwigluOai { alpha: 1.702, limit: 7.0 }] {
+            let mut h = vec![0f32; g.len()];
+            glu_mul(kind, &g, &u, &mut h);
+            let mut h2 = g.clone();
+            glu_mul_inplace(kind, &mut h2, &u);
+            for i in 0..g.len() {
+                let e = glu_s(kind, g[i], u[i]);
+                assert_eq!(h[i].to_bits(), e.to_bits(), "{kind:?} {} -> {} vs {}", g[i], h[i], e);
+                assert_eq!(h2[i].to_bits(), e.to_bits());
+                let (x, y) = (g[i] as f64, u[i] as f64);
+                let r = match kind {
+                    Glu::Silu => x / (1.0 + (-x).exp()) * y,
+                    Glu::Gelu => {
+                        0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh()) * y
+                    }
+                    Glu::SwigluOai { .. } => {
+                        let xc = x.min(7.0);
+                        xc / (1.0 + (-1.702 * xc).exp()) * (y.clamp(-7.0, 7.0) + 1.0)
+                    }
+                };
+                assert!((h[i] as f64 - r).abs() <= 2e-6 * r.abs().max(1e-6), "{kind:?} {} -> {} vs {}", g[i], h[i], r);
             }
         }
     }

@@ -64,6 +64,22 @@ impl Tensor {
     pub fn mat(&self) -> QMat<'_> {
         QMat { ty: self.ty, rows: self.rows(), cols: self.cols(), data: self.data() }
     }
+    /// Rows `start..start + n` of a matrix, sharing its memory (fused QKV or gate/up tensors).
+    pub fn rows_view(&self, start: usize, n: usize, name: &str) -> Result<Tensor> {
+        let rb = self.ty.row_bytes(self.cols()).ok_or_else(|| Error::Format(format!("bad rows in {}", self.name)))?;
+        if self.shape.len() != 2 || start + n > self.rows() {
+            return Err(Error::Format(format!("{} has {} rows, not {}", self.name, self.rows(), start + n)));
+        }
+        Ok(Tensor {
+            name: name.to_string(),
+            ty: self.ty,
+            shape: vec![self.cols(), n],
+            buf: self.buf.clone(),
+            off: self.off + start * rb,
+            len: n * rb,
+        })
+    }
+
     /// The f32 values of a small tensor (norm weights, biases).
     pub fn to_f32(&self) -> Result<Vec<f32>> {
         let n: usize = self.shape.iter().product();
@@ -117,6 +133,13 @@ pub struct SharedExpert {
     pub gate_inp: Option<Vec<f32>>,
 }
 
+/// Per-expert biases (gpt-oss): `[n_expert][n_ff]` for gate and up, `[n_expert][n_embd]` for down.
+pub struct ExpertBias {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
 pub enum Ffn {
     Dense {
         gate: Tensor,
@@ -125,10 +148,13 @@ pub enum Ffn {
     },
     Moe {
         router: Tensor,
+        /// Added to the router's scores (gpt-oss).
+        router_b: Option<Vec<f32>>,
         shared: Option<SharedExpert>,
         layout: ExpertLayout,
         /// Present when the experts are held in memory: gate, up, down tensors for all experts.
         resident: Option<[Tensor; 3]>,
+        bias: Option<ExpertBias>,
     },
 }
 
@@ -144,7 +170,13 @@ pub struct Layer {
     pub bo: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// Norm of the attention output before the residual add (Gemma 3).
+    pub attn_post_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
+    /// Norm of the feed-forward output before the residual add (Gemma 3).
+    pub ffn_post_norm: Option<Vec<f32>>,
+    /// A learned logit per query head that joins each softmax (gpt-oss).
+    pub sinks: Option<Vec<f32>>,
     pub ffn: Ffn,
 }
 
@@ -155,7 +187,10 @@ pub struct Weights {
     /// A classifier head (rerankers): scores from the pooled state.
     pub cls_out: Option<Tensor>,
     pub cls_out_b: Option<Vec<f32>>,
+    /// Per-frequency divisors (Llama 3.1 rope_freqs, Phi-3 LongRoPE long/short factors).
     pub rope_freqs: Option<Vec<f32>>,
+    pub rope_long: Option<Vec<f32>>,
+    pub rope_short: Option<Vec<f32>>,
     pub layers: Vec<Layer>,
     /// Bytes of weights held in memory (trunk, plus experts when resident).
     pub resident_bytes: u64,
@@ -173,8 +208,10 @@ pub enum LoadMode {
     Stream,
 }
 
+/// Routed-expert weight matrices (streamed in [`LoadMode::Stream`]); their biases are small
+/// and stay with the trunk.
 pub fn is_expert_tensor(name: &str) -> bool {
-    name.contains("_exps.")
+    name.contains("_exps.") && name.ends_with(".weight")
 }
 
 /// Total bytes of the tensors that stay in memory in [`LoadMode::Stream`].
@@ -319,15 +356,28 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
     let cls_out = l.opt("cls.output.weight")?;
     let cls_out_b = l.vec("cls.output.bias")?;
     let rope_freqs = l.vec("rope_freqs.weight")?;
+    let rope_long = l.vec("rope_factors_long.weight")?;
+    let rope_short = l.vec("rope_factors_short.weight")?;
+    let gpt_oss = cfg.arch == "gpt-oss";
+    let (nq, nk, nv) = (cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_head_kv * cfg.head_dim_v);
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
         let n = |s: &str| format!("blk.{i}.{s}");
         let attn_norm =
             l.vec(&n("attn_norm.weight"))?.ok_or_else(|| Error::Format(format!("missing blk.{i}.attn_norm")))?;
-        let ffn_norm = l
-            .vec(&n("ffn_norm.weight"))?
-            .or(l.vec(&n("post_attention_norm.weight"))?)
-            .ok_or_else(|| Error::Format(format!("missing blk.{i}.ffn_norm")))?;
+        // gpt-oss names its pre-feed-forward norm "post_attention_norm" (attn_post_norm in ggml)
+        let (ffn_norm, attn_post_norm) = if gpt_oss {
+            (l.vec(&n("post_attention_norm.weight"))?, None)
+        } else {
+            (
+                l.vec(&n("ffn_norm.weight"))?.or(match cfg.arch.as_str() {
+                    "gemma3" => None,
+                    _ => l.vec(&n("post_attention_norm.weight"))?,
+                }),
+                if cfg.arch == "gemma3" { l.vec(&n("post_attention_norm.weight"))? } else { None },
+            )
+        };
+        let ffn_norm = ffn_norm.ok_or_else(|| Error::Format(format!("missing blk.{i}.ffn_norm")))?;
         let ffn = if l.info(&n("ffn_gate_inp.weight")).is_some() {
             let router = l.get(&n("ffn_gate_inp.weight"))?;
             let ff = cfg.n_ff_exp.max(1);
@@ -354,27 +404,99 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
                     l.get(&n("ffn_down_exps.weight"))?,
                 ])
             };
-            Ffn::Moe { router, shared, layout, resident }
+            let bias = match (
+                l.vec(&n("ffn_gate_exps.bias"))?,
+                l.vec(&n("ffn_up_exps.bias"))?,
+                l.vec(&n("ffn_down_exps.bias"))?,
+            ) {
+                (None, None, None) => None,
+                (g, u, dn) => {
+                    let ne = cfg.n_expert;
+                    let fill = |v: Option<Vec<f32>>, len: usize| -> Result<Vec<f32>> {
+                        let v = v.unwrap_or_else(|| vec![0.0; len]);
+                        if v.len() != len {
+                            return Err(Error::Format(format!(
+                                "blk.{i} expert bias has {} values, not {len}",
+                                v.len()
+                            )));
+                        }
+                        Ok(v)
+                    };
+                    Some(ExpertBias {
+                        gate: fill(g, ne * ff)?,
+                        up: fill(u, ne * ff)?,
+                        down: fill(dn, ne * cfg.n_embd)?,
+                    })
+                }
+            };
+            Ffn::Moe { router, router_b: l.vec(&n("ffn_gate_inp.bias"))?, shared, layout, resident, bias }
         } else {
-            Ffn::Dense {
-                gate: l.get(&n("ffn_gate.weight"))?,
-                up: l.get(&n("ffn_up.weight"))?,
-                down: l.get(&n("ffn_down.weight"))?,
+            match l.opt(&n("ffn_gate.weight"))? {
+                Some(gate) => Ffn::Dense { gate, up: l.get(&n("ffn_up.weight"))?, down: l.get(&n("ffn_down.weight"))? },
+                None => {
+                    // Phi-3: gate and up stacked in one matrix, gate first
+                    let up2 = l.get(&n("ffn_up.weight"))?;
+                    let ff = up2.rows() / 2;
+                    Ffn::Dense {
+                        gate: up2.rows_view(0, ff, &n("ffn_gate.weight"))?,
+                        up: up2.rows_view(ff, ff, &n("ffn_up.weight"))?,
+                        down: l.get(&n("ffn_down.weight"))?,
+                    }
+                }
             }
         };
+        // Q, K and V: separate, or stacked in one matrix (Phi-3)
+        let (wq, wk, wv, bq, bk, bv) = match l.opt(&n("attn_qkv.weight"))? {
+            Some(qkv) => {
+                if qkv.rows() != nq + nk + nv {
+                    return Err(Error::Format(format!(
+                        "blk.{i}.attn_qkv has {} rows, not {}",
+                        qkv.rows(),
+                        nq + nk + nv
+                    )));
+                }
+                let (bq, bk, bv) = match l.vec(&n("attn_qkv.bias"))? {
+                    Some(b) => (Some(b[..nq].to_vec()), Some(b[nq..nq + nk].to_vec()), Some(b[nq + nk..].to_vec())),
+                    None => (l.vec(&n("attn_q.bias"))?, l.vec(&n("attn_k.bias"))?, l.vec(&n("attn_v.bias"))?),
+                };
+                (
+                    qkv.rows_view(0, nq, &n("attn_q.weight"))?,
+                    qkv.rows_view(nq, nk, &n("attn_k.weight"))?,
+                    qkv.rows_view(nq + nk, nv, &n("attn_v.weight"))?,
+                    bq,
+                    bk,
+                    bv,
+                )
+            }
+            None => (
+                l.get(&n("attn_q.weight"))?,
+                l.get(&n("attn_k.weight"))?,
+                l.get(&n("attn_v.weight"))?,
+                l.vec(&n("attn_q.bias"))?,
+                l.vec(&n("attn_k.bias"))?,
+                l.vec(&n("attn_v.bias"))?,
+            ),
+        };
+        let sinks = l.vec(&n("attn_sinks.weight"))?;
+        if sinks.as_ref().is_some_and(|s| s.len() != cfg.n_head) {
+            return Err(Error::Format(format!("blk.{i}.attn_sinks does not have one value per head")));
+        }
         layers.push(Layer {
             attn_norm,
-            wq: l.get(&n("attn_q.weight"))?,
-            wk: l.get(&n("attn_k.weight"))?,
-            wv: l.get(&n("attn_v.weight"))?,
+            wq,
+            wk,
+            wv,
             wo: l.get(&n("attn_output.weight"))?,
-            bq: l.vec(&n("attn_q.bias"))?,
-            bk: l.vec(&n("attn_k.bias"))?,
-            bv: l.vec(&n("attn_v.bias"))?,
+            bq,
+            bk,
+            bv,
             bo: l.vec(&n("attn_output.bias"))?,
             q_norm: l.vec(&n("attn_q_norm.weight"))?,
             k_norm: l.vec(&n("attn_k_norm.weight"))?,
+            attn_post_norm,
             ffn_norm,
+            ffn_post_norm: l.vec(&n("post_ffw_norm.weight"))?,
+            sinks,
             ffn,
         });
     }
@@ -390,6 +512,8 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         cls_out,
         cls_out_b,
         rope_freqs,
+        rope_long,
+        rope_short,
         layers,
         resident_bytes,
         expert_bytes: expert_bytes(g),

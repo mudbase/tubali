@@ -100,12 +100,15 @@ const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]
 const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// tiktoken's o200k (gpt-4o, gpt-oss): words split on case, contractions attached.
+const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pre-tokenizer regexes for a `tokenizer.ggml.pre` value (applied one after the other).
 fn pre_regexes(pre: &str) -> Result<Vec<&'static str>, Error> {
     Ok(match pre {
         "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" | "chatglm-bpe" | "falcon3" => vec![LLAMA3],
         "qwen2" | "qwen35" | "stablelm2" | "hunyuan" | "megrez" | "deepseek-r1-qwen" => vec![QWEN2],
+        "gpt-4o" | "llama4" => vec![O200K],
         "gpt-2" | "gpt2" | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling" | "phi-2" => vec![GPT2],
         "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b" => {
             vec![r"\p{N}", GPT2]
@@ -233,10 +236,19 @@ impl Tokenizer {
             .map(|v| v.as_str().unwrap_or("").to_string())
             .collect();
         let n = tokens.len();
-        let types: Vec<TokenType> = match g.get_arr("tokenizer.ggml.token_type") {
+        let mut types: Vec<TokenType> = match g.get_arr("tokenizer.ggml.token_type") {
             Some(a) => a.iter().map(|v| TokenType::from_i64(v.as_i64().unwrap_or(1))).collect(),
             None => vec![TokenType::Normal; n],
         };
+        // gpt-oss (harmony): its structure tokens are part of the text the client parses, so
+        // they are always written out, as llama.cpp does
+        for (i, t) in tokens.iter().enumerate() {
+            if matches!(t.as_str(), "<|channel|>" | "<|message|>" | "<|start|>" | "<|constrain|>") {
+                if let Some(ty) = types.get_mut(i) {
+                    *ty = TokenType::UserDefined;
+                }
+            }
+        }
         let scores: Vec<f32> = match g.get_arr("tokenizer.ggml.scores") {
             Some(a) => a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect(),
             None => vec![0.0; n],
@@ -289,6 +301,13 @@ impl Tokenizer {
                 if !eog.contains(&t) {
                     eog.push(t);
                 }
+            }
+        }
+        // harmony: "<|end|>" closes one message (the reasoning, say) but not the turn, which
+        // ends with "<|return|>" or "<|call|>"
+        if to_id.contains_key("<|return|>") && to_id.contains_key("<|call|>") {
+            if let Some(&end) = to_id.get("<|end|>") {
+                eog.retain(|&t| t != end);
             }
         }
 
@@ -797,5 +816,52 @@ mod tests {
         assert_eq!(a[0], tok.token_id("<|im_start|>").unwrap());
         assert!(a.len() < b.len());
         assert!(tok.is_eog(tok.token_id("<|im_end|>").unwrap()));
+    }
+
+    #[test]
+    fn o200k_splits_like_tiktoken() {
+        // expected pieces from Python's `regex` module with tiktoken's o200k pattern
+        let re = vec![Regex::new(O200K).unwrap()];
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "Hello World's CamelCaseHTTPServer 1234567 /usr/bin/env\n\n  indented\tTAB I'M HERE",
+                &[
+                    "Hello",
+                    " World's",
+                    " Camel",
+                    "Case",
+                    "HTTPServer",
+                    " ",
+                    "123",
+                    "456",
+                    "7",
+                    " /",
+                    "usr",
+                    "/bin",
+                    "/env",
+                    "\n\n",
+                    " ",
+                    " indented",
+                    "\tTAB",
+                    " I'M",
+                    " HERE",
+                ],
+            ),
+            (
+                "naïve café — ÉCOLE 東京 x²+y² 3.14159 ",
+                &["naïve", " café", " —", " ÉCOLE", " 東京", " x", "²", "+y", "²", " ", "3", ".", "141", "59", " "],
+            ),
+            (
+                "<|start|>user<|message|>Hi!!  How're   you?\r\n",
+                &[
+                    "<|", "start", "|>", "user", "<|", "message", "|>", "Hi", "!!", " ", " How're", "  ", " you",
+                    "?\r\n",
+                ],
+            ),
+        ];
+        for (text, want) in cases {
+            let got: Vec<&str> = regex_split(text, &re).into_iter().map(|(a, b)| &text[a..b]).collect();
+            assert_eq!(&got, want, "{text:?}");
+        }
     }
 }
