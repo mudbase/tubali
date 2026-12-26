@@ -173,26 +173,55 @@ simd_fn! {
 
 /// The order the blocks are unpacked in: ranges of blocks, then row groups, then blocks.
 #[derive(Clone, Copy)]
+/// The order blocks are visited in: row groups in bands of `band`, and within a band each
+/// K-range of `kb` blocks for every row group of the band before the next K-range, so the
+/// prepared activations of a K-range and the band's running sums both stay in cache.
 struct Sched {
     kb: usize,
     nb: usize,
     rgs: usize,
+    band: usize,
     r0: usize,
     r1: usize,
 }
 
+/// Bytes of running sums a band may hold when the blocks come in several K-ranges.
+const BAND_BYTES: usize = 512 << 10;
+
 impl Sched {
+    fn new(ng: usize, nb: usize, r0: usize, r1: usize) -> Sched {
+        let kb = (PANEL / (ng * P_BLK)).clamp(1, nb);
+        let rgs = (r1 - r0).div_ceil(16);
+        let band = if kb >= nb { rgs } else { (BAND_BYTES / (ng * 1024)).clamp(1, rgs) };
+        Sched { kb, nb, rgs, band, r0, r1 }
+    }
     fn next(&self, (rg, i): (usize, usize)) -> Option<(usize, usize)> {
         let i0 = i / self.kb * self.kb;
         let i1 = (i0 + self.kb).min(self.nb);
+        let b0 = rg / self.band * self.band;
+        let b1 = (b0 + self.band).min(self.rgs);
         if i + 1 < i1 {
             Some((rg, i + 1))
-        } else if rg + 1 < self.rgs {
+        } else if rg + 1 < b1 {
             Some((rg + 1, i0))
         } else if i1 < self.nb {
-            Some((0, i1))
+            Some((b0, i1))
+        } else if b1 < self.rgs {
+            Some((b1, 0))
         } else {
             None
+        }
+    }
+    /// Whether every block comes in one K-range (one row group's sums at a time).
+    fn single(&self) -> bool {
+        self.kb >= self.nb
+    }
+    /// Row group `rg`'s running sums.
+    fn acc(&self, accs: *mut f32, ng: usize, rg: usize) -> *mut f32 {
+        if self.single() {
+            accs
+        } else {
+            accs.wrapping_add(rg % self.band * ng * 256)
         }
     }
     fn n0(&self, rg: usize) -> usize {
@@ -327,8 +356,8 @@ simd_fn! {
 
 /// The running sums for `rgs` row groups (one at a time when the blocks are walked in a
 /// single range).
-unsafe fn acc_buf(ng: usize, rgs: usize, single: bool) -> *mut f32 {
-    buf(&ACC, if single { 2 } else { rgs } * ng * 1024) as *mut f32
+unsafe fn acc_buf(ng: usize, s: &Sched) -> *mut f32 {
+    buf(&ACC, if s.single() { 2 } else { s.band } * ng * 1024) as *mut f32
 }
 
 simd_fn! {
@@ -503,9 +532,8 @@ simd_fn! {
         let tk = Toks { prep: prepare(act, stride, a0, a1, nb, version), nb, a0, a1 };
         let wbs = buf(&WB, 2 * W_SIZE);
         let cb = buf(&CB, 2 * 4096);
-        let kb = (PANEL / (ng * P_BLK)).clamp(1, nb);
-        let s = Sched { kb, nb, rgs: (r1 - r0).div_ceil(16), r0, r1 };
-        let accs = acc_buf(ng, s.rgs, kb >= nb);
+        let s = Sched::new(ng, nb, r0, r1);
+        let accs = acc_buf(ng, &s);
         let stream = (a1 - a0) * ldo * 4 >= STREAM_BYTES;
         let npairs = ng.div_ceil(2);
         for slice in 0..5 {
@@ -521,7 +549,7 @@ simd_fn! {
             let wb = wbs.add(cur * W_SIZE);
             let nwb = wbs.add((cur ^ 1) * W_SIZE);
             let (n0, nn) = (s.n0(rg), s.nn(rg));
-            let acc = if kb >= nb { accs } else { accs.add(rg * ng * 256) };
+            let acc = s.acc(accs, ng, rg);
             let d = Dst { acc, first: i == 0 };
             let dw = _mm512_load_ps(wb.add(W_DW) as *const f32);
             let ndm = _mm512_load_ps(wb.add(W_DM) as *const f32);
@@ -723,9 +751,8 @@ simd_fn! {
         let tk = Toks { prep: prepare(act, stride, a0, a1, nb, version), nb, a0, a1 };
         let wbs = buf(&WB, 2 * W_SIZE);
         let cb = buf(&CB, 2 * 4096);
-        let kb = (PANEL / (ng * P_BLK)).clamp(1, nb);
-        let s = Sched { kb, nb, rgs: (r1 - r0).div_ceil(16), r0, r1 };
-        let accs = acc_buf(ng, s.rgs, kb >= nb);
+        let s = Sched::new(ng, nb, r0, r1);
+        let accs = acc_buf(ng, &s);
         let stream = (a1 - a0) * ldo * 4 >= STREAM_BYTES;
         for slice in 0..5 {
             decode_q6k(w, rb, s.n0(0), s.nn(0), 0, wbs, slice);
@@ -740,7 +767,7 @@ simd_fn! {
             let wb = wbs.add(cur * W_SIZE);
             let nwb = wbs.add((cur ^ 1) * W_SIZE);
             let (n0, nn) = (s.n0(rg), s.nn(rg));
-            let acc = if kb >= nb { accs } else { accs.add(rg * ng * 256) };
+            let acc = s.acc(accs, ng, rg);
             let d = Dst { acc, first: i == 0 };
             let dq = _mm512_load_ps(wb.add(W_DQ) as *const f32);
             let mut prev: Option<(usize, *const u8)> = None;

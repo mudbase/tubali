@@ -989,6 +989,44 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// The K-quant AMX kernels walk long rows in several K-ranges and many row groups in
+    /// bands; the results must not depend on either.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn amx_k_ranges_and_bands_match_single_row_kernels() {
+        if !crate::simd_x86_amx() {
+            return;
+        }
+        let mut rng = Rng(23);
+        // 512 tokens of 3072 columns are more than one K-range; 17 row groups are two bands
+        let (rows, cols, toks) = (272, 3072, 512);
+        for (ty, f) in [
+            (GgmlType::Q4_K, kamx::gemm_q4_k_amx as q32::GemmFn),
+            (GgmlType::Q5_K, kamx::gemm_q5_k_amx),
+            (GgmlType::Q6_K, kamx::gemm_q6_k_amx),
+        ] {
+            let data: Vec<u8> = (0..rows).flat_map(|_| random_row(ty, cols, &mut rng)).collect();
+            let x: Vec<f32> = (0..toks * cols).map(|_| rng.f() * 2.0).collect();
+            let mut act = Act::new();
+            act.quantize(act_kind(ty).unwrap(), &x, toks, cols);
+            let rb = ty.row_bytes(cols).unwrap();
+            let dot = dot_fn(ty).unwrap();
+            for (r0, r1, a0) in [(0, rows, 0), (16, rows - 5, 7)] {
+                let mut out = vec![f32::NAN; toks * rows];
+                unsafe {
+                    f(data.as_ptr(), rb, cols / 256, act.row_ptr(0), act.stride, a0, toks, SyncPtr::new(out.as_mut_ptr()), rows, r0, r1)
+                };
+                for t in a0..toks {
+                    for r in r0..r1 {
+                        let e = unsafe { dot(cols, data.as_ptr().add(r * rb), act.row_ptr(t)) };
+                        let g = out[t * rows + r];
+                        assert_eq!(g.to_bits(), e.to_bits(), "{ty:?}: row {r} token {t} ({g} vs {e})");
+                    }
+                }
+            }
+        }
+    }
+
     /// Every K-quant kernel computes the scalar definition bit for bit (see `kq.rs`), and
     /// the Q8_0/Q4_0 batch kernels match their single-row kernels.
     #[test]
