@@ -1,5 +1,5 @@
 name: release
-# Builds a Linux x86-64 binary and attaches it to a GitHub release.
+# Builds Linux x86-64 and ARM64 binaries and attaches them to a GitHub release.
 # Runs when a release is published or a version tag (v0.1.0, ...) is pushed, or by hand
 # for an existing tag.
 on:
@@ -51,13 +51,48 @@ jobs:
             dist/tubali-x86_64-linux.tar.gz
             dist/tubali-x86_64-linux.tar.gz.sha256
 
+  build-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    container: quay.io/pypa/manylinux_2_28_aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install Rust
+        run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      - name: Build
+        # NEON is in every ARM64 CPU; the dot-product instructions are picked at run time.
+        run: . "$HOME/.cargo/env" && cargo build --release --locked -p tubali
+      - name: Package
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          mkdir -p dist/tubali
+          cp target/release/tubali dist/tubali/
+          strip dist/tubali/tubali
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md dist/tubali/
+          echo "$TAG" > dist/tubali/VERSION
+          ./dist/tubali/tubali --version
+          tar -C dist -czf dist/tubali-aarch64-linux.tar.gz tubali
+          cd dist && sha256sum tubali-aarch64-linux.tar.gz > tubali-aarch64-linux.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubali-aarch64-linux
+          path: |
+            dist/tubali-aarch64-linux.tar.gz
+            dist/tubali-aarch64-linux.tar.gz.sha256
+
   publish:
-    needs: build-linux-x86_64
+    needs: [build-linux-x86_64, build-linux-aarch64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: tubali-x86_64-linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: tubali-aarch64-linux
           path: dist
       - name: Create or update the release
         env:
@@ -67,7 +102,7 @@ jobs:
           set -eu
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           cat > notes.md <<'EOF'
-          Linux x86-64 build (glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+, RHEL and AlmaLinux 8+). It uses AVX2 or AVX-512 when the CPU has them.
+          Linux builds for x86-64 and ARM64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+, RHEL and AlmaLinux 8+). The x86-64 build uses AVX2 or AVX-512 when the CPU has them; the ARM64 build (Graviton, Ampere, Raspberry Pi 4/5) uses NEON and the dot-product instructions when present.
 
           Try it on a server, with a small test model:
 
@@ -75,7 +110,7 @@ jobs:
 
           Or install it:
 
-              curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz | tar xz
+              curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-$(uname -m)-linux.tar.gz | tar xz
               ./tubali/tubali --help
 
           See CHANGELOG.md for what changed.

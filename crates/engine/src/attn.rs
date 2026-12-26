@@ -120,7 +120,15 @@ pub fn attend(
                 return;
             }
         }
-        unsafe { attend_core::<Scalar>(kv, layer, kvh, q, out, qv, sh, sinks, st) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { attend_core::<arm::Neon>(kv, layer, kvh, q, out, qv, sh, sinks, st) };
+            return;
+        }
+        #[allow(unreachable_code)]
+        unsafe {
+            attend_core::<Scalar>(kv, layer, kvh, q, out, qv, sh, sinks, st)
+        };
     })
 }
 
@@ -190,6 +198,11 @@ trait Ops {
 pub fn silu_mul(g: &[f32], u: &[f32], h: &mut [f32]) {
     let n = h.len().min(g.len()).min(u.len());
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the kernel stays within n.
+        i = unsafe { arm::glu_neon(Glu::Silu, g.as_ptr(), u.as_ptr(), h.as_mut_ptr(), n) };
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if tubali_core::simd_x86_512() {
@@ -208,6 +221,12 @@ pub fn silu_mul(g: &[f32], u: &[f32], h: &mut [f32]) {
 pub fn silu_mul_inplace(g: &mut [f32], u: &[f32]) {
     let n = g.len().min(u.len());
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let p = g.as_mut_ptr();
+        // SAFETY: each vector is read before it is overwritten.
+        i = unsafe { arm::glu_neon(Glu::Silu, p, u.as_ptr(), p, n) };
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let p = g.as_mut_ptr();
@@ -239,6 +258,11 @@ pub fn glu_mul_inplace(kind: Glu, g: &mut [f32], u: &[f32]) {
 
 fn glu_ptr(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) {
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always there on aarch64; each vector is read before it is written.
+        i = unsafe { arm::glu_neon(kind, g, u, h, n) };
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: features checked; each vector is read before it is written.
@@ -846,6 +870,163 @@ mod x86 {
                 let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
                 _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
                 i += 8;
+            }
+            for i in i..n {
+                dst[i] = tubali_core::f16::f16_to_f32(src[i]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    //! NEON versions: every lane does the scalar code's operations in its order (fused
+    //! multiply-adds included), so attention and activations give the scalar bits.
+    use super::{Ops, C1, C2, EXP_MAX, EXP_MIN, GELU_K1, GELU_K2, KB, LOG2E, P};
+    use crate::config::Glu;
+    use std::arch::aarch64::*;
+
+    pub struct Neon;
+
+    #[inline(always)]
+    unsafe fn exp4(x: float32x4_t) -> float32x4_t {
+        let small = vcltq_f32(x, vdupq_n_f32(EXP_MIN));
+        let x = vminq_f32(x, vdupq_n_f32(EXP_MAX));
+        let fx = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(LOG2E)));
+        let r = vfmsq_f32(x, fx, vdupq_n_f32(C1));
+        let r = vfmsq_f32(r, fx, vdupq_n_f32(C2));
+        let z = vmulq_f32(r, r);
+        let mut y = vdupq_n_f32(P[0]);
+        for &c in &P[1..] {
+            y = vfmaq_f32(vdupq_n_f32(c), y, r);
+        }
+        let y = vaddq_f32(vfmaq_f32(r, y, z), vdupq_n_f32(1.0));
+        let pow = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127))));
+        vbslq_f32(small, vdupq_n_f32(0.0), vmulq_f32(y, pow))
+    }
+
+    /// Any gated activation for the first multiple of 4 values; returns how many were done.
+    pub unsafe fn glu_neon(kind: Glu, g: *const f32, u: *const f32, h: *mut f32, n: usize) -> usize {
+        let one = vdupq_n_f32(1.0);
+        let mut i = 0;
+        while i + 4 <= n {
+            let x = vld1q_f32(g.add(i));
+            let y = vld1q_f32(u.add(i));
+            let out = match kind {
+                Glu::Silu => vmulq_f32(vdivq_f32(x, vaddq_f32(one, exp4(vnegq_f32(x)))), y),
+                Glu::Gelu => {
+                    let b = vfmaq_f32(vdupq_n_f32(GELU_K1), vmulq_f32(x, x), vdupq_n_f32(GELU_K2));
+                    let e = exp4(vnegq_f32(vmulq_f32(x, b)));
+                    vmulq_f32(vdivq_f32(x, vaddq_f32(one, e)), y)
+                }
+                Glu::SwigluOai { alpha, limit } => {
+                    let xc = vminq_f32(x, vdupq_n_f32(limit));
+                    let yc = vaddq_f32(vminq_f32(vmaxq_f32(y, vdupq_n_f32(-limit)), vdupq_n_f32(limit)), one);
+                    let e = exp4(vmulq_f32(xc, vdupq_n_f32(-alpha)));
+                    vmulq_f32(vdivq_f32(xc, vaddq_f32(one, e)), yc)
+                }
+            };
+            vst1q_f32(h.add(i), out);
+            i += 4;
+        }
+        i
+    }
+
+    #[inline(always)]
+    unsafe fn keys4<const F32: bool>(kt: *const u8, d: usize, k: usize) -> float32x4_t {
+        if F32 {
+            vld1q_f32((kt as *const f32).add(d * KB + 4 * k))
+        } else {
+            tubali_core::quant::neon::f16x4_to_f32(vld1_u16((kt as *const u16).add(d * KB + 4 * k)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scores_n<const N: usize, const F32: bool>(
+        kt: *const u8,
+        hd: usize,
+        q: *const f32,
+        offs: &[usize],
+        scale: f32,
+        out: *mut f32,
+    ) {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; N];
+        let qs: [*const f32; N] = std::array::from_fn(|g| q.add(offs[g]));
+        for d in 0..hd {
+            let k = [keys4::<F32>(kt, d, 0), keys4::<F32>(kt, d, 1), keys4::<F32>(kt, d, 2), keys4::<F32>(kt, d, 3)];
+            for g in 0..N {
+                let qd = vdupq_n_f32(*qs[g].add(d));
+                for (a, kk) in acc[g].iter_mut().zip(&k) {
+                    *a = vfmaq_f32(*a, qd, *kk);
+                }
+            }
+        }
+        let sc = vdupq_n_f32(scale);
+        for g in 0..N {
+            for (j, a) in acc[g].iter().enumerate() {
+                vst1q_f32(out.add(g * KB + 4 * j), vmulq_f32(*a, sc));
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn all<const F32: bool>(kt: *const u8, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+        let mut i = 0;
+        while i + 2 <= offs.len() {
+            scores_n::<2, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+            i += 2;
+        }
+        if i < offs.len() {
+            scores_n::<1, F32>(kt, hd, q, &offs[i..], scale, out.add(i * KB));
+        }
+    }
+
+    impl Ops for Neon {
+        #[inline(always)]
+        unsafe fn scores(kt: *const u16, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all::<false>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32) {
+            all::<true>(kt as *const u8, hd, q, offs, scale, out)
+        }
+        #[inline(always)]
+        unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]) {
+            let mv = vdupq_n_f32(m);
+            for k in 0..KB / 4 {
+                vst1q_f32(p.as_mut_ptr().add(4 * k), exp4(vsubq_f32(vld1q_f32(s.add(4 * k)), mv)));
+            }
+        }
+        #[inline(always)]
+        unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize) {
+            let c = vdupq_n_f32(corr);
+            let mut d = 0;
+            while d + 4 <= hdv {
+                let mut acc = vmulq_f32(vld1q_f32(o.as_ptr().add(d)), c);
+                for j in a..b {
+                    acc = vfmaq_f32(acc, vdupq_n_f32(p[j]), vld1q_f32(v.as_ptr().add(j * hdv + d)));
+                }
+                vst1q_f32(o.as_mut_ptr().add(d), acc);
+                d += 4;
+            }
+            for d in d..hdv {
+                let mut acc = o[d] * corr;
+                for j in a..b {
+                    acc = p[j].mul_add(v[j * hdv + d], acc);
+                }
+                o[d] = acc;
+            }
+        }
+        #[inline(always)]
+        unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]) {
+            let n = dst.len();
+            let mut i = 0;
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.as_mut_ptr().add(i),
+                    tubali_core::quant::neon::f16x4_to_f32(vld1_u16(src.as_ptr().add(i))),
+                );
+                i += 4;
             }
             for i in i..n {
                 dst[i] = tubali_core::f16::f16_to_f32(src[i]);

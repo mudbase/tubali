@@ -55,7 +55,12 @@ say "== Tubali quick benchmark, $(date -u '+%Y-%m-%d %H:%M UTC')"
 say "CPU:    $cpu, $(nproc) cores ($feats)"
 say "Memory: $mem_total GiB, $((mem_avail_mib / 1024)) GiB available"
 say "Disk:   $disk_free free in $DIR"
-case " $feats " in *" avx2 "*) ;; *) say "Note: this CPU has no AVX2, so Tubali will be slow here." ;; esac
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64) case " $feats " in *" avx2 "*) ;; *) say "Note: this CPU has no AVX2, so Tubali will be slow here." ;; esac ;;
+  aarch64|arm64) ARCH=aarch64 ;;
+  *) echo "Tubali has builds for x86-64 and ARM64 Linux, not $ARCH" >&2; exit 1 ;;
+esac
 
 # --- Tubali ----------------------------------------------------------------------------
 if [ -n "${TUBALI_BIN:-}" ]; then
@@ -64,7 +69,7 @@ else
   BIN="$DIR/tubali/tubali"
   if [ ! -x "$BIN" ]; then
     echo "downloading Tubali..."
-    url=https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz
+    url=https://github.com/mudbase/tubali/releases/latest/download/tubali-$ARCH-linux.tar.gz
     curl -fsSL "$url" -o "$DIR/tubali.tar.gz"
     if command -v sha256sum >/dev/null && curl -fsSL "$url.sha256" -o "$DIR/tubali.sha256" 2>/dev/null; then
       (cd "$DIR" && awk '{print $1 "  tubali.tar.gz"}' tubali.sha256 | sha256sum -c --quiet -) || { echo "checksum mismatch" >&2; exit 1; }

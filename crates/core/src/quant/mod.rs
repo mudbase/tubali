@@ -11,6 +11,8 @@ pub mod scalar;
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
 pub mod kq;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 #[cfg(target_arch = "x86_64")]
 mod tiled;
 
@@ -79,6 +81,26 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             IQ2_S => Some(avx2::dot_iq2_s),
             IQ3_XXS => Some(avx2::dot_iq3_xxs),
             IQ3_S => Some(avx2::dot_iq3_s),
+            _ => None,
+        };
+        if let Some(f) = f {
+            return Ok(f);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f: Option<DotFn> = match ty {
+            F32 => Some(neon::dot_f32),
+            F16 => Some(neon::dot_f16),
+            BF16 => Some(neon::dot_bf16),
+            Q4_0 => Some(neon::dot_q4_0),
+            Q8_0 => Some(neon::dot_q8_0),
+            Q4_K => Some(neon::dot_q4_k),
+            Q5_K => Some(neon::dot_q5_k),
+            Q6_K => Some(neon::dot_q6_k),
+            IQ4_NL => Some(neon::dot_iq4_nl),
+            MXFP4 => Some(neon::dot_mxfp4),
+            IQ4_XS => Some(neon::dot_iq4_xs),
             _ => None,
         };
         if let Some(f) = f {
@@ -436,6 +458,7 @@ fn prefetch_distance() -> usize {
 }
 
 /// Software prefetch of a byte range read front to back, a fixed distance ahead.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(super) struct Prefetch {
     base: *const u8,
     next: usize,
@@ -467,6 +490,7 @@ impl Prefetch {
 pub const TILED_MIN: usize = 3;
 
 /// TUBALI_NO_TILED=1 turns the tiled kernels off (for comparisons).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn scalar_forced() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("TUBALI_NO_TILED").is_some())
@@ -791,6 +815,36 @@ mod tests {
                             .collect();
                         check("avx2 dot", &got);
                     }
+                }
+            }
+        }
+    }
+
+    /// On ARM every NEON kernel gives the scalar kernel's bits (run once more with
+    /// TUBALI_NO_DOTPROD=1 for the path without the dot-product instructions).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_kernels_match_scalar_exactly() {
+        let mut rng = Rng(21);
+        for &ty in &[
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::IQ4_NL,
+            GgmlType::MXFP4,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_XS,
+        ] {
+            for &n in &[256usize, 1024, 3072] {
+                for _ in 0..10 {
+                    let w = random_row(ty, n, &mut rng);
+                    let x: Vec<f32> = (0..n).map(|_| rng.f() * 3.0).collect();
+                    let mut act = Act::new();
+                    act.quantize(act_kind(ty).unwrap(), &x, 1, n);
+                    let s = unsafe { scalar_dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) };
+                    let f = unsafe { dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) };
+                    assert_eq!(s.to_bits(), f.to_bits(), "{ty} n={n}: scalar {s} vs neon {f}");
                 }
             }
         }

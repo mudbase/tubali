@@ -231,7 +231,7 @@ pub unsafe fn dot_q8_0(n: usize, w: *const u8, a: *const u8) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn bsum(y: *const u8, j: usize) -> i32 {
+pub(crate) unsafe fn bsum(y: *const u8, j: usize) -> i32 {
     ptr::read_unaligned(y.add(260 + j * 2) as *const i16) as i32
 }
 

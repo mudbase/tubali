@@ -48,14 +48,14 @@ curl -fsSL https://raw.githubusercontent.com/mudbase/tubali/main/bench/quick.sh 
 
 ## Install
 
-Linux on x86-64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+, RHEL and AlmaLinux 8+). One binary for every Intel or AMD CPU; it uses AVX2 or AVX-512 when the CPU has them.
+Linux on x86-64 or ARM64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+, RHEL and AlmaLinux 8+). One binary for every Intel or AMD CPU, using AVX2 or AVX-512 when the CPU has them, and one for ARM servers and boards (Graviton, Ampere, Raspberry Pi 4/5), using NEON and the dot-product instructions when present.
 
 ```sh
-curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-x86_64-linux.tar.gz | tar xz
+curl -fsSL https://github.com/mudbase/tubali/releases/latest/download/tubali-$(uname -m)-linux.tar.gz | tar xz
 ./tubali/tubali --help
 ```
 
-Or build it with a recent stable Rust: `cargo build --release`.
+Or build it with a recent stable Rust: `cargo build --release`. (The ARM64 binary comes with the release after v0.1.0; until then, build it from source on ARM.)
 
 ## Quick start
 
