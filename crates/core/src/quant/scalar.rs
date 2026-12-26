@@ -176,6 +176,7 @@ pub(crate) unsafe fn act_s(y: *const u8) -> f32 {
 
 /// A Q8 activation block's exact `sum(q)`.
 #[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) unsafe fn act_isum(y: *const u8) -> i32 {
     rd16(y.add(6)) as i16 as i32
 }
