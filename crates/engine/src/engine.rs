@@ -1216,10 +1216,8 @@ impl Engine {
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.ffn_norm, eps, t, d);
             match &lw.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    let ff = gate.rows();
-                    project_many(pool, &s.xn, t, d, &mut s.a, &mut [(gate, &mut s.g[..], ff), (up, &mut s.u[..], ff)])?;
-                    glu_mul_par(pool, cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
-                    project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
+                    let bufs = (&mut s.a, &mut s.h, &mut s.g[..], &mut s.u[..]);
+                    gated_ffn(pool, cfg.glu, (gate, up, down), &s.xn, t, d, bufs, &mut s.proj)?;
                     lap!(13);
                 }
                 Ffn::Moe { router, router_b, shared, layout, resident, bias, exp_scale, norms } => {
@@ -1499,18 +1497,9 @@ impl Engine {
                         }
                     }
                     if let Some(sh) = shared {
-                        let ff = sh.gate.rows();
-                        project_many(
-                            pool,
-                            &s.xn,
-                            t,
-                            d,
-                            &mut s.a,
-                            &mut [(&sh.gate, &mut s.g[..], ff), (&sh.up, &mut s.u[..], ff)],
-                        )?;
-                        glu_mul_par(pool, cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                         let mut so = vec![0f32; t * d];
-                        project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
+                        let bufs = (&mut s.a, &mut s.h, &mut s.g[..], &mut s.u[..]);
+                        gated_ffn(pool, cfg.glu, (&sh.gate, &sh.up, &sh.down), &s.xn, t, d, bufs, &mut so)?;
                         if let Some(nm) = norms {
                             for r in 0..t {
                                 rmsnorm_inplace(&mut so[r * d..(r + 1) * d], &nm.post_shared, eps);
@@ -2178,6 +2167,100 @@ fn project(
     }
     act.quantize_par(pool, act_kind(wt.ty)?, x, t, cols);
     gemm(pool, &m, act, out, rows)?;
+    Ok(())
+}
+
+/// Rows of the gate and up projections computed together by [`gated_ffn`]: one Q8_K block
+/// (and eight Q8_0 blocks) of the down projection's input per token.
+const FFN_SLAB: usize = 256;
+
+/// Fewest tokens for which [`gated_ffn`] turns the gate and up outputs into the down
+/// projection's input slab by slab (with fewer, the weights dominate and the plain path,
+/// which streams each matrix whole, reads them faster).
+const FFN_SLAB_MIN: usize = 16;
+
+/// A gated feed-forward block: `out = down . glu(gate . x, up . x)` for `t` rows of `x`.
+///
+/// With a batch of tokens the gate and up rows are done 256 at a time and each slab becomes
+/// the down projection's quantized input while it is still in cache, instead of writing both
+/// outputs to memory and reading them back for the GLU and again for quantizing. Every value
+/// goes through the same steps either way, so the results are the same bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn gated_ffn(
+    pool: &ThreadPool,
+    glu: Glu,
+    (gate, up, down): (&Tensor, &Tensor, &Tensor),
+    x: &[f32],
+    t: usize,
+    d: usize,
+    (a, h, g, u): (&mut Act, &mut Act, &mut [f32], &mut [f32]),
+    out: &mut [f32],
+) -> Result<()> {
+    let ff = gate.rows();
+    let kind = act_kind(gate.ty)?;
+    let slabs = t >= FFN_SLAB_MIN && ff % FFN_SLAB == 0 && up.rows() == ff && act_kind(up.ty)? == kind;
+    if !slabs || std::env::var_os("TUBALI_NO_FFN_SLABS").is_some() {
+        project_many(pool, x, t, d, a, &mut [(gate, &mut g[..], ff), (up, &mut u[..], ff)])?;
+        glu_mul_par(pool, glu, &mut g[..t * ff], &u[..t * ff]);
+        return project(pool, down, g, t, ff, a, out, d);
+    }
+    let (gm, um, dm) = (gate.mat(), up.mat(), down.mat());
+    for (wt, m, rows, cols) in [(gate, &gm, ff, d), (up, &um, ff, d), (down, &dm, d, ff)] {
+        if m.rows != rows || m.cols != cols {
+            return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));
+        }
+    }
+    a.quantize_par(pool, kind, x, t, d);
+    let hk = act_kind(down.ty)?;
+    h.prepare(hk, t, ff);
+    let (dg, du) = (quant::dot_fn(gm.ty)?, quant::dot_fn(um.ty)?);
+    let (hb, hs, hn) = (h.row_mut_ptr(0), h.stride(), act_row_bytes(hk, FFN_SLAB));
+    let a = &*a;
+    let n = ff / FFN_SLAB;
+    let slab = |sl: usize| {
+        thread_local! {
+            static BUF: std::cell::RefCell<(F32Buf, F32Buf)> = std::cell::RefCell::new(Default::default());
+        }
+        BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.0.len() < t * FFN_SLAB {
+                *b = (F32Buf::zeroed(t * FFN_SLAB), F32Buf::zeroed(t * FFN_SLAB));
+            }
+            let (gs, us) = &mut *b;
+            let r0 = sl * FFN_SLAB;
+            for (m, buf, dot) in [(&gm, &mut *gs, dg), (&um, &mut *us, du)] {
+                let rb = m.row_bytes();
+                let rows = QMat { rows: FFN_SLAB, data: &m.data[r0 * rb..(r0 + FFN_SLAB) * rb], ..*m };
+                gemm_rows(&rows, a, 0, t, SyncPtr::new(buf.as_mut_ptr()), FFN_SLAB, 0, FFN_SLAB, dot);
+            }
+            attn::glu_mul_inplace(glu, &mut gs[..t * FFN_SLAB], &us[..t * FFN_SLAB]);
+            let off = act_row_bytes(hk, r0);
+            for i in 0..t {
+                // SAFETY: row i of h holds act_row_bytes(hk, ff) bytes; this slab's blocks are
+                // [off, off + hn) of it, written by this task only.
+                let o = unsafe { std::slice::from_raw_parts_mut(hb.add(i * hs + off), hn) };
+                quant::quantize_into(hk, &gs[i * FFN_SLAB..(i + 1) * FFN_SLAB], o);
+            }
+        });
+    };
+    // contiguous runs of slabs per thread (one stream of weights each), then help the others
+    let parts = pool.active().min(n).max(1);
+    let seg = |p: usize| (p * n / parts, (p + 1) * n / parts);
+    let next: Vec<AtomicU64> = (0..parts).map(|p| AtomicU64::new(seg(p).0 as u64)).collect();
+    let run = |q: usize| loop {
+        let sl = next[q].fetch_add(1, Ordering::Relaxed) as usize;
+        if sl >= seg(q).1 {
+            break;
+        }
+        slab(sl);
+    };
+    pool.run(parts, &|p| {
+        run(p);
+        for q in (p + 1..parts).chain(0..p) {
+            run(q);
+        }
+    });
+    gemm(pool, &dm, h, out, d)?;
     Ok(())
 }
 
