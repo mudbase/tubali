@@ -1,0 +1,21 @@
+name: Model request
+description: A model or GGUF architecture that Tubali does not run yet
+labels: ["enhancement"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Name and a link to its GGUF files on Hugging Face.
+    validations:
+      required: true
+  - type: input
+    id: arch
+    attributes:
+      label: Architecture
+      description: The `general.architecture` value in the GGUF file, if you know it (`tubali info model.gguf` prints it).
+  - type: textarea
+    id: why
+    attributes:
+      label: What you want to run it for
+      description: Hardware, memory budget and use. This helps us decide what to build first.

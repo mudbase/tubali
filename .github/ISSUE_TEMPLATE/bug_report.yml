@@ -1,0 +1,34 @@
+name: Bug report
+description: Something crashed, gave wrong answers or used more memory than its budget
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: The GGUF file and its quantization, with a link if it is on Hugging Face.
+      placeholder: Qwen3-4B-Q4_K_M.gguf from https://huggingface.co/...
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or config
+      description: The exact command (or server config) you ran.
+      render: shell
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Output of `tubali --version` and `lscpu | head -20`, and the memory budget you gave.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      render: shell

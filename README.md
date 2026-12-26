@@ -1,5 +1,7 @@
 # Tubali
 
+[![CI](https://github.com/mudbase/tubali/actions/workflows/ci.yml/badge.svg)](https://github.com/mudbase/tubali/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/mudbase/tubali)](https://github.com/mudbase/tubali/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![Discussions](https://img.shields.io/github/discussions/mudbase/tubali)](https://github.com/mudbase/tubali/discussions)
+
 Run mixture-of-experts language models on ordinary CPU servers, next to your database, inside a hard memory limit.
 
 Tubali is an inference engine and multi-customer server written in Rust. It keeps the always-used part of a model (attention, router, embeddings) in memory and streams the experts from SSD into a cache of fixed size. A model runs in a fraction of its file size, and the memory it uses never grows past the budget you give it, so the database and API on the same machine keep their memory.
@@ -199,7 +201,9 @@ TUBALI_PROFILE=1 $T bench MODEL      # time spent in each part of the model
 
 ## Contributing
 
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
+Issues and pull requests are welcome. Start with the [good first issues](https://github.com/mudbase/tubali/labels/good%20first%20issue) or the bigger [help wanted](https://github.com/mudbase/tubali/labels/help%20wanted) ones, and see [CONTRIBUTING.md](CONTRIBUTING.md) for the rules (kernels must be exact, memory is a contract, measure). Questions and results from your own hardware go in [Discussions](https://github.com/mudbase/tubali/discussions). Security reports: [SECURITY.md](SECURITY.md).
+
+If Tubali is useful to you, a star helps other people find it.
 
 ## License
 

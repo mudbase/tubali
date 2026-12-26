@@ -24,9 +24,11 @@ TUBALI_VOCAB_DIR=../llama.cpp/models TUBALI_TEMPLATE_DIR=../llama.cpp/models/tem
 - **Measure.** Performance changes come with before and after numbers from `tubali bench` (and `TUBALI_PROFILE=1` for where the time went), on the same machine, back to back.
 - Run `cargo fmt` and keep `cargo build` free of warnings.
 
-## Good first areas
+## Where to start
 
-- Kernels for more types (IQ4_NL, IQ4_XS), VNNI versions of the batch kernels, ARM NEON versions
-- Architectures: DeepSeek (MLA attention), Qwen3-Next, Gemma
-- An io_uring reader for the expert cache
-- Tools calls and `logprobs` in the server
+- Issues labelled [good first issue](https://github.com/mudbase/tubali/labels/good%20first%20issue) are small and well described: a Dockerfile, a systemd unit, guides and examples, benchmarks on ARM servers.
+- [help wanted](https://github.com/mudbase/tubali/labels/help%20wanted) issues are bigger: benchmarks on AMD EPYC, a Windows build, DeepSeek's attention (MLA).
+- A model that does not load, or gives different answers from llama.cpp, is worth an issue on its own: say which GGUF file, which quantization and what you ran.
+- Questions, ideas and results from your own hardware go in [Discussions](https://github.com/mudbase/tubali/discussions).
+
+Comment on an issue before starting something large, so two people do not build the same thing.

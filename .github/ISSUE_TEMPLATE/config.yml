@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/mudbase/tubali/discussions
+    about: Ask how to run something, share results from your hardware, or suggest an idea.
+  - name: Security reports
+    url: https://github.com/mudbase/tubali/blob/main/SECURITY.md
+    about: Report vulnerabilities privately, not in public issues.
