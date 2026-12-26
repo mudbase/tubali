@@ -79,7 +79,7 @@ Six models from Hugging Face in memory, 2 threads, measured back to back with th
 | Qwen3 4B Q4_K_M | 78 | 51 | 7.1 | 5.3 |
 | Phi-4-mini instruct Q4_K_M | 95 | 56 | 6.4 | 5.1 |
 
-llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts use AMX for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K; Q6_K (in Q4_K_M files: some value projections, half of the down projections) still goes through VNNI. Before the AMX and 16-row kernels, the same morning, Tubali read Qwen3 0.6B prompts at 104 tok/s and Phi-4-mini's at 69, and generated Qwen3 0.6B at 35. Gemma 4 E2B's prompts are the exception: llama.cpp reads them about twice as fast, and the reason is not found yet.
+llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts use AMX for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K; Q6_K (in Q4_K_M files: some value projections, half of the down projections) still goes through VNNI. Before the AMX and 16-row kernels, the same morning, Tubali read Qwen3 0.6B prompts at 104 tok/s and Phi-4-mini's at 69, and generated Qwen3 0.6B at 35. Tubali's default is 256 prompt tokens per pass and llama.cpp's 512; with `--batch 512` Tubali reads Phi-4-mini at 106 tok/s and Gemma 4 E2B at 133. Gemma 4 E2B's prompts are the exception: llama.cpp reads them almost twice as fast. Its feed-forward layers are 8 times as wide as the model (12,288 against 1,536) and take 60% of Tubali's time, and half of its down projections are Q6_K, which Tubali multiplies with VNNI rather than AMX so far.
 
 ## Prompts
 

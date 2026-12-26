@@ -27,7 +27,7 @@ On a 2-vCPU cloud VM with 8 GB of RAM, against llama.cpp built the same day, bot
 | Qwen3 4B Q4_K_M | **78** | 51 | **7.1** | 5.3 |
 | Phi-4-mini Q4_K_M | **95** | 56 | **6.4** | 5.1 |
 
-Prompts use the Xeon's AMX tile units (16 tokens times 16 weight rows per instruction) for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K, and generation reads Q8_0 weights laid out at load time so each core streams whole cache lines. Gemma 4 E2B's prompts are the exception so far: llama.cpp reads them twice as fast.
+Prompts use the Xeon's AMX tile units (16 tokens times 16 weight rows per instruction) for Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K and Q5_K, and generation reads Q8_0 weights laid out at load time so each core streams whole cache lines. Tubali passes 256 prompt tokens at a time by default; with `--batch 512`, llama.cpp's default, Phi-4-mini reads 106 tokens/s and Gemma 4 E2B 133. Gemma 4 E2B's prompts are the exception so far: llama.cpp reads them almost twice as fast.
 
 **A small model in a fraction of its size.** Granite (784 MiB) generates 56 tokens/s in 600 MiB and 15.4 in 200 MiB, a quarter of its size. In the same memory llama.cpp's default mode is killed and its no-repack mode manages 20.1 and 3.1. On a disk four times slower, Tubali still leads: 27.3 to 12.1 and 3.9 to 1.2.
 
