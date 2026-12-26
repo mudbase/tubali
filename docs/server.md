@@ -29,7 +29,7 @@
 | Key | Default | Meaning |
 |---|---|---|
 | `threads` | all CPUs | Compute threads |
-| `budget` | available memory minus `reserve` | Hard ceiling for weights, KV cache, buffers and expert cache (`"2G"`, `"512M"`) |
+| `budget` | available memory minus `reserve` | Hard ceiling for the whole process: weights, KV cache, buffers, expert cache and the process's own memory (`"2G"`, `"512M"`). See [what the memory limit covers](../README.md#what-the-memory-limit-covers) |
 | `mode` | `auto` | `auto`, `ram`, `stream` or `mmap` |
 | `kv_tokens` | 4096 | KV cache tokens shared by all running requests |
 | `kv_type` | `f16` | `f16`, or `q8` for 8-bit keys and values (about half the memory) |

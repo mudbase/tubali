@@ -15,7 +15,7 @@ default_max_tokens = 512
 
 [engine]
 threads = 4
-budget = "2G"                  # hard ceiling: weights, KV cache, buffers and expert cache
+budget = "2G"                  # hard ceiling for the whole process: weights, KV cache, buffers, expert cache
 kv_tokens = 16384              # KV cache shared by all running requests
 adaptive = true                # give expert memory back when the machine runs short
 

@@ -110,7 +110,7 @@ max_context = 4096              # tokens per request, prompt and completion
 
 [engine]
 threads = 4
-budget = "2G"                   # hard ceiling for weights, KV cache and expert cache
+budget = "2G"                   # hard ceiling for the whole process (see below)
 kv_tokens = 16384               # KV cache shared by all running requests
 adaptive = true                 # give memory back when the machine is short of it
 
@@ -148,6 +148,47 @@ Metering: each step's time and disk reads are split between the requests in it b
 
 Monthly quotas are rebuilt from the log at startup.
 
+## What the memory limit covers
+
+`--budget` (`budget` in the config file) is a ceiling for the whole process, not only the weights. Inside it:
+
+- the weights kept in memory: the trunk (the parts every token uses) and, when they fit, all the experts;
+- the KV cache;
+- working buffers;
+- the expert cache, when experts stream from SSD;
+- the process itself (code, tokenizer tables, model metadata, thread stacks), measured when the model loads.
+
+Tubali splits the budget when the model loads and prints the plan. gpt-oss-20b with `--budget 4G`:
+
+```
+budget 4.00 GiB: trunk 1.81 GiB + KV 105.8 MiB + buffers 239.8 MiB + expert cache 1.85 GiB (150 slots of 12.6 MiB, 19.5% of 768 experts)
+```
+
+If the trunk, the KV cache, the buffers and the fewest expert slots that work don't fit, it stops at startup and says what is short, instead of running out of memory later.
+
+**KV cache and concurrent requests.** `kv_tokens` tokens of keys and values (`--ctx` for `run`) are set aside when the model loads and shared by every running request. Each request reserves room for its prompt plus `max_tokens` when it starts, and gives it back when it ends. When a new request doesn't fit:
+
+1. prompts kept for prompt caching are dropped first;
+2. if there is still no room, the request waits in the queue until a running request finishes. The wait shows as `queue_ms` in the usage log.
+
+More requests at once means more waiting, never more memory. `max_context` is capped at `kv_tokens`, so any one request fits once the others finish. Each customer can have `max_concurrent` requests running and `max_queue` waiting (4 and 32 by default); past that, requests get `429`.
+
+**Room for more context.** The KV cache comes out of the same budget, so a bigger one leaves fewer expert slots: the model reads more from disk and runs slower, but stays inside the limit. gpt-oss-20b with `--budget 4G`:
+
+| KV cache | KV memory | Expert cache |
+|---|---|---|
+| 4,096 tokens, f16 | 105.8 MiB | 1.85 GiB (150 slots) |
+| 16,384 tokens, f16 | 393.8 MiB | 1.57 GiB (127 slots) |
+| 16,384 tokens, 8-bit (`kv_type = "q8"`) | 221.5 MiB | 1.74 GiB (141 slots) |
+
+Sliding-window layers (Gemma 3, gpt-oss) keep only their window. Models with linear-attention layers (Qwen3.5) hold a fixed-size state per request instead, reserved for up to `recurrent_seqs` requests at once.
+
+**Watching it.** `/admin/status` reports the plan and the KV memory in use; `/metrics` has `tubali_kv_bytes_used` and `tubali_kv_bytes_limit`.
+
+**Measured.** gpt-oss-20b, a 12.1 GB file, with `--budget 4G` peaked at 3.94 GiB inside a 4 GiB cgroup memory limit ([benchmarks](docs/benchmarks.md)).
+
+**Not covered.** `mode = "mmap"` maps the weights from disk and lets the kernel decide what stays in memory, like llama.cpp's default; `auto`, `ram` and `stream` keep to the budget. Requests waiting in the queue keep their prompts outside the plan: a few bytes a token, small next to the KV cache they will need.
+
 ## TypeScript
 
 ```ts
@@ -165,7 +206,7 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 
 ## How it works
 
-- **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status`.
+- **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status` ([what the limit covers](#what-the-memory-limit-covers)).
 - **Expert cache.** A fixed number of slots in one anonymous memory region. Experts are read with `O_DIRECT` (no page cache) by a pool of reader threads with low I/O priority, optional rate limits, and LRU, LFU or CRF eviction. Computation starts on each expert as soon as it arrives.
 - **Reading ahead.** The routers of the next 3 layers, applied to the current hidden state, guess which experts come next. The engine learns while it runs how often each guess turns out right, and reads ahead only experts likely to be needed, so wrong guesses don't waste the disk or push out experts in use. An expert's three matrices are read in parallel, and a few reader threads are kept for reads compute is waiting on.
 - **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). With `--model-draft`, a small model of the same family makes the guesses instead. Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing. On a mixture-of-experts model each guessed token brings its own experts, so on Granite the gain is 3 to 5% when the answer copies from the prompt.

@@ -9,7 +9,7 @@
 //!
 //! [engine]
 //! threads = 4
-//! budget = "2G"                     # hard ceiling for model + KV + expert cache
+//! budget = "2G"                     # hard ceiling for the whole process
 //! kv_tokens = 16384                 # KV cache shared by all running requests
 //!
 //! [[tenant]]
