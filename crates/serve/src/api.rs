@@ -223,6 +223,8 @@ struct Prepared {
     parallel: bool,
     /// How to split reasoning from the answer, and whether the prompt opened a `<think>`.
     reply: Option<(crate::reply::Style, bool)>,
+    /// The request's tools (Muse calls read their argument types from these).
+    tool_defs: Vec<Value>,
 }
 
 /// What a chat request adds for tools: a grammar for forced calls, control tokens shown.
@@ -293,7 +295,10 @@ fn submit(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty"));
     }
-    let special = tools.format.is_some();
+    // control tokens show when a tool-call format needs them; harmony and Muse structure
+    // tokens show anyway, and the rest of their control tokens would only get in the way
+    let special =
+        tools.format.is_some_and(|f| !matches!(f, crate::tools::Format::Harmony | crate::tools::Format::Muse));
     let grammar = match tools.grammar {
         Some(g) => Some(g),
         None => output_grammar(c)?,
@@ -433,6 +438,7 @@ fn submit(
         tools: tools.format,
         parallel: tools.parallel,
         reply: None,
+        tool_defs: Vec::new(),
     })
 }
 
@@ -510,6 +516,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         setup.parallel = req.parallel_tool_calls.unwrap_or(true);
     }
     let pass_tools = use_tools && setup.format != Some(crate::tools::Format::Generic);
+    let tool_defs = if use_tools { tools.clone() } else { Vec::new() };
     let mut extra = req.chat_template_kwargs.unwrap_or_default();
     if let Some(e) = req.reasoning_effort {
         extra.insert("reasoning_effort".into(), Value::String(e));
@@ -533,6 +540,7 @@ async fn chat(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) 
         Ok(p) => p,
         Err(r) => return r,
     };
+    p.tool_defs = tool_defs;
     if style != crate::reply::Style::Plain {
         p.reply = Some((style, thinking_open));
     }
@@ -669,11 +677,16 @@ async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Respo
                     };
                     let (mut message, finish) = match p.tools {
                         Some(f) => {
-                            let (content, mut calls) = if f == crate::tools::Format::Harmony {
-                                (text.trim().to_string(), harmony_calls)
-                            } else {
-                                crate::tools::parse(f, &text)
-                            };
+                            let (content, mut calls) =
+                                if matches!(f, crate::tools::Format::Harmony | crate::tools::Format::Muse) {
+                                    let mut calls = harmony_calls;
+                                    if f == crate::tools::Format::Muse {
+                                        crate::tools::type_arguments(&p.tool_defs, &mut calls);
+                                    }
+                                    (text.trim().to_string(), calls)
+                                } else {
+                                    crate::tools::parse(f, &text)
+                                };
                             if !p.parallel {
                                 calls.truncate(1);
                             }
@@ -732,7 +745,7 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
             }
         }
         // harmony calls come from the reply parser, other formats' from the tool stream
-        let harmony = p.tools == Some(crate::tools::Format::Harmony);
+        let harmony = matches!(p.tools, Some(crate::tools::Format::Harmony | crate::tools::Format::Muse));
         let mut ts = p.tools.filter(|_| !harmony).map(ToolStream::new);
         let mut rs = p.reply.map(|(style, open)| crate::reply::ReplyStream::new(style, open));
         // answer text through the tool stream (when there is one) into chunks
@@ -784,6 +797,9 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
                         None => None,
                     };
                     if let Some((rest, mut calls)) = tool_end {
+                        if p.tools == Some(crate::tools::Format::Muse) {
+                            crate::tools::type_arguments(&p.tool_defs, &mut calls);
+                        }
                         if !p.parallel {
                             calls.truncate(1);
                         }

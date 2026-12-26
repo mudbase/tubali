@@ -7,6 +7,10 @@
 //! - Harmony (gpt-oss): every message has a header, `<|channel|>analysis<|message|>...`.
 //!   The analysis channel is reasoning, the final channel is the answer, and a message
 //!   addressed `to=functions.NAME` is a tool call whose body is the arguments.
+//! - Muse (Meta's Muse Glimmer and Muse Spark): every message has a recipient,
+//!   `<|start|>assistant to=self<|message|>...`. Messages to `self` are reasoning, to
+//!   `user` or `commentary` the answer, and to any other name a tool call whose body is
+//!   `<atem:function_calls>` markup.
 //!
 //! The parser works on streamed text: it gives out what it is sure of and holds back
 //! only an ending that may be the start of a marker.
@@ -19,11 +23,15 @@ pub enum Style {
     Plain,
     Think,
     Harmony,
+    Muse,
 }
 
 /// The reply style of a chat template.
 pub fn style_for(template: &str) -> Style {
-    if template.contains("<|channel|>") && template.contains("<|message|>") {
+    if template.contains("<atem:function_calls>") || (template.contains("to=self") && template.contains("<|message|>"))
+    {
+        Style::Muse
+    } else if template.contains("<|channel|>") && template.contains("<|message|>") {
         Style::Harmony
     } else if template.contains("</think>") {
         Style::Think
@@ -92,8 +100,8 @@ impl ReplyStream {
         ReplyStream {
             style,
             buf: String::new(),
-            // a harmony reply starts with a header (the prompt ends with "<|start|>assistant")
-            open: style == Style::Harmony || thinking_open,
+            // a harmony or Muse reply starts with a header (the prompt ends with "<|start|>assistant")
+            open: matches!(style, Style::Harmony | Style::Muse) || thinking_open,
             at_start: !thinking_open,
             skip_ws: false,
             channel: Channel::Content,
@@ -118,7 +126,7 @@ impl ReplyStream {
                 }
             }
             Style::Think => self.think(&mut out, false),
-            Style::Harmony => self.harmony(&mut out, false),
+            Style::Harmony | Style::Muse => self.harmony(&mut out, false),
         }
         out
     }
@@ -133,7 +141,7 @@ impl ReplyStream {
                 }
             }
             Style::Think => self.think(&mut out, true),
-            Style::Harmony => {
+            Style::Harmony | Style::Muse => {
                 self.harmony(&mut out, true);
                 self.end_message();
             }
@@ -207,7 +215,7 @@ impl ReplyStream {
                     Some(i) => {
                         let header = self.buf[..i].to_string();
                         self.buf.drain(..i + H_MESSAGE.len());
-                        self.channel = parse_header(&header);
+                        self.channel = parse_header(&header, self.style);
                         self.open = false;
                         continue;
                     }
@@ -217,6 +225,8 @@ impl ReplyStream {
                         let header_like = t.is_empty()
                             || t.starts_with(H_CHANNEL)
                             || t.starts_with(H_START)
+                            || t.starts_with(H_MESSAGE)
+                            || H_MESSAGE.starts_with(t)
                             || t.starts_with("to=")
                             || t.starts_with("assistant")
                             || H_CHANNEL.starts_with(t)
@@ -273,9 +283,14 @@ impl ReplyStream {
     fn end_message(&mut self) {
         if let Channel::Tool(name) = &self.channel {
             let args = self.args.trim();
-            let arguments = match serde_json::from_str::<serde_json::Value>(args) {
-                Ok(v) => v.to_string(),
-                Err(_) => args.to_string(),
+            let arguments = if self.style == Style::Muse {
+                // values stay text here; `tools::type_arguments` reads them by the schema
+                crate::tools::atem_arguments(args).to_string()
+            } else {
+                match serde_json::from_str::<serde_json::Value>(args) {
+                    Ok(v) => v.to_string(),
+                    Err(_) => args.to_string(),
+                }
             };
             self.calls.push(Call { name: name.clone(), arguments });
         }
@@ -285,12 +300,20 @@ impl ReplyStream {
 }
 
 /// A harmony header: `assistant to=functions.x<|channel|>commentary json`, or
-/// `<|channel|>analysis`, and so on.
-fn parse_header(h: &str) -> Channel {
+/// `<|channel|>analysis`, and so on. A Muse header: ` to=self`, `assistant to=user`,
+/// `assistant to=get_weather`.
+fn parse_header(h: &str, style: Style) -> Channel {
     if let Some(i) = h.find("to=") {
         let rest = &h[i + 3..];
         let end = rest.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(rest.len());
         let to = &rest[..end];
+        if style == Style::Muse {
+            return match to {
+                "self" => Channel::Reasoning,
+                "user" | "commentary" | "" => Channel::Content,
+                name => Channel::Tool(name.to_string()),
+            };
+        }
         if let Some(name) = to.strip_prefix("functions.") {
             if !name.is_empty() {
                 return Channel::Tool(name.to_string());
@@ -419,5 +442,39 @@ mod tests {
         assert_eq!(style_for("<|start|>{{ x }}<|channel|>final<|message|>"), Style::Harmony);
         assert_eq!(style_for("{% if x %}<think>\n\n</think>{% endif %}"), Style::Think);
         assert_eq!(style_for("<|im_start|>"), Style::Plain);
+    }
+
+    #[test]
+    fn muse_recipients_and_calls() {
+        // the prompt ends with "<|start|>assistant"; <|eom|> is a control token and not shown
+        check(
+            Style::Muse,
+            false,
+            " to=self<|message|>User asks 2+2.<|start|>assistant to=user<|message|>It is 4.",
+            ("User asks 2+2.", "It is 4.", vec![]),
+        );
+        // no recipient: the answer
+        check(Style::Muse, false, "<|message|>Hi!", ("", "Hi!", vec![]));
+        check(
+            Style::Muse,
+            false,
+            " to=self<|message|>Need weather.<|start|>assistant to=commentary<|message|>Checking.<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            (
+                "Need weather.",
+                "Checking.",
+                vec![Call { name: "get_weather".into(), arguments: "{\"city\":\"Paris\",\"days\":\"3\"}".into() }],
+            ),
+        );
+        let tpl = "<|start|>assistant to=self<|message|>{{ r }}<|eom|><atem:function_calls>";
+        assert_eq!(style_for(tpl), Style::Muse);
+        // argument types come from the tool's schema
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "code": {"type": "string"}}}}})];
+        let mut calls = vec![Call {
+            name: "get_weather".into(),
+            arguments: "{\"city\":\"Paris\",\"days\":\"3\",\"code\":\"75\"}".into(),
+        }];
+        crate::tools::type_arguments(&tools, &mut calls);
+        assert_eq!(calls[0].arguments, "{\"city\":\"Paris\",\"days\":3,\"code\":\"75\"}");
     }
 }

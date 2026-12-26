@@ -3,7 +3,7 @@
 ## Unreleased
 
 Models and formats
-- New architectures: Gemma 3 (sliding-window layers with their own rope, post norms, GELU), Phi-3, Phi-3.5 and Phi-4 (fused matrices, LongRoPE, partial rotary) and gpt-oss (attention sinks, alternating sliding window, YaRN, biases on every expert, top-k-then-softmax routing). Each matches llama.cpp on synthetic models in several formats
+- New architectures: Gemma 3 (sliding-window layers with their own rope, post norms, GELU), Phi-3, Phi-3.5 and Phi-4 (fused matrices, LongRoPE, partial rotary), gpt-oss (attention sinks, alternating sliding window, YaRN, biases on every expert, top-k-then-softmax routing) and Meta's Muse Glimmer 1.5 (normalized embeddings, a sigmoid gate on the attention output, rope only in the sliding-window layers, logit multiplier). Each matches llama.cpp on synthetic models in several formats
 - New formats: MXFP4 (gpt-oss), IQ4_NL, IQ4_XS and the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S (IQ2_M files), IQ3_XXS and IQ3_S (IQ3_M files). The i-quants and IQ4_XS compute an exact integer per block, like the K-quants
 - RoPE scaling: YaRN and LongRoPE, computed as ggml does, and a separate rope for sliding-window layers
 - Sliding-window layers keep a ring of KV (the window plus one step) instead of every position: Gemma 3 at long contexts needs about a sixth of the KV memory. Results are bit-identical to keeping everything
@@ -12,13 +12,14 @@ Speed
 - Prompts: VNNI and AVX2 batch kernels for the K-quants that unpack each block once for many tokens, and flash-style attention. Granite reads prompts at 314 to 338 tokens/s on 2 vCPUs (llama.cpp 162 to 171 by default, 246 to 334 with repacking off)
 - One arithmetic for the K-quants on every path (scalar, AVX2, VNNI, NEON): each block's exact integer sums, then the same float steps. Batches and single tokens, and x86 and ARM, give the same bits
 - Speculative decoding with a draft model (`--model-draft`, `engine.model_draft`): a small model of the same family proposes tokens and the model checks them in one step. It shares the model's threads, stops when unsure (`--draft-p-min`), and drafts only as much as its measured cost and keep rate pay for. Greedy output is identical with and without it
+- Q5_0 (which Gemma 3 files use for tensors whose width is not a multiple of 256) gets AVX2, VNNI and NEON kernels, single and batched; it was scalar
 - ARM64: NEON kernels for the common formats (with the dot-product instructions when present), attention and activations. A Q4_K_M model gives the same logits bit for bit on ARM as on x86. CI tests on ARM runners; releases get an ARM64 binary
 
 Server
 - Prompt caching: a tenant's finished requests keep their KV, and a new request that starts the same way (a system prompt, earlier turns of a chat) skips that part. Entries never cross tenants. `prompt_cache` (default 32 entries), `usage.prompt_tokens_details.cached_tokens`
 - Structured output: `response_format` (`json_object`, `json_schema`), `json_schema` and GBNF `grammar`, enforced while sampling
-- Tool calling: `tools`, `tool_choice` (`auto`, `none`, `required`, a named function) and `parallel_tool_calls`, in the format the model was trained on (Hermes, Granite, Mistral, Llama 3, gpt-oss) or, for templates without tools, a generic JSON format held by a grammar
-- Reasoning goes to `reasoning_content`: `<think>` blocks and gpt-oss's analysis channel. `reasoning_format: "none"` keeps it in the text; `reasoning_effort` and `chat_template_kwargs` reach the template
+- Tool calling: `tools`, `tool_choice` (`auto`, `none`, `required`, a named function) and `parallel_tool_calls`, in the format the model was trained on (Hermes, Granite, Mistral, Llama 3, gpt-oss, Muse) or, for templates without tools, a generic JSON format held by a grammar
+- Reasoning goes to `reasoning_content`: `<think>` blocks, gpt-oss's analysis channel and Muse messages to `self`. `reasoning_format: "none"` keeps it in the text; `reasoning_effort` and `chat_template_kwargs` reach the template
 - `/v1/embeddings` (mean, last-token and CLS pooling, `dimensions`, base64) and `/v1/rerank` (classifier heads, rerank templates, or a yes/no judge prompt)
 - 8-bit KV cache (`--kv-type q8`, `engine.kv_type`): about half the memory per token
 - gpt-oss's tokenizer (o200k) and chat format (harmony)

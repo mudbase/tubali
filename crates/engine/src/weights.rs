@@ -177,6 +177,8 @@ pub struct Layer {
     pub ffn_post_norm: Option<Vec<f32>>,
     /// A learned logit per query head that joins each softmax (gpt-oss).
     pub sinks: Option<Vec<f32>>,
+    /// Gate on the attention output, `out * sigmoid(gate . x)` (Muse Glimmer).
+    pub attn_gate: Option<Tensor>,
     pub ffn: Ffn,
 }
 
@@ -371,10 +373,14 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         } else {
             (
                 l.vec(&n("ffn_norm.weight"))?.or(match cfg.arch.as_str() {
-                    "gemma3" => None,
+                    "gemma3" | "muse-glimmer" => None,
                     _ => l.vec(&n("post_attention_norm.weight"))?,
                 }),
-                if cfg.arch == "gemma3" { l.vec(&n("post_attention_norm.weight"))? } else { None },
+                if matches!(cfg.arch.as_str(), "gemma3" | "muse-glimmer") {
+                    l.vec(&n("post_attention_norm.weight"))?
+                } else {
+                    None
+                },
             )
         };
         let ffn_norm = ffn_norm.ok_or_else(|| Error::Format(format!("missing blk.{i}.ffn_norm")))?;
@@ -497,6 +503,7 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
             ffn_norm,
             ffn_post_norm: l.vec(&n("post_ffw_norm.weight"))?,
             sinks,
+            attn_gate: l.opt(&n("attn_gate.weight"))?,
             ffn,
         });
     }

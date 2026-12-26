@@ -107,6 +107,8 @@ pub struct Config {
     pub n_swa: usize,
     /// Which layers use the sliding window.
     pub swa: Vec<bool>,
+    /// Layers without rotary positions (Muse Glimmer's full-attention layers).
+    pub nope: Vec<bool>,
     pub qk_norm: QkNorm,
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -122,6 +124,12 @@ pub struct Config {
     /// Logits become `cap * tanh(logits / cap)` (0: off).
     pub final_softcap: f32,
     pub embed_scale: f32,
+    /// RMS-normalize the embeddings, with no weight (Muse Glimmer).
+    pub embed_norm: bool,
+    /// Epsilon of the post-attention and post-feed-forward norms.
+    pub post_norm_eps: f32,
+    /// Logits are multiplied by this (0: off; Muse Glimmer).
+    pub logit_mul: f32,
     pub residual_scale: f32,
     pub attn_scale: f32,
     pub logit_scale: f32,
@@ -150,6 +158,7 @@ impl Default for Config {
             rope_swa: Rope::default(),
             n_swa: 0,
             swa: vec![false],
+            nope: vec![false],
             qk_norm: QkNorm::None,
             n_expert: 0,
             n_expert_used: 0,
@@ -162,6 +171,9 @@ impl Default for Config {
             glu_exp: Glu::Silu,
             final_softcap: 0.0,
             embed_scale: 0.0,
+            embed_norm: false,
+            post_norm_eps: 1e-5,
+            logit_mul: 0.0,
             residual_scale: 0.0,
             attn_scale: 0.125,
             logit_scale: 0.0,
@@ -184,6 +196,7 @@ const SUPPORTED: &[&str] = &[
     "gemma3",
     "phi3",
     "gpt-oss",
+    "muse-glimmer",
 ];
 
 impl Config {
@@ -233,7 +246,7 @@ impl Config {
             _ => RopeStyle::Interleaved,
         };
         let qk_norm = match arch.as_str() {
-            "qwen3" | "qwen3moe" | "gemma3" => QkNorm::PerHead,
+            "qwen3" | "qwen3moe" | "gemma3" | "muse-glimmer" => QkNorm::PerHead,
             "olmoe" => QkNorm::Full,
             _ => QkNorm::None,
         };
@@ -298,7 +311,7 @@ impl Config {
         // Sliding-window layers: gpt-oss alternates (even layers slide); Gemma 3 slides five
         // layers in six. A per-layer array in the file overrides the pattern.
         let n_swa = match arch.as_str() {
-            "gemma3" | "gpt-oss" => g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize,
+            "gemma3" | "gpt-oss" | "muse-glimmer" => g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize,
             // llama.cpp turns Phi-3's window off (the converted files describe it wrongly)
             _ => 0,
         };
@@ -314,7 +327,11 @@ impl Config {
                     None
                 }
                 Some(v) => v.as_u64().map(|x| x as usize),
-                None => Some(if arch == "gpt-oss" { 2 } else { 6 }),
+                None => Some(match arch.as_str() {
+                    "gpt-oss" => 2,
+                    "muse-glimmer" => 4,
+                    _ => 6,
+                }),
             };
             if let Some(p) = pattern {
                 for (il, s) in swa.iter_mut().enumerate() {
@@ -329,6 +346,11 @@ impl Config {
                 rope_swa.base = f32k("rope.freq_base_swa").unwrap_or(rope.base);
             }
         }
+        // Muse Glimmer rotates positions only in its sliding-window layers
+        let nope: Vec<bool> = match arch.as_str() {
+            "muse-glimmer" => swa.iter().map(|&w| !w).collect(),
+            _ => vec![false; n_layer],
+        };
         let (glu, glu_exp) = match arch.as_str() {
             "gemma3" => (Glu::Gelu, Glu::Gelu),
             "gpt-oss" => (Glu::Silu, Glu::SwigluOai { alpha: 1.702, limit: 7.0 }),
@@ -361,6 +383,7 @@ impl Config {
             rope_swa,
             n_swa,
             swa,
+            nope,
             qk_norm,
             n_expert,
             n_expert_used,
@@ -376,9 +399,16 @@ impl Config {
                 "gemma3" => (n_embd as f32).sqrt(),
                 _ => f32k("embedding_scale").unwrap_or(0.0),
             },
+            embed_norm: arch == "muse-glimmer",
+            post_norm_eps: if arch == "muse-glimmer" {
+                1e-8
+            } else {
+                g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6) as f32
+            },
+            logit_mul: if arch == "muse-glimmer" { f32k("logit_scale").unwrap_or(0.0) } else { 0.0 },
             residual_scale: g.get_f64(&k("residual_scale")).unwrap_or(0.0) as f32,
             attn_scale,
-            logit_scale: g.get_f64(&k("logit_scale")).unwrap_or(0.0) as f32,
+            logit_scale: if arch == "muse-glimmer" { 0.0 } else { g.get_f64(&k("logit_scale")).unwrap_or(0.0) as f32 },
             pooling: match g.get_u64(&k("pooling_type")) {
                 Some(1) => Pooling::Mean,
                 Some(2) => Pooling::Cls,

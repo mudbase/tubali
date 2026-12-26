@@ -175,7 +175,7 @@ mod tests {
                 src.push(f);
             }
         }
-        src.extend_from_slice(&[0.0, -0.0, 1e-8, 6.1e-5, 65504.0, 65520.0, 1e9, -3.14159]);
+        src.extend_from_slice(&[0.0, -0.0, 1e-8, 6.1e-5, 65504.0, 65520.0, 1e9, -3.25]);
         let mut hw = vec![0u16; src.len()];
         f32_slice_to_f16(&src, &mut hw);
         for (i, &f) in src.iter().enumerate() {
@@ -187,6 +187,6 @@ mod tests {
     fn bf16_basics() {
         assert_eq!(bf16_to_f32(f32_to_bf16(1.0)), 1.0);
         assert_eq!(bf16_to_f32(f32_to_bf16(-2.5)), -2.5);
-        assert!((bf16_to_f32(f32_to_bf16(3.14159)) - 3.14159).abs() < 0.02);
+        assert!((bf16_to_f32(f32_to_bf16(3.25)) - 3.25).abs() < 0.02);
     }
 }

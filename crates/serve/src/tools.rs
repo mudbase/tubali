@@ -23,6 +23,9 @@ use serde_json::{json, Value};
 pub enum Format {
     /// gpt-oss: calls are messages addressed `to=functions.NAME` (see `reply.rs`).
     Harmony,
+    /// Muse Glimmer and Muse Spark: calls are messages addressed `to=NAME` holding
+    /// `<atem:function_calls>` markup (see `reply.rs`).
+    Muse,
     Hermes,
     Granite,
     Mistral,
@@ -32,7 +35,9 @@ pub enum Format {
 
 /// The tool-call format a chat template's model uses.
 pub fn detect(template: &str) -> Format {
-    if template.contains("<|channel|>") && template.contains("functions.") {
+    if template.contains("<atem:function_calls>") {
+        Format::Muse
+    } else if template.contains("<|channel|>") && template.contains("functions.") {
         Format::Harmony
     } else if template.contains("<tool_call>") {
         Format::Hermes
@@ -100,7 +105,7 @@ pub fn markers(f: Format) -> &'static [&'static str] {
         Format::Granite => &["<|tool_call|>", "<tool_call>"],
         Format::Mistral => &["[TOOL_CALLS]"],
         Format::Llama3 => &["<|python_tag|>"],
-        Format::Generic | Format::Harmony => &[],
+        Format::Generic | Format::Harmony | Format::Muse => &[],
     }
 }
 
@@ -254,8 +259,8 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         _ => None,
     };
     let forced = matches!(choice, Choice::Required | Choice::Named(_));
-    if (!forced && f != Format::Generic) || f == Format::Harmony {
-        // a harmony reply reasons first; its calls are read from the message headers
+    if (!forced && f != Format::Generic) || matches!(f, Format::Harmony | Format::Muse) {
+        // a harmony or Muse reply reasons first; its calls are read from the message headers
         return Ok(None);
     }
     let one = call_schema(tools, only, if f == Format::Llama3 { "parameters" } else { "arguments" })?;
@@ -267,7 +272,7 @@ pub fn grammar(f: Format, tools: &[Value], choice: &Choice, parallel: bool) -> R
         Format::Granite => schema_grammar_wrapped(&many, "<|tool_call|>", "", 1, "")?,
         Format::Mistral => schema_grammar_wrapped(&many, "[TOOL_CALLS]", "", 1, "")?,
         Format::Llama3 => schema_grammar(&one)?,
-        Format::Harmony => unreachable!(),
+        Format::Harmony | Format::Muse => unreachable!(),
         Format::Generic => {
             let calls = json!({"type": "object", "properties": {"tool_calls": many}, "required": ["tool_calls"], "additionalProperties": false});
             let schema = if forced {
@@ -338,6 +343,78 @@ pub fn render_calls(f: Format, calls: &[Value]) -> String {
             })
             .collect::<Vec<_>>()
             .join(""),
+        Format::Muse => parsed
+            .iter()
+            .map(|c| {
+                let name = c["name"].as_str().unwrap_or("");
+                let mut s = format!(
+                    "<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n"
+                );
+                if let Some(args) = c["arguments"].as_object() {
+                    for (k, v) in args {
+                        let v = match v {
+                            Value::String(t) => t.clone(),
+                            v => v.to_string(),
+                        };
+                        s.push_str(&format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n"));
+                    }
+                }
+                s.push_str("</atem:invoke>\n</atem:function_calls><|eom|>");
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+    }
+}
+
+/// The arguments in Muse `<atem:function_calls>` markup, every value as its text.
+pub fn atem_arguments(body: &str) -> Value {
+    let mut args = serde_json::Map::new();
+    let open = "<atem:parameter name=\"";
+    let mut rest = body;
+    while let Some(i) = rest.find(open) {
+        rest = &rest[i + open.len()..];
+        let Some(q) = rest.find("\">") else { break };
+        let name = unescape_attr(&rest[..q]);
+        rest = &rest[q + 2..];
+        let end = rest.find("</atem:parameter>").unwrap_or(rest.len());
+        args.insert(name, Value::String(rest[..end].to_string()));
+        rest = &rest[end..];
+    }
+    Value::Object(args)
+}
+
+fn unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Muse calls carry every argument as text; read each one as its parameter's schema says
+/// (text stays text, anything else is read as JSON when it parses).
+pub fn type_arguments(tools: &[Value], calls: &mut [Call]) {
+    for c in calls.iter_mut() {
+        let Ok(Value::Object(mut args)) = serde_json::from_str::<Value>(&c.arguments) else { continue };
+        let params = tools.iter().filter_map(tool_parts).find(|(n, _)| *n == c.name).map(|(_, p)| p.clone());
+        for (k, v) in args.iter_mut() {
+            let Value::String(text) = v else { continue };
+            let schema = params
+                .as_ref()
+                .and_then(|p| p.pointer(&format!("/properties/{}", k.replace('~', "~0").replace('/', "~1"))));
+            let types: Vec<&str> = match schema.and_then(|s| s.get("type")) {
+                Some(Value::String(t)) => vec![t.as_str()],
+                Some(Value::Array(a)) => a.iter().filter_map(|t| t.as_str()).collect(),
+                _ => vec![],
+            };
+            if types == ["string"] {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+                // with no schema, plain words stay text; numbers, objects and the like do not
+                if !parsed.is_string() && (types.is_empty() || types.iter().any(|t| *t != "string")) {
+                    *v = parsed;
+                }
+            }
+        }
+        c.arguments = Value::Object(args).to_string();
     }
 }
 

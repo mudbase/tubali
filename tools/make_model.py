@@ -36,6 +36,9 @@ ARCHES = {
     "phi3": ("phi-3", False, None, False, False, False),
     # gpt-oss: biases everywhere, attention sinks, alternating sliding window, YaRN, expert biases
     "gpt-oss": ("qwen2", True, None, True, False, False),
+    # Muse Glimmer: normalized embeddings, gated attention output, post norms, rope only in
+    # sliding-window layers, logit multiplier and softcap
+    "muse-glimmer": ("qwen2", False, "head", False, False, False),
 }
 
 
@@ -91,7 +94,7 @@ def main():
     vocab_name, moe, qk_norm, biases, shared, granite = ARCHES[a.arch]
     if a.arch == "olmoe":
         a.kv_heads = a.heads  # OLMoE has no grouped-query attention
-    if a.arch == "gemma3":
+    if a.arch in ("gemma3", "muse-glimmer"):
         a.layers = max(a.layers, 4)
     gguf_arch = "llama" if a.arch == "mixtral" else a.arch
     rng = np.random.default_rng(a.seed)
@@ -112,7 +115,8 @@ def main():
     w.add_value_length(hd)
     rope_dim = hd * 3 // 4 if a.arch == "phi3" else hd
     w.add_rope_dimension_count(rope_dim)
-    base = {"llama": 10000.0, "mixtral": 10000.0, "gpt-oss": 150000.0, "phi3": 10000.0}.get(a.arch, 1000000.0)
+    base = {"llama": 10000.0, "mixtral": 10000.0, "gpt-oss": 150000.0, "phi3": 10000.0,
+            "muse-glimmer": 500000.0}.get(a.arch, 1000000.0)
     w.add_rope_freq_base(base)
     w.add_layer_norm_rms_eps(1e-6 if a.arch.startswith("qwen") or a.arch == "gemma3" else 1e-5)
     arch_key = lambda k: f"{gguf_arch}.{k}"  # noqa: E731
@@ -134,6 +138,12 @@ def main():
         w.add_string(arch_key("rope.scaling.type"), "yarn")
         w.add_float32(arch_key("rope.scaling.factor"), 32.0)
         w.add_uint32(arch_key("rope.scaling.original_context_length"), 64)
+    if a.arch == "muse-glimmer":
+        # three sliding-window layers, then one full-attention layer with no rope
+        w.add_uint32(arch_key("attention.sliding_window"), 5)
+        w.add_array(arch_key("attention.sliding_window_pattern"), [i % 4 < 3 for i in range(a.layers)])
+        w.add_float32(arch_key("logit_scale"), 0.1961161345243454)
+        w.add_float32(arch_key("final_logit_softcapping"), 20.0)
     w.add_vocab_size(n_vocab)
     w.add_file_type(gguf.LlamaFileType.ALL_F32 if a.dtype == "f32" else gguf.LlamaFileType.MOSTLY_F16)
     if moe:
@@ -157,6 +167,7 @@ def main():
         return (1.0 + rng.standard_normal(n) * 0.05).astype(np.float32)
 
     w.add_tensor("token_embd.weight", rnd(n_vocab, d, std=0.05 if a.arch == "gemma3" else 0.5))
+    # (Muse Glimmer normalizes the embeddings, so their scale does not matter there)
     w.add_tensor("output_norm.weight", norm(d))
     if a.arch != "gemma3":  # Gemma ties the output to the embeddings
         w.add_tensor("output.weight", rnd(n_vocab, d, std=0.05))
@@ -191,9 +202,11 @@ def main():
             w.add_tensor(p + "post_attention_norm.weight", norm(d))
         else:
             w.add_tensor(p + "ffn_norm.weight", norm(d))
-        if a.arch == "gemma3":
+        if a.arch in ("gemma3", "muse-glimmer"):
             w.add_tensor(p + "post_attention_norm.weight", norm(d))
             w.add_tensor(p + "post_ffw_norm.weight", norm(d))
+        if a.arch == "muse-glimmer":
+            w.add_tensor(p + "attn_gate.weight", rnd(a.heads * hd, d, std=0.1))
         if moe:
             w.add_tensor(p + "ffn_gate_inp.weight", rnd(a.experts, d, std=a.router_std).astype(np.float32))
             w.add_tensor(p + "ffn_gate_exps.weight", rnd(a.experts, a.ff_exp, d, std=0.05))

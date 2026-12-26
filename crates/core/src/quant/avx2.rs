@@ -486,3 +486,40 @@ iq_avx2!(dot_iq2_xs, IQ2_XS);
 iq_avx2!(dot_iq2_s, IQ2_S);
 iq_avx2!(dot_iq3_xxs, IQ3_XXS);
 iq_avx2!(dot_iq3_s, IQ3_S);
+
+// ---------------------------------------------------------------- Q5_0
+
+/// The 32 signed values of a Q5_0 block (`(nibble | high bit << 4) - 16`), as bytes: a
+/// value whose high bit is clear is `nibble - 16`, which is `nibble | 0xF0` as a byte.
+#[inline(always)]
+pub(super) unsafe fn q5_0_values(x: *const u8) -> __m256i {
+    let tmp = _mm_loadu_si128(x.add(6) as *const __m128i);
+    let nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp), _mm256_set1_epi8(0x0f));
+    // byte j of `bits` is 0xFF when bit j of qh is set
+    let qh = rd32(x.add(2)) as i32;
+    let shuf = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
+    let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(qh), shuf);
+    let bits =
+        _mm256_cmpeq_epi8(_mm256_or_si256(bytes, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe)), _mm256_set1_epi64x(-1));
+    _mm256_or_si256(nib, _mm256_andnot_si256(bits, _mm256_set1_epi8(0xF0u8 as i8)))
+}
+
+/// Q5_0 against Q8 activations, with the lane structure of [`dot_q4_0`].
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q5_0(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    for i in 0..n / 32 {
+        let x = w.add(i * 22);
+        let y = a.add(i * 40);
+        let d = _mm256_set1_ps(f16_to_f32(rd16(x)) * rdf32(y));
+        let qx = q5_0_values(x);
+        let qy = _mm256_loadu_si256(y.add(8) as *const __m256i);
+        if i & 1 == 0 {
+            acc0 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc0);
+        } else {
+            acc1 = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc1);
+        }
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
+}

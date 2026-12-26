@@ -261,6 +261,8 @@ struct Scratch {
     k: Vec<f32>,
     v: Vec<f32>,
     att: Vec<f32>,
+    /// Attention output gates (t * natt).
+    gate: Vec<f32>,
     proj: Vec<f32>,
     g: Vec<f32>,
     u: Vec<f32>,
@@ -293,6 +295,7 @@ impl Scratch {
             k: vec![0.0; t * nk],
             v: vec![0.0; t * nv],
             att: vec![0.0; t * natt],
+            gate: if cfg.arch == "muse-glimmer" { vec![0.0; t * natt] } else { Vec::new() },
             proj: vec![0.0; t * d.max(1)],
             g: vec![0.0; t * ff],
             u: vec![0.0; t * ff],
@@ -405,6 +408,13 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> f32 {
         out[i] = x[i] * inv * w[i];
     }
     inv
+}
+
+/// RMS norm with no weight.
+fn rmsnorm_plain(x: &mut [f32], eps: f32) {
+    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
+    x.iter_mut().for_each(|v| *v *= inv);
 }
 
 fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
@@ -872,6 +882,9 @@ impl Engine {
             if cfg.embed_scale != 0.0 {
                 s.x[r * d..(r + 1) * d].iter_mut().for_each(|v| *v *= cfg.embed_scale);
             }
+            if cfg.embed_norm {
+                rmsnorm_plain(&mut s.x[r * d..(r + 1) * d], eps);
+            }
         }
         // Rotary tables for each row's position (one set per rope table)
         let half = cfg.rope_dim / 2;
@@ -957,7 +970,8 @@ impl Engine {
                 }
             }
             let rbase = layer_rope[l] * t * half;
-            for r in 0..t {
+            let nope = cfg.nope.get(l).copied().unwrap_or(false);
+            for r in (0..t).filter(|_| !nope) {
                 let o = rbase + r * half;
                 let (c, sn) = (&s.cos[o..o + half], &s.sin[o..o + half]);
                 for h in 0..nh {
@@ -984,11 +998,18 @@ impl Engine {
                 });
             }
             lap!(3);
+            if let Some(gate) = &lw.attn_gate {
+                // out *= sigmoid(gate . x), x the normalized layer input
+                project(pool, gate, &s.xn, t, d, &mut s.a, &mut s.gate, natt)?;
+                for (o, &g) in s.att[..t * natt].iter_mut().zip(&s.gate[..t * natt]) {
+                    *o *= 1.0 / (1.0 + attn::exp_s(-g));
+                }
+            }
             project(pool, &lw.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
             add_bias(&mut s.proj, &lw.bo, t, d);
             if let Some(pn) = &lw.attn_post_norm {
                 for r in 0..t {
-                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, eps);
+                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, cfg.post_norm_eps);
                 }
             }
             for i in 0..t * d {
@@ -1283,7 +1304,7 @@ impl Engine {
             }
             if let Some(pn) = &lw.ffn_post_norm {
                 for r in 0..t {
-                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, eps);
+                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, cfg.post_norm_eps);
                 }
             }
             for i in 0..t * d {
@@ -1327,6 +1348,9 @@ impl Engine {
             project(pool, &w.output, &xl, want.len(), d, &mut s.a, &mut logits, nvocab)?;
             if cfg.logit_scale != 0.0 {
                 logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
+            }
+            if cfg.logit_mul != 0.0 {
+                logits.iter_mut().for_each(|v| *v *= cfg.logit_mul);
             }
             if cfg.final_softcap != 0.0 {
                 let cap = cfg.final_softcap;

@@ -65,6 +65,7 @@ const K_Q8_0: u8 = 0;
 const K_Q4_0: u8 = 1;
 const K_IQ4_NL: u8 = 2;
 const K_MXFP4: u8 = 3;
+const K_Q5_0: u8 = 4;
 
 /// Weight block `i` of a row of kind `K`: its scale and 32 signed weights.
 #[inline(always)]
@@ -72,6 +73,10 @@ unsafe fn block<const K: u8>(wr: *const u8, i: usize) -> (f32, __m256i) {
     match K {
         K_Q8_0 => q8_0_block(wr, i),
         K_Q4_0 => q4_0_block(wr, i),
+        K_Q5_0 => {
+            let x = wr.add(i * 22);
+            (f16_to_f32(rd16(x)), super::avx2::q5_0_values(x))
+        }
         K_IQ4_NL => {
             let x = wr.add(i * 18);
             let t = _mm_loadu_si128(super::scalar::KVALUES_IQ4NL.as_ptr() as *const __m128i);
@@ -347,4 +352,40 @@ pub unsafe fn gemm_mxfp4_vnni(
     r1: usize,
 ) {
     gemm_q0_vnni::<K_MXFP4>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_q5_0(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    gemm_q0_avx2::<K_Q5_0>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_q5_0_vnni(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    gemm_q0_vnni::<K_Q5_0>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
 }

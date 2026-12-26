@@ -69,6 +69,7 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             F16 => Some(avx2::dot_f16),
             BF16 => Some(avx2::dot_bf16),
             Q4_0 => Some(avx2::dot_q4_0),
+            Q5_0 => Some(avx2::dot_q5_0),
             Q8_0 => Some(avx2::dot_q8_0),
             Q4_K => Some(kq::dot_q4_k),
             Q5_K => Some(kq::dot_q5_k),
@@ -94,6 +95,7 @@ pub fn dot_fn(ty: GgmlType) -> Result<DotFn> {
             F16 => Some(neon::dot_f16),
             BF16 => Some(neon::dot_bf16),
             Q4_0 => Some(neon::dot_q4_0),
+            Q5_0 => Some(neon::dot_q5_0),
             Q8_0 => Some(neon::dot_q8_0),
             Q4_K => Some(neon::dot_q4_k),
             Q5_K => Some(neon::dot_q5_k),
@@ -442,6 +444,8 @@ pub fn tiled_fn(ty: GgmlType) -> Option<tiled::GemmFn> {
         Q8_0 => tiled::gemm_q8_0,
         Q4_0 if vnni => tiled::gemm_q4_0_vnni,
         Q4_0 => tiled::gemm_q4_0,
+        Q5_0 if vnni => tiled::gemm_q5_0_vnni,
+        Q5_0 => tiled::gemm_q5_0,
         IQ4_NL if vnni => tiled::gemm_iq4_nl_vnni,
         IQ4_NL => tiled::gemm_iq4_nl,
         MXFP4 if vnni => tiled::gemm_mxfp4_vnni,
@@ -699,6 +703,7 @@ mod tests {
             GgmlType::Q6_K,
             GgmlType::Q8_0,
             GgmlType::Q4_0,
+            GgmlType::Q5_0,
             GgmlType::IQ4_NL,
             GgmlType::MXFP4,
             GgmlType::IQ4_XS,
@@ -758,6 +763,7 @@ mod tests {
                         GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
                         GgmlType::Q8_0 => vec![("avx2", tiled::gemm_q8_0, true), ("vnni", tiled::gemm_q8_0_vnni, vnni)],
                         GgmlType::Q4_0 => vec![("avx2", tiled::gemm_q4_0, true), ("vnni", tiled::gemm_q4_0_vnni, vnni)],
+                        GgmlType::Q5_0 => vec![("avx2", tiled::gemm_q5_0, true), ("vnni", tiled::gemm_q5_0_vnni, vnni)],
                         GgmlType::IQ4_NL => {
                             vec![("avx2", tiled::gemm_iq4_nl, true), ("vnni", tiled::gemm_iq4_nl_vnni, vnni)]
                         }
@@ -829,6 +835,7 @@ mod tests {
         for &ty in &[
             GgmlType::Q8_0,
             GgmlType::Q4_0,
+            GgmlType::Q5_0,
             GgmlType::IQ4_NL,
             GgmlType::MXFP4,
             GgmlType::Q4_K,

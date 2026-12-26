@@ -136,7 +136,33 @@ unsafe fn mxfp4_body<I: Isa>(n: usize, w: *const u8, a: *const u8) -> f32 {
     table32::<I, true>(n, w, a)
 }
 
+/// For 16 values, 0x10 where bit j of the 16-bit mask `h` is set (j = lane).
+#[inline(always)]
+unsafe fn high_bits16(h: u16) -> uint8x16_t {
+    let bytes = vcombine_u8(vdup_n_u8(h as u8), vdup_n_u8((h >> 8) as u8));
+    let sel = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+    vandq_u8(vtstq_u8(bytes, sel), vdupq_n_u8(0x10))
+}
+
+#[inline(always)]
+unsafe fn q5_0_body<I: Isa>(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let mut sum = 0f32;
+    let sixteen = vdupq_n_s8(16);
+    for i in 0..n / 32 {
+        let x = w.add(i * 22);
+        let y = a.add(i * 40);
+        let qh = super::scalar::rd32(x.add(2));
+        let (lo, hi) = nibbles(x.add(6));
+        let lo = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, high_bits16(qh as u16))), sixteen);
+        let hi = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(hi, high_bits16((qh >> 16) as u16))), sixteen);
+        let s = isum32::<I>(lo, hi, y.add(8) as *const i8);
+        sum += f16_to_f32(rd16(x)) * rdf32(y) * s as f32;
+    }
+    sum
+}
+
 both!(dot_q8_0, q8_0_body);
+both!(dot_q5_0, q5_0_body);
 both!(dot_q4_0, q4_0_body);
 both!(dot_iq4_nl, iq4_nl_body);
 both!(dot_mxfp4, mxfp4_body);

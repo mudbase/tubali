@@ -119,13 +119,22 @@ The gain is small on a mixture-of-experts model because every token in a step br
 
 ## Correctness
 
-`tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 11 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite MoE, Gemma 3, Phi-3, gpt-oss) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
+`tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 12 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite MoE, Gemma 3, Phi-3, gpt-oss, Muse Glimmer) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
 
 - relative difference of the logits from llama.cpp's: 1e-5 to 6e-4 in F32 (Gemma 3's upper end comes from llama.cpp computing GELU through an f16 table), up to about 3% in quantized formats where llama.cpp rounds activations and probabilities through f16; the top token agrees on almost every position. The test models' sliding windows are 5 tokens, so the 15-token checks cross them; over 200 tokens the differences stay the same
 - streaming experts with only 6 slots gives bit-identical logits to holding the model in memory
 - the last position of a whole-prompt pass is bit-identical to the same position computed one token at a time (batch invariance)
 
 On the real Granite model in F32, the mean KL divergence between Tubali's and llama.cpp's token distributions is 0.00000 (maximum 0.00001) and the top token agrees 100% of the time.
+
+Real models from Hugging Face, against llama.cpp on the same text (the first part of this repository's README), Q4_K_M files:
+
+| Model | Tokens | Mean KL divergence from llama.cpp | Top token agrees | llama.cpp against itself (flash attention on vs off) | Perplexity, Tubali / llama.cpp |
+|---|---|---|---|---|---|
+| Gemma 3 1B instruct | 600 | 0.0062 | 96.3% | 0.0049 | 46.2 / 46.7 |
+| Phi-4-mini instruct | 400 | 0.0059 | 96.8% | 0.0065 | 29.1 / 29.0 |
+
+Both tokenize the text exactly as llama.cpp does. The differences from llama.cpp are the size of llama.cpp's own differences between its two attention paths, which round through f16 in different places.
 
 Across CPUs: for K-quant and i-quant models the logits are bit-identical between the AVX-512 VNNI, AVX2-only (`TUBALI_NO_VNNI=1`) and ARM NEON paths (checked under qemu). Sliding-window rings give bit-identical logits to keeping every position, and a draft model gives the same greedy text as running without one.
 

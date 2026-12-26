@@ -132,6 +132,12 @@ enum Cmd {
         /// Use this Jinja template file instead of the model's.
         #[arg(long)]
         template: Option<PathBuf>,
+        /// Tools as a JSON array (OpenAI format).
+        #[arg(long)]
+        tools: Option<String>,
+        /// More template variables as a JSON object, e.g. '{"reasoning_effort":"low"}'.
+        #[arg(long)]
+        kwargs: Option<String>,
     },
     /// Make a new API key and print the line to put in the server config.
     Keygen {
@@ -354,7 +360,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Template { model, messages, tokens, template } => {
+        Cmd::Template { model, messages, tokens, template, tools, kwargs } => {
             let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
             let msgs: Vec<tubali_serve::chat::Message> =
                 serde_json::from_str(&messages).map_err(|e| format!("messages: {e}"))?;
@@ -364,7 +370,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => tok.chat_template.clone(),
             };
             let tmpl = tubali_serve::chat::ChatTemplate::new(source.as_deref(), &text_of(tok.bos), &text_of(tok.eos))?;
-            let text = tmpl.render(&msgs, true)?;
+            let tools: Option<Vec<serde_json::Value>> = match &tools {
+                Some(t) => Some(serde_json::from_str(t).map_err(|e| format!("tools: {e}"))?),
+                None => None,
+            };
+            let extra: serde_json::Map<String, serde_json::Value> = match &kwargs {
+                Some(k) => serde_json::from_str(k).map_err(|e| format!("kwargs: {e}"))?,
+                None => Default::default(),
+            };
+            let text = tmpl.render_with(&msgs, tools.as_deref(), true, &extra)?;
             println!("{text}");
             if tokens {
                 let ids = tubali_serve::encode_prompt(&tok, &text);

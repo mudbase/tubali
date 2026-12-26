@@ -105,7 +105,7 @@ Endpoints:
 - `POST /v1/chat/completions`, `POST /v1/completions`: OpenAI format, streaming with `"stream": true`. The chat template comes from the model file (Jinja, as Hugging Face renders it). Also:
   - structured output: `response_format` (`json_object` or `json_schema`), a JSON schema or a GBNF grammar, enforced while sampling;
   - tool calling: `tools`, `tool_choice`, `parallel_tool_calls`, in the format the model was trained on;
-  - reasoning (`<think>` blocks, gpt-oss's analysis channel) in `reasoning_content`, apart from the answer;
+  - reasoning (`<think>` blocks, gpt-oss's analysis channel, Muse messages to `self`) in `reasoning_content`, apart from the answer;
   - prompt caching: a customer's request that starts like an earlier one (a system prompt, the earlier turns of a chat) skips that part; never across customers.
 - `POST /v1/embeddings`, `POST /v1/rerank`: embeddings and reranking, with embedding and reranker models or any chat model.
 - `GET /v1/models`, `GET /v1/usage` (the caller's own usage and limits), `GET /health`.
@@ -153,7 +153,7 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 
 ## Supported models
 
-Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
+Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss, Muse Glimmer (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
 
 Not yet: GPUs, DeepSeek's attention (MLA), hybrid models such as Qwen3-Next, Gemma 3n and Gemma 4, vision, Windows and macOS builds.
 
