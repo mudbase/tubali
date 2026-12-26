@@ -4,10 +4,10 @@ Tubali is a Rust workspace of five crates:
 
 | Crate | What it holds |
 |---|---|
-| `tubali-core` | GGUF reader, f16/bf16 conversion, quantized kernels (scalar, AVX2, AVX-512 and tiled batch versions), thread pool, Linux helpers (memory, pressure stall information, cgroups, direct I/O, I/O priority) |
+| `tubali-core` | GGUF reader, f16/bf16 conversion, quantized kernels (scalar, AVX2, AVX-512, VNNI, NEON and batch versions), thread pool, Linux helpers (memory, pressure stall information, cgroups, direct I/O, I/O priority) |
 | `tubali-tokenizer` | Byte-level BPE and SentencePiece tokenizers built from GGUF metadata |
-| `tubali-engine` | Model config, weights, KV cache, expert cache, governor, sampler, the forward pass and the memory plan |
-| `tubali-serve` | HTTP API, chat templates, customers (tenants), scheduler, usage metering |
+| `tubali-engine` | Model config, weights, rope, attention, KV cache, expert cache, governor, sampler, draft models, the forward pass and the memory plan |
+| `tubali-serve` | HTTP API, chat templates, grammars and JSON schemas, tool calls, reasoning, prompt cache, customers (tenants), scheduler, usage metering |
 | `tubali` (cli) | `info`, `tokenize`, `template`, `logits`, `run`, `bench`, `serve`, `keygen` |
 
 ## Memory plan
@@ -15,7 +15,7 @@ Tubali is a Rust workspace of five crates:
 At load, the budget (given with `--budget`, or available memory minus `--reserve`) is split into:
 
 - **trunk**: every tensor that is not an expert (attention, router, norms, embeddings, output). Always in memory.
-- **KV cache**: `kv_tokens` tokens of f16 keys and values, shared by all running sequences.
+- **KV cache**: `kv_tokens` tokens of keys and values (f16, or 8-bit with `kv_type = "q8"`), shared by all running sequences. Sliding-window layers keep a ring per sequence (see Attention), so when the engine knows how many sequences there can be (one for `run` and `bench`; running plus cached requests in the server) it reserves less for them.
 - **buffers**: scratch memory for a batch of `max_batch` tokens.
 - **overhead**: tokenizer tables, code, thread stacks and allocator slack (40 MiB plus 48 bytes per vocabulary entry).
 - **expert slots**: whatever is left.
@@ -47,11 +47,20 @@ With `adaptive` on, a thread checks every 500 ms: available memory, the cgroup's
 
 ## Kernels
 
-- One dot product per quantization type (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K): a scalar reference, and AVX2 + FMA + F16C versions ported from ggml. Each is tested against the dequantized reference.
-- Activations are quantized per row: to 40-byte Q8 blocks (scale and scaled sum rounded through f16, as ggml does) for the 32-value formats, or to ggml's 292-byte Q8_K blocks for the K formats.
-- **Batches.** For three or more activation rows, Q4_K and Q6_K use tiled kernels: each weight block is unpacked once and used for up to 64 rows. AVX-512 versions process two 32-byte chunks per instruction and fold the integer sums back to eight lanes. They perform exactly the arithmetic of the single-row kernels, so the results are bit-identical.
+- One dot product per quantization type (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4): a scalar reference, AVX2 + FMA + F16C versions on x86 and NEON versions on ARM (with the dot-product instructions when the CPU has them). Each is tested against the dequantized reference.
+- Activations are quantized per row: to 40-byte Q8 blocks (scale and scaled sum rounded through f16, as ggml does) for the 32-value formats, or to ggml's 292-byte Q8_K blocks for the K formats and the i-quants.
+- **One arithmetic.** For the K-quants, the i-quants and IQ4_XS, every kernel computes each 256-value block's sums as exact integers (weights times activations times sub-block scales, and the minimums times the activation sums), then finishes with the same float steps in the same order: `r = s1 * d_w - s2 * dmin_w` with one fused multiply-add, then `acc += r * d_a` with another. The scalar, AVX2, VNNI and NEON kernels and the batch kernels therefore give the same bits, on any CPU and in any batch. A Q4_K_M model gives the same logits on an ARM server as on an x86 one.
+- **Batches.** For many activation rows, the K-quants use band kernels laid out like llama.cpp's: 16 activation rows per vector, 8 weight rows per band, weights unpacked once per chunk and multiplied with VNNI (`vpdpbusd`), or with `maddubs` on AVX2-only CPUs (AMD Zen 2 and 3, as on many cloud servers). Q8_0, Q4_0, IQ4_NL and MXFP4 have tiled kernels that unpack each block once for up to 32 rows. The integer sums are exact, so these agree with the single-row kernels bit for bit.
 - **Prefetching.** Each task asks for its weights 4 KiB ahead of the row it is computing (`_mm_prefetch`). Generation mostly waits for memory, and the hardware prefetcher stops at every 4 KiB page, so without this the kernels stalled at the start of almost every row; with it, Granite generates at 68 to 73 tokens/s on 2 vCPUs instead of 37. `TUBALI_PREFETCH_BYTES` sets the distance.
 - **Batch invariance.** Every (weight row, token) product uses the same arithmetic whatever the batch, and attention, quantization and the expert combination are computed per token. So a request's results do not depend on what else is in its batch. `tools/check_matrix.sh` checks this on every test model.
+
+## Attention
+
+- Keys are stored transposed in chunks of 16 positions, so one vector load holds a dimension of 16 positions, and the scores of 16 positions take one multiply-add per dimension. Values are stored one row per position.
+- Each query walks its chunks with a running maximum, sum and output (the FlashAttention recurrence); nothing the size of the context is stored. Queries sharing a KV head (the heads of a GQA group, and the rows of one sequence in a prompt) share each chunk's loads and conversions. The exponential is Cephes' `expf` written with fused multiply-adds, the same in the scalar, AVX2, AVX-512 and NEON code.
+- Attention sinks (gpt-oss) add one learned logit per head to each softmax.
+- **Sliding windows.** Gemma 3 slides five layers in six over the last 512 or 1024 positions, gpt-oss every second layer over 128. Such a layer keeps a ring of whole chunks: the window plus the most tokens one step adds, since all of a step's keys are stored before its queries attend. Reading through the ring gives the same values as keeping every position, at a fraction of the memory. A cached prompt (prompt caching) is only reused when its ring still holds the window the new request needs.
+- **Rope** is computed as ggml computes it (angles by repeated multiplication, YaRN's blend of interpolated and original frequencies and its magnitude correction, LongRoPE's per-frequency divisors), with a separate table for sliding-window layers when they use a different base.
 
 ## Guessing ahead
 
@@ -61,6 +70,7 @@ Generation normally runs one token per step. Answers often repeat earlier text, 
 - **Only when it pays.** On a dense model a step of a few tokens costs little more than a step of one, because the weights are read once. On a mixture-of-experts model each token picks its own experts: on Granite a step of 2 tokens costs 1.65 times a step of 1, and 4 tokens 2.2 times. The engine times its steps by size and keeps two estimates: how often a first guess is kept, and how often a guess is kept after a kept one. Each step it guesses the number of tokens with the most expected tokens per second, which is often none.
 - **Learning without paying.** While not guessing, the engine still looks up what it would have guessed and checks it against the tokens the model picks. So on text that doesn't repeat it stops guessing without wasting steps to find out, and it starts as soon as the text starts repeating.
 - **In the server** guesses are made while one request is running. With more, the step already shares the weights between requests.
+- **Draft models.** With `--model-draft` (or `model_draft` in the config), a small model of the same family makes the guesses instead of the lookup. It runs on the model's threads, keeps its own sequence in step with the text (dropping what the model rejected and reading what it added), stops a draft when its best token is less likely than `draft_p_min`, and counts its own cost per token, so the planner weighs a draft model's steps against the tokens they save.
 
 ## Server scheduler
 
@@ -71,4 +81,6 @@ Generation normally runs one token per step. Answers often repeat earlier text, 
 
 ## Tokenizer and chat templates
 
-The tokenizer reproduces llama.cpp's: pre-tokenizer regular expressions per model family, BPE merges by rank, SentencePiece merges by score with byte fallback, and special tokens split out first. It matches llama.cpp on 460 reference cases across 10 vocabularies. Chat templates are the Jinja templates stored in GGUF files, rendered with minijinja the way Hugging Face renders them (trim and strip blocks, Python string methods, `raise_exception`, `strftime_now`). Templates that refuse a system message get it folded into the first user message, as llama.cpp does. 81 of the 89 templates in llama.cpp's collection render; the rest are text-to-speech templates and a few that need inputs a chat request does not have.
+The tokenizer reproduces llama.cpp's: pre-tokenizer regular expressions per model family, BPE merges by rank, SentencePiece merges by score with byte fallback, and special tokens split out first. It matches llama.cpp on 460 reference cases across 10 vocabularies, and the o200k pre-tokenizer (gpt-oss) matches tiktoken's pattern. Chat templates are the Jinja templates stored in GGUF files, rendered with minijinja the way Hugging Face renders them (trim and strip blocks, Python string methods, `raise_exception`, `strftime_now`). Templates that refuse a system message get it folded into the first user message, as llama.cpp does. 81 of the 89 templates in llama.cpp's collection render; the rest are text-to-speech templates and a few that need inputs a chat request does not have.
+
+Replies are split after generation, while streaming: reasoning (`<think>` blocks, gpt-oss's analysis channel) goes to `reasoning_content`, and tool calls are read in the model's own format. Grammars (GBNF, and JSON schemas compiled to GBNF) constrain sampling: the sampler tries the top candidates against the grammar first and masks the whole vocabulary only when none fits.

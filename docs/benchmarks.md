@@ -64,7 +64,19 @@ IBM Granite 3.1 1B-A400M Instruct, Q4_K_M: a 784 MiB file, of which 85 MiB is us
 
 "Killed" means the kernel's out-of-memory killer stopped it. Cache hits count experts already in memory or being read ahead when needed. Prompt speed under a limit: Tubali 131 to 154 tokens/s against llama.cpp's 109 to 134 on the fast disk, 60 to 67 against 45 to 65 on the slow one. At 200 MiB llama.cpp reads about 30 GiB from disk and Tubali 12 GiB.
 
-With everything in memory (the 1200 MiB rows), Tubali generates at 68 to 73 tokens/s against llama.cpp's 38 to 44, and reads prompts at 185 to 191 tokens/s against llama.cpp's 154 to 164 by default and 248 to 257 with repacking off. Generation on a CPU mostly waits for memory: Tubali requests each matrix's weights 4 KiB ahead of the row it is computing, because the hardware prefetcher stops at every 4 KiB page. Version 0.1.0, without that, generated at 37.
+With everything in memory (the 1200 MiB rows), Tubali generates at 68 to 73 tokens/s against llama.cpp's 38 to 44. Prompt speeds in memory come from the current code (next section). Generation on a CPU mostly waits for memory: Tubali requests each matrix's weights 4 KiB ahead of the row it is computing, because the hardware prefetcher stops at every 4 KiB page. Version 0.1.0, without that, generated at 37.
+
+## Prompts
+
+Granite 3.1 1B-A400M Q4_K_M in memory, 2 threads, random tokens, measured one after the other on the same machine (26 December 2026): `tubali bench MODEL --prompt-len N --gen 64 --runs 4 --mode ram --batch 512` against `llama-bench -p 64,512 -n 64 -r 3`, with repacking on (llama.cpp's default) and off.
+
+| | 64-token prompt | 512-token prompt | generation |
+|---|---|---|---|
+| Tubali | 314 to 340 | 330 to 342 | 61 to 72 |
+| llama.cpp, default | 162 | 171 | 41.5 |
+| llama.cpp, repacking off | 246 | 334 | 39.6 |
+
+The CPU (Xeon, 2 vCPUs) has AVX-512 VNNI. Tubali's K-quant batch kernels unpack each weight block once for 16 activation rows at a time and multiply with VNNI; on CPUs with AVX2 only (AMD Zen 2 and 3) they use `maddubs` instead and read prompts at about two thirds of this speed. Attention reads keys in chunks of 16 with a running softmax.
 
 ## Next to a database
 
@@ -107,13 +119,15 @@ The gain is small on a mixture-of-experts model because every token in a step br
 
 ## Correctness
 
-`tools/check_matrix.sh` runs 64 small test models (8 architectures × 8 quantization types, made with `tools/make_model.py` and llama.cpp's quantizer) through both engines:
+`tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 11 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite MoE, Gemma 3, Phi-3, gpt-oss) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
 
-- relative difference of the logits from llama.cpp's: 2e-5 to 1.3e-4 in F32, up to about 2% in quantized formats where llama.cpp uses different batch kernels; the top token agrees on almost every position
+- relative difference of the logits from llama.cpp's: 1e-5 to 6e-4 in F32 (Gemma 3's upper end comes from llama.cpp computing GELU through an f16 table), up to about 3% in quantized formats where llama.cpp rounds activations and probabilities through f16; the top token agrees on almost every position. The test models' sliding windows are 5 tokens, so the 15-token checks cross them; over 200 tokens the differences stay the same
 - streaming experts with only 6 slots gives bit-identical logits to holding the model in memory
 - the last position of a whole-prompt pass is bit-identical to the same position computed one token at a time (batch invariance)
 
 On the real Granite model in F32, the mean KL divergence between Tubali's and llama.cpp's token distributions is 0.00000 (maximum 0.00001) and the top token agrees 100% of the time.
+
+Across CPUs: for K-quant and i-quant models the logits are bit-identical between the AVX-512 VNNI, AVX2-only (`TUBALI_NO_VNNI=1`) and ARM NEON paths (checked under qemu). Sliding-window rings give bit-identical logits to keeping every position, and a draft model gives the same greedy text as running without one.
 
 ## Reproducing
 

@@ -20,6 +20,7 @@
 | `body_limit` | `4M` | Largest request body |
 | `chat_template` | from the model | A Jinja template to use instead |
 | `tenants_file` | none | Where tenants created through the admin API are saved (JSON) |
+| `prompt_cache` | 32 | Finished requests kept so later ones that start the same way skip that part (per tenant; 0 turns it off) |
 | `service_keys` | none | `sha256:` digests of keys a trusted backend uses; it names the tenant in `X-Tubali-Tenant` ([gateway mode](gateway.md)) |
 | `default_tenant` | none | A table of limits for tenants a service key names before they exist; they are then created on first use |
 
@@ -31,6 +32,7 @@
 | `budget` | available memory minus `reserve` | Hard ceiling for weights, KV cache, buffers and expert cache (`"2G"`, `"512M"`) |
 | `mode` | `auto` | `auto`, `ram`, `stream` or `mmap` |
 | `kv_tokens` | 4096 | KV cache tokens shared by all running requests |
+| `kv_type` | `f16` | `f16`, or `q8` for 8-bit keys and values (about half the memory) |
 | `max_batch` | 256 | Most tokens in one step |
 | `io_threads` | 8 | Expert reader threads |
 | `demand_threads` | 3 | Of those, threads kept for reads compute is waiting for |
@@ -41,6 +43,8 @@
 | `prefetch_inflight` | 16 | Most experts being read ahead at once |
 | `draft` | 8 | Most tokens to guess per step from earlier text (speculative decoding); 0 turns it off |
 | `draft_min_ngram` | 3 | Shortest run of repeated tokens whose continuation is guessed |
+| `model_draft` | none | A small model of the same family that makes the guesses instead (it must share the vocabulary) |
+| `draft_p_min` | 0.6 | Stop a draft when the draft model's best token is less likely than this |
 | `prefetch_rate`, `io_rate` | unlimited | Read rate caps (`"200M"` per second) |
 | `io_priority` | `low` | `normal`, `low` or `idle` |
 | `nice` | 0 | CPU nice value for compute threads |
@@ -73,6 +77,8 @@ Tenants come from the config file (fixed while the server runs), from the admin 
 |---|---|---|
 | `POST /v1/chat/completions` | customer | Chat, OpenAI format; `"stream": true` for server-sent events; `stream_options.include_usage` adds a usage event |
 | `POST /v1/completions` | customer | Plain text completion |
+| `POST /v1/embeddings` | customer | Embeddings, OpenAI format: `input` as text, a list, or token ids; `dimensions`; `encoding_format: "base64"`; `pooling` (`mean`, `last`, `cls`) for models whose file doesn't say |
+| `POST /v1/rerank` (also `/rerank`) | customer | Scores `documents` against a `query`, best first (`top_n`, `return_documents`): with a reranker's classifier head or rerank template, or with a chat model asked yes or no |
 | `GET /v1/models` | customer | The served model and its memory plan |
 | `GET /v1/usage` | customer | The caller's usage this month and its limits |
 | `GET /health` | none | Liveness |
@@ -86,7 +92,15 @@ Tenants come from the config file (fixed while the server runs), from the admin 
 | `GET /admin/status` | admin | Running and waiting requests, virtual times, memory, expert cache |
 | `GET /metrics` | admin | Prometheus metrics |
 
-Keys go in `Authorization: Bearer <key>` (or `x-api-key`). With a service key, the tenant goes in `X-Tubali-Tenant`. Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `seed`, `stop` (up to 16 strings), `max_tokens` or `max_completion_tokens`. Not supported yet: `n` above 1, `logprobs`, `echo`, tools.
+Keys go in `Authorization: Bearer <key>` (or `x-api-key`). With a service key, the tenant goes in `X-Tubali-Tenant`. Sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `seed`, `stop` (up to 16 strings), `max_tokens` or `max_completion_tokens`. Not supported yet: `n` above 1, `logprobs`, `echo`.
+
+More request fields:
+
+- **Structured output.** `response_format: {"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": ...}}`, or (llama.cpp's extensions) `json_schema` or a GBNF `grammar`. The output is held to it while sampling, token by token.
+- **Tools.** `tools` (OpenAI function definitions), `tool_choice` (`auto`, `none`, `required` or a named function; the last two make the model call, with arguments that fit the schema) and `parallel_tool_calls`. Calls come back as `tool_calls`, streamed or not, in the format the model was trained on (Hermes and Qwen, Granite, Mistral, Llama 3, gpt-oss). Models whose template knows nothing of tools get them in the system prompt and answer in a JSON format held by a grammar.
+- **Reasoning.** For models that think first (`<think>` blocks, gpt-oss's analysis channel), the thinking goes to `reasoning_content` and the answer to `content`, streamed as `delta.reasoning_content` and `delta.content`. `reasoning_format: "none"` leaves everything in `content`. Earlier assistant turns may carry `reasoning_content` (or `thinking`) back.
+- **Template variables.** `reasoning_effort` (`low`, `medium`, `high` for gpt-oss) and `chat_template_kwargs` (such as `{"enable_thinking": false}` for Qwen3) reach the chat template.
+- **Prompt caching** needs nothing: `usage.prompt_tokens_details.cached_tokens` says how many prompt tokens came from an earlier request of the same customer.
 
 Responses carry the OpenAI fields plus `timings`: `queue_ms`, `time_to_first_token_ms`, `total_ms`, `compute_ms` and `disk_read_bytes`.
 

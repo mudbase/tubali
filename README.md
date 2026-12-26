@@ -31,11 +31,12 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 
 **Correctness.**
 
-- Logits match llama.cpp on 8 architectures and 8 quantization types (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
+- Logits match llama.cpp on 11 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
+- For K-quant and i-quant models the arithmetic is the same on every CPU: an x86 server with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit.
 
-**Prompts** with everything in memory: Tubali reads 185 to 191 tokens/s on Granite, llama.cpp 154 to 164 by default and 248 to 257 with repacking off.
+**Prompts** with everything in memory: Tubali reads 314 to 342 tokens/s on Granite (64- and 512-token prompts), llama.cpp 162 to 171 by default and 246 to 334 with repacking off.
 
 ## Try it on your server
 
@@ -101,7 +102,12 @@ max_tokens = 1024
 
 Endpoints:
 
-- `POST /v1/chat/completions`, `POST /v1/completions`: OpenAI format, streaming with `"stream": true`. The chat template comes from the model file (Jinja, as Hugging Face renders it).
+- `POST /v1/chat/completions`, `POST /v1/completions`: OpenAI format, streaming with `"stream": true`. The chat template comes from the model file (Jinja, as Hugging Face renders it). Also:
+  - structured output: `response_format` (`json_object` or `json_schema`), a JSON schema or a GBNF grammar, enforced while sampling;
+  - tool calling: `tools`, `tool_choice`, `parallel_tool_calls`, in the format the model was trained on;
+  - reasoning (`<think>` blocks, gpt-oss's analysis channel) in `reasoning_content`, apart from the answer;
+  - prompt caching: a customer's request that starts like an earlier one (a system prompt, the earlier turns of a chat) skips that part; never across customers.
+- `POST /v1/embeddings`, `POST /v1/rerank`: embeddings and reranking, with embedding and reranker models or any chat model.
 - `GET /v1/models`, `GET /v1/usage` (the caller's own usage and limits), `GET /health`.
 - `GET /admin/usage`, `GET /admin/usage/log` (per-request records for billing), `GET /admin/status`, `GET /metrics` (Prometheus), with the admin key.
 - `GET/PUT/DELETE /admin/tenants/{id}` and `/admin/tenants/{id}/keys`: add, change and remove customers and their keys while the server runs; saved to `tenants_file`.
@@ -138,22 +144,24 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 - **Memory plan.** At load, the budget is split into the trunk (always resident), KV cache, buffers and expert slots. If the model fits, everything is loaded; if not, experts stream. On a tight budget the batch size shrinks to free room for experts. The plan is printed and reported by `/admin/status`.
 - **Expert cache.** A fixed number of slots in one anonymous memory region. Experts are read with `O_DIRECT` (no page cache) by a pool of reader threads with low I/O priority, optional rate limits, and LRU, LFU or CRF eviction. Computation starts on each expert as soon as it arrives.
 - **Reading ahead.** The routers of the next 3 layers, applied to the current hidden state, guess which experts come next. The engine learns while it runs how often each guess turns out right, and reads ahead only experts likely to be needed, so wrong guesses don't waste the disk or push out experts in use. An expert's three matrices are read in parallel, and a few reader threads are kept for reads compute is waiting on.
-- **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing. On a mixture-of-experts model each guessed token brings its own experts, so on Granite the gain is 3 to 5% when the answer copies from the prompt.
+- **Guessing ahead.** When the last few tokens appeared earlier in the text, what followed them then is guessed to follow now, and the guesses are checked in the same step as the next token (speculative decoding from earlier text). With `--model-draft`, a small model of the same family makes the guesses instead. Greedy output is identical with and without it, and sampling keeps the same distribution. The engine guesses only as many tokens as pay off on that machine and model, and learns how often guesses would be kept even while not guessing. On a mixture-of-experts model each guessed token brings its own experts, so on Granite the gain is 3 to 5% when the answer copies from the prompt.
 - **Adaptive mode.** A governor watches available memory and the kernel's pressure-stall information. Under memory pressure it gives expert slots back; under I/O pressure it slows prefetching.
 - **Prefetching.** Weights are requested 4 KiB ahead of the row being computed, because generation mostly waits for memory and the hardware prefetcher stops at every 4 KiB page.
-- **Kernels.** AVX2 and AVX-512 versions of ggml's quantized dot products (Q4_0 to Q8_0, Q2_K to Q6_K, F16, BF16, F32), with tiled versions for batches. Scalar versions run anywhere.
+- **Kernels.** Dot products for ggml's formats (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4) with AVX2, AVX-512 and VNNI on x86 and NEON on ARM, and batch kernels that unpack each weight block once for many tokens. For the K-quants and i-quants every kernel computes each block's exact integer sums and then the same float steps, so the bits never depend on the CPU or the batch.
+- **Attention.** FlashAttention-style: keys in chunks of 16 positions with a running softmax, nothing the size of the context ever stored, f16 or 8-bit KV cache. Sliding-window layers (Gemma 3, gpt-oss) keep only a ring of recent positions.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.
 
 ## Supported models
 
-Architectures: Llama, Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite, Granite MoE (GGUF files). Streaming needs a mixture-of-experts model; dense models run in memory.
+Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
 
-Not yet: GPUs, IQ quantization types, DeepSeek's attention (MLA), hybrid models such as Qwen3-Next, RoPE scaling (YaRN), speculative decoding, Windows and macOS builds.
+Not yet: GPUs, DeepSeek's attention (MLA), hybrid models such as Qwen3-Next, Gemma 3n and Gemma 4, vision, Windows and macOS builds.
 
 ## Tests and benchmarks
 
 ```sh
 cargo test --release                 # kernels, quantizers, tokenizer (460 reference cases), server
+tools/make_model.py --arch gpt-oss --out t-gpt-oss-f32.gguf   # small random models of each architecture
 tools/check_matrix.sh                # every test model against llama.cpp, plus streaming and batch checks
 bench/limit.sh MODEL 400             # each engine inside a 400 MiB memory limit
 bench/make_db.py                     # the 490 MB SQLite database for the next line
