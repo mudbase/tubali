@@ -399,6 +399,13 @@ pub fn gemm_rows(
         assert!(r1 <= w.rows && a1 <= act.rows);
         let nb = w.cols / w.ty.block_size();
         // Batches: unpack each weight block once for all activations (same results bit for bit).
+        if a1 >= a0 + AMX_MIN {
+            if let Some(f) = amx_fn(w.ty) {
+                // SAFETY: amx_fn checked the CPU features (and the tile permission); as below.
+                unsafe { f(base, rb, nb, act.row_ptr(0), act.stride, a0, a1, out, ldo, r0, r1) };
+                return;
+            }
+        }
         if a1 >= a0 + TILED_MIN {
             if let Some(f) = tiled_fn(w.ty) {
                 // SAFETY: tiled_fn checked the CPU features; rows and activations are in
@@ -435,6 +442,28 @@ pub fn gemm_rows(
         t0 = t1;
     }
 }
+
+/// The AMX batch kernel for `ty`, if the CPU has AMX and `ty` has one.
+#[cfg(target_arch = "x86_64")]
+pub fn amx_fn(ty: GgmlType) -> Option<q32::GemmFn> {
+    use GgmlType::*;
+    if !crate::simd_x86_amx() {
+        return None;
+    }
+    let f: q32::GemmFn = match ty {
+        Q8_0 => q32::gemm_q8_0_amx,
+        Q4_0 => q32::gemm_q4_0_amx,
+        Q5_0 => q32::gemm_q5_0_amx,
+        IQ4_NL => q32::gemm_iq4_nl_amx,
+        MXFP4 => q32::gemm_mxfp4_amx,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// Fewest activations for which the AMX kernels are used (below it, the B tiles cost more
+/// to lay out than they save).
+pub const AMX_MIN: usize = 16;
 
 /// The fastest kernel for many weight rows times one activation row, if `ty` has one.
 #[cfg(target_arch = "x86_64")]
@@ -803,19 +832,36 @@ mod tests {
                 if crate::simd_x86() {
                     let nb = cols / ty.block_size();
                     let vnni = crate::simd_x86_vnni();
+                    let amx = crate::simd_x86_amx();
                     let variants: Vec<(&str, q32::GemmFn, bool)> = match ty {
                         GgmlType::Q4_K => vec![("avx2", kq::gemm_q4_k, true), ("vnni", kq::gemm_q4_k_vnni, vnni)],
                         GgmlType::Q5_K => vec![("avx2", kq::gemm_q5_k, true), ("vnni", kq::gemm_q5_k_vnni, vnni)],
                         GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
-                        GgmlType::Q8_0 => vec![("avx2", q32::gemm_q8_0, true), ("vnni", q32::gemm_q8_0_vnni, vnni)],
-                        GgmlType::Q4_0 => vec![("avx2", q32::gemm_q4_0, true), ("vnni", q32::gemm_q4_0_vnni, vnni)],
-                        GgmlType::Q5_0 => vec![("avx2", q32::gemm_q5_0, true), ("vnni", q32::gemm_q5_0_vnni, vnni)],
-                        GgmlType::IQ4_NL => {
-                            vec![("avx2", q32::gemm_iq4_nl, true), ("vnni", q32::gemm_iq4_nl_vnni, vnni)]
-                        }
-                        GgmlType::MXFP4 => {
-                            vec![("avx2", q32::gemm_mxfp4, true), ("vnni", q32::gemm_mxfp4_vnni, vnni)]
-                        }
+                        GgmlType::Q8_0 => vec![
+                            ("avx2", q32::gemm_q8_0, true),
+                            ("vnni", q32::gemm_q8_0_vnni, vnni),
+                            ("amx", q32::gemm_q8_0_amx, amx),
+                        ],
+                        GgmlType::Q4_0 => vec![
+                            ("avx2", q32::gemm_q4_0, true),
+                            ("vnni", q32::gemm_q4_0_vnni, vnni),
+                            ("amx", q32::gemm_q4_0_amx, amx),
+                        ],
+                        GgmlType::Q5_0 => vec![
+                            ("avx2", q32::gemm_q5_0, true),
+                            ("vnni", q32::gemm_q5_0_vnni, vnni),
+                            ("amx", q32::gemm_q5_0_amx, amx),
+                        ],
+                        GgmlType::IQ4_NL => vec![
+                            ("avx2", q32::gemm_iq4_nl, true),
+                            ("vnni", q32::gemm_iq4_nl_vnni, vnni),
+                            ("amx", q32::gemm_iq4_nl_amx, amx),
+                        ],
+                        GgmlType::MXFP4 => vec![
+                            ("avx2", q32::gemm_mxfp4, true),
+                            ("vnni", q32::gemm_mxfp4_vnni, vnni),
+                            ("amx", q32::gemm_mxfp4_amx, amx),
+                        ],
                         _ => vec![],
                     };
                     for (name, f, on) in variants {

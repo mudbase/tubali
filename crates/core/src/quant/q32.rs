@@ -600,3 +600,228 @@ gemm_entries!(gemm_q4_0, gemm_q4_0_vnni, K_Q4_0);
 gemm_entries!(gemm_q5_0, gemm_q5_0_vnni, K_Q5_0);
 gemm_entries!(gemm_iq4_nl, gemm_iq4_nl_vnni, K_IQ4_NL);
 gemm_entries!(gemm_mxfp4, gemm_mxfp4_vnni, K_MXFP4);
+
+// ================================================================ AMX
+
+/// Tile layout: tmm0/tmm1 hold 16 activations' block (16 x 32 bytes), tmm2/tmm3 16 weight
+/// rows' block in the VNNI layout (8 x 64 bytes: 4 values of each of 16 rows per line),
+/// tmm4/tmm5 the 16 x 16 integer sums. Two of each, for blocks alternately, so the next
+/// block's product runs while the last one is scaled.
+#[repr(C, align(64))]
+struct TileCfg([u8; 64]);
+
+fn tile_cfg() -> TileCfg {
+    let mut c = [0u8; 64];
+    c[0] = 1; // palette 1
+    let mut set = |t: usize, rows: u8, colsb: u16| {
+        c[16 + 2 * t..18 + 2 * t].copy_from_slice(&colsb.to_le_bytes());
+        c[48 + t] = rows;
+    };
+    set(0, 16, 32);
+    set(1, 16, 32);
+    set(2, 8, 64);
+    set(3, 8, 64);
+    set(4, 16, 64);
+    set(5, 16, 64);
+    TileCfg(c)
+}
+
+/// `C = A . B` for one block: 16 activation rows of 32 bytes `sa` apart at `a`, and the
+/// block's B tile at `b`.
+#[inline(always)]
+unsafe fn amx_block<const ODD: bool>(a: *const u8, sa: usize, b: *const u8) {
+    use std::arch::asm;
+    if ODD {
+        asm!(
+            "tileloadd tmm1, [{a} + {sa}*1]",
+            "tileloadd tmm3, [{b} + {sb}*1]",
+            "tilezero tmm5",
+            "tdpbssd tmm5, tmm1, tmm3",
+            a = in(reg) a, sa = in(reg) sa, b = in(reg) b, sb = in(reg) 64usize,
+            options(nostack, readonly)
+        );
+    } else {
+        asm!(
+            "tileloadd tmm0, [{a} + {sa}*1]",
+            "tileloadd tmm2, [{b} + {sb}*1]",
+            "tilezero tmm4",
+            "tdpbssd tmm4, tmm0, tmm2",
+            a = in(reg) a, sa = in(reg) sa, b = in(reg) b, sb = in(reg) 64usize,
+            options(nostack, readonly)
+        );
+    }
+}
+
+/// Store the last block's 16 x 16 sums to `c` (64-byte rows).
+#[inline(always)]
+unsafe fn amx_store<const ODD: bool>(c: *mut i32) {
+    use std::arch::asm;
+    if ODD {
+        asm!("tilestored [{c} + {sc}*1], tmm5", c = in(reg) c, sc = in(reg) 64usize, options(nostack));
+    } else {
+        asm!("tilestored [{c} + {sc}*1], tmm4", c = in(reg) c, sc = in(reg) 64usize, options(nostack));
+    }
+}
+
+/// The float steps for block `i` of 16 activations (`sa` apart at `act`) and 16 rows.
+#[inline(always)]
+unsafe fn amx_scale(acc: &mut [__m512; 16], c: *const i32, dw: __m512, act: *const u8, sa: usize, i: usize) {
+    for (m, am) in acc.iter_mut().enumerate() {
+        let cv = _mm512_load_si512(c.add(m * 16) as *const _);
+        let r = _mm512_mul_ps(_mm512_cvtepi32_ps(cv), dw);
+        *am = _mm512_fmadd_ps(r, _mm512_set1_ps(rdf32(act.add(m * sa + i * 40))), *am);
+    }
+}
+
+/// Lay out block `i` of 16 weight rows (`nn` of them real, `rb` apart at `g`) as a B tile at
+/// `dst`: line k holds values 4k..4k+3 of rows 0..15. Each row's 8 groups of 4 are
+/// transposed 16 rows at a time (two 8 x 8 transposes side by side).
+#[inline(always)]
+unsafe fn amx_b_tile<const K: u8>(g: *const u8, rb: usize, nn: usize, i: usize, dst: *mut u8) {
+    let bs = bsize(K);
+    let row = |n: usize| if n < nn { sblock::<K>(g.add(n * rb + i * bs)) } else { _mm256_setzero_si256() };
+    let x: [__m512i; 8] = std::array::from_fn(|j| join(row(j), row(j + 8)));
+    let t: [__m512i; 8] = std::array::from_fn(|j| {
+        let (a, b) = (x[j & !1], x[j | 1]);
+        if j & 1 == 0 {
+            _mm512_unpacklo_epi32(a, b)
+        } else {
+            _mm512_unpackhi_epi32(a, b)
+        }
+    });
+    // u[2q + h]: (t[4q/2..]) pairs (t0,t2), (t1,t3), (t4,t6), (t5,t7)
+    let u = [
+        _mm512_unpacklo_epi64(t[0], t[2]),
+        _mm512_unpackhi_epi64(t[0], t[2]),
+        _mm512_unpacklo_epi64(t[1], t[3]),
+        _mm512_unpackhi_epi64(t[1], t[3]),
+        _mm512_unpacklo_epi64(t[4], t[6]),
+        _mm512_unpackhi_epi64(t[4], t[6]),
+        _mm512_unpacklo_epi64(t[5], t[7]),
+        _mm512_unpackhi_epi64(t[5], t[7]),
+    ];
+    let lo = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+    let hi = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+    for k in 0..4 {
+        // u[k] holds groups k (lanes 0, 2) and k + 4 (lanes 1, 3) of rows 0-3 and 8-11;
+        // u[k + 4] the same for rows 4-7 and 12-15
+        let (a, b) = (u[k], u[k + 4]);
+        _mm512_store_si512(dst.add(k * 64) as *mut _, _mm512_permutex2var_epi64(a, lo, b));
+        _mm512_store_si512(dst.add((k + 4) * 64) as *mut _, _mm512_permutex2var_epi64(a, hi, b));
+    }
+}
+
+#[inline(always)]
+unsafe fn gemm_amx_body<const K: u8>(
+    w: *const u8,
+    rb: usize,
+    nb: usize,
+    act: *const u8,
+    stride: usize,
+    a0: usize,
+    a1: usize,
+    out: SyncPtr<f32>,
+    ldo: usize,
+    r0: usize,
+    r1: usize,
+) {
+    use std::arch::asm;
+    let bs = bsize(K);
+    let cfg = tile_cfg();
+    asm!("ldtilecfg [{}]", in(reg) cfg.0.as_ptr(), options(nostack, readonly));
+    // B tiles for 16 rows [nb][512], their scales [nb][16], two blocks of sums, and room
+    // for a last, partial group of 16 activations
+    let bsz = nb * 512;
+    let buf = scratch(bsz + nb * 64 + 2048 + 16 * stride);
+    let bt = buf;
+    let dws = buf.add(bsz) as *mut f32;
+    let cb = buf.add(bsz + nb * 64) as *mut i32;
+    let pad = buf.add(bsz + nb * 64 + 2048);
+    let idx = _mm512_mullo_epi32(
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        _mm512_set1_epi32(rb as i32),
+    );
+    let mut n0 = r0;
+    while n0 < r1 {
+        let nn = (r1 - n0).min(16);
+        let g = w.add(n0 * rb);
+        for i in 0..nb {
+            amx_b_tile::<K>(g, rb, nn, i, bt.add(i * 512));
+            let dw = if nn == 16 {
+                scales16::<K>(g, _mm512_add_epi32(idx, _mm512_set1_epi32((i * bs) as i32)))
+            } else {
+                let mut v = [0f32; 16];
+                for (n, vn) in v.iter_mut().enumerate().take(nn) {
+                    *vn = wscale::<K>(g.add(n * rb + i * bs));
+                }
+                _mm512_loadu_ps(v.as_ptr())
+            };
+            _mm512_store_ps(dws.add(i * 16), dw);
+        }
+        let mut t0 = a0;
+        while t0 < a1 {
+            let mm = (a1 - t0).min(16);
+            let ap = if mm == 16 {
+                act.add(t0 * stride)
+            } else {
+                std::ptr::write_bytes(pad, 0, 16 * stride);
+                std::ptr::copy_nonoverlapping(act.add(t0 * stride), pad, mm * stride);
+                pad as *const u8
+            };
+            let mut acc = [_mm512_setzero_ps(); 16];
+            for i in 0..nb {
+                let ai = ap.add(i * 40 + 8);
+                let bi = bt.add(i * 512);
+                if i & 1 == 0 {
+                    amx_block::<false>(ai, stride, bi);
+                } else {
+                    amx_block::<true>(ai, stride, bi);
+                }
+                if i > 0 {
+                    let j = i - 1;
+                    amx_scale(&mut acc, cb.add((j & 1) * 256), _mm512_load_ps(dws.add(j * 16)), ap, stride, j);
+                }
+                if i & 1 == 0 {
+                    amx_store::<false>(cb);
+                } else {
+                    amx_store::<true>(cb.add(256));
+                }
+            }
+            let j = nb - 1;
+            amx_scale(&mut acc, cb.add((j & 1) * 256), _mm512_load_ps(dws.add(j * 16)), ap, stride, j);
+            let mask: u16 = if nn == 16 { 0xffff } else { (1u16 << nn) - 1 };
+            for (m, am) in acc.iter().enumerate().take(mm) {
+                _mm512_mask_storeu_ps(out.add((t0 + m) * ldo + n0), mask, *am);
+            }
+            t0 += 16;
+        }
+        n0 += 16;
+    }
+    asm!("tilerelease", options(nostack, nomem));
+}
+
+macro_rules! amx_entry {
+    ($name:ident, $k:expr) => {
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma,f16c")]
+        pub unsafe fn $name(
+            w: *const u8,
+            rb: usize,
+            nb: usize,
+            act: *const u8,
+            stride: usize,
+            a0: usize,
+            a1: usize,
+            out: SyncPtr<f32>,
+            ldo: usize,
+            r0: usize,
+            r1: usize,
+        ) {
+            gemm_amx_body::<{ $k }>(w, rb, nb, act, stride, a0, a1, out, ldo, r0, r1)
+        }
+    };
+}
+amx_entry!(gemm_q8_0_amx, K_Q8_0);
+amx_entry!(gemm_q4_0_amx, K_Q4_0);
+amx_entry!(gemm_q5_0_amx, K_Q5_0);
+amx_entry!(gemm_iq4_nl_amx, K_IQ4_NL);
+amx_entry!(gemm_mxfp4_amx, K_MXFP4);

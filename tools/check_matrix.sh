@@ -35,6 +35,14 @@ for m in "$DIR"/t-*.gguf; do
 import sys
 a=open('/tmp/t_last.bin','rb').read(); b=open('/tmp/t_all.bin','rb').read()
 sys.exit(0 if a == b[len(b)-len(a):] else 1)"; then line="$line | batch-invariant"; else line="$line | BATCH-DEPENDENT"; fail=1; fi
+  # the same with 48 tokens, so the prompt runs through the large-batch kernels (AMX on Xeons)
+  LONG=$(python3 -c "print(','.join(str((i * 7919) % ($nv - 10) + 5) for i in range(48)))")
+  env $GE $T logits "$m" --tokens "$LONG" --out /tmp/t_llast.bin -t 2 --mode ram 2>/dev/null
+  env $GE $T logits "$m" --tokens "$LONG" --out /tmp/t_lall.bin -t 2 --all --mode ram 2>/dev/null
+  if python3 -c "
+import sys
+a=open('/tmp/t_llast.bin','rb').read(); b=open('/tmp/t_lall.bin','rb').read()
+sys.exit(0 if len(a) > 0 and a == b[len(b)-len(a):] else 1)"; then line="$line | long batch-invariant"; else line="$line | LONG BATCH-DEPENDENT"; fail=1; fi
   if [[ "$ne" != "0" ]]; then
     # streaming with only 6 expert slots must give bit-identical logits to RAM mode
     env $GE $T logits "$m" --tokens "$IDS" --out /tmp/t_stream.bin -t 2 --all --mode stream --cache-slots 6 --ctx 64 2>/tmp/stream_err.txt
