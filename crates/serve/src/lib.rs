@@ -122,6 +122,23 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
         "kv_tokens_total": kv_tokens,
         "memory_plan": engine.plan,
     });
+    let pooling = engine.cfg.pooling;
+    let classifier = engine.has_classifier();
+    // a model's own one-token spellings of yes and no, for ranking with a chat model
+    let ids = |words: [&str; 4]| -> Vec<u32> {
+        let mut v: Vec<u32> = words
+            .iter()
+            .filter_map(|w| {
+                let t = tok.encode(w, false, false);
+                (t.len() == 1).then(|| t[0])
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (yes, no) = (ids(["yes", "Yes", " yes", " Yes"]), ids(["no", "No", " no", " No"]));
+    let yes_no = (!yes.is_empty() && !no.is_empty()).then(|| Arc::new((yes, no)));
     let sched = Arc::new(scheduler::Scheduler::start(
         engine,
         tok.clone(),
@@ -136,6 +153,9 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
         },
     ));
     let state = Arc::new(api::AppState {
+        pooling,
+        classifier,
+        yes_no,
         vocab: std::sync::OnceLock::new(),
         vocab_special: std::sync::OnceLock::new(),
         registry: registry.clone(),

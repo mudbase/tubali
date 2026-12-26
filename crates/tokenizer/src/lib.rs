@@ -74,6 +74,8 @@ pub struct Tokenizer {
     byte_enc: [char; 256],
     spm_byte_tokens: [Option<Token>; 256],
     pub chat_template: Option<String>,
+    /// How a reranker wants a query and a document laid out (`{query}`, `{document}`).
+    pub rerank_template: Option<String>,
 }
 
 fn byte_encoder() -> [char; 256] {
@@ -329,6 +331,7 @@ impl Tokenizer {
             byte_enc,
             spm_byte_tokens,
             chat_template: g.get_str("tokenizer.chat_template").map(str::to_string),
+            rerank_template: g.get_str("tokenizer.chat_template.rerank").map(str::to_string),
         })
     }
 

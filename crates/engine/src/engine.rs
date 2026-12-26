@@ -212,6 +212,8 @@ pub enum Logits {
     Last,
     /// After each of its tokens, in order (to check guessed tokens).
     All,
+    /// The hidden state after the final norm, for each of its tokens (embeddings).
+    Hidden,
 }
 
 impl Logits {
@@ -745,7 +747,8 @@ impl Engine {
     }
 
     /// Run `items` through the model. Returns the logits the items asked for, in item order:
-    /// one vector for `Logits::Last`, one per token for `Logits::All`.
+    /// one vector for `Logits::Last`, one per token for `Logits::All`, and one hidden state
+    /// per token for `Logits::Hidden`.
     pub fn forward(&mut self, items: &mut [BatchItem]) -> Result<Vec<Vec<f32>>> {
         let t0 = Instant::now();
         let n: usize = items.iter().map(|i| i.tokens.len()).sum();
@@ -1218,16 +1221,18 @@ impl Engine {
             lap!(11);
         }
 
-        // Logits for the rows the items asked for
+        // Logits (or hidden states) for the rows the items asked for, in item order
         let mut out_rows = Vec::new();
+        let mut hidden = Vec::new();
         let mut acc = 0;
         for it in items.iter() {
             let start = acc;
             acc += it.tokens.len();
             match it.logits {
                 Logits::None => {}
-                Logits::Last => out_rows.push(acc - 1),
-                Logits::All => out_rows.extend(start..acc),
+                Logits::Last => out_rows.push((acc - 1, false)),
+                Logits::All => out_rows.extend((start..acc).map(|r| (r, false))),
+                Logits::Hidden => out_rows.extend((start..acc).map(|r| (r, true))),
             }
         }
         if out_rows.is_empty() {
@@ -1235,17 +1240,67 @@ impl Engine {
         }
         let no = out_rows.len();
         let mut xo = vec![0f32; no * d];
-        for (i, &r) in out_rows.iter().enumerate() {
+        for (i, &(r, _)) in out_rows.iter().enumerate() {
             rmsnorm(&s.x[r * d..(r + 1) * d], &w.output_norm, eps, &mut xo[i * d..(i + 1) * d]);
         }
+        // rows that want logits go through the output matrix
+        let want: Vec<usize> = (0..no).filter(|&i| !out_rows[i].1).collect();
         let nvocab = w.output.rows();
-        let mut logits = vec![0f32; no * nvocab];
-        project(pool, &w.output, &xo, no, d, &mut s.a, &mut logits, nvocab)?;
-        if cfg.logit_scale != 0.0 {
-            logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
+        let mut logits = Vec::new();
+        if !want.is_empty() {
+            let mut xl = Vec::with_capacity(want.len() * d);
+            for &i in &want {
+                xl.extend_from_slice(&xo[i * d..(i + 1) * d]);
+            }
+            logits = vec![0f32; want.len() * nvocab];
+            project(pool, &w.output, &xl, want.len(), d, &mut s.a, &mut logits, nvocab)?;
+            if cfg.logit_scale != 0.0 {
+                logits.iter_mut().for_each(|v| *v /= cfg.logit_scale);
+            }
         }
         lap!(12);
-        Ok(logits.chunks(nvocab).map(|c| c.to_vec()).collect())
+        let mut li = 0;
+        for (i, &(_, h)) in out_rows.iter().enumerate() {
+            if h {
+                hidden.push(xo[i * d..(i + 1) * d].to_vec());
+            } else {
+                hidden.push(logits[li * nvocab..(li + 1) * nvocab].to_vec());
+                li += 1;
+            }
+        }
+        Ok(hidden)
+    }
+
+    /// Whether the model has a classifier head (rerankers).
+    pub fn has_classifier(&self) -> bool {
+        self.w.cls_out.is_some()
+    }
+
+    /// The classifier head's scores for a pooled state (rerankers), if the model has one.
+    /// Qwen3 rerankers give probabilities (a softmax over their labels), as llama.cpp does.
+    pub fn classify(&self, h: &[f32]) -> Option<Vec<f32>> {
+        let w = self.w.cls_out.as_ref()?;
+        let m = w.mat();
+        if m.cols != h.len() {
+            return None;
+        }
+        let mut act = Act::default();
+        act.quantize(act_kind(m.ty).ok()?, h, 1, m.cols);
+        let mut out = vec![0f32; m.rows];
+        gemm(&self.pool, &m, &act, &mut out, m.rows).ok()?;
+        if let Some(b) = &self.w.cls_out_b {
+            out.iter_mut().zip(b).for_each(|(o, b)| *o += b);
+        }
+        if self.cfg.arch.starts_with("qwen3") {
+            let mx = out.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0;
+            for o in out.iter_mut() {
+                *o = (*o - mx).exp();
+                sum += *o;
+            }
+            out.iter_mut().for_each(|o| *o /= sum);
+        }
+        Some(out)
     }
 
     /// Generate from a prompt with one sequence. `on_token` returns false to stop early.

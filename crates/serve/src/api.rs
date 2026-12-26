@@ -1,7 +1,7 @@
 //! HTTP API: OpenAI-compatible endpoints plus usage, status and metrics.
 
 use crate::chat::{ChatTemplate, Message};
-use crate::scheduler::{Event, Job, Scheduler, Summary};
+use crate::scheduler::{Event, Job, JobKind, Scheduler, Summary};
 use crate::tenants::{now_secs, AuthError, Refusal, Registry, Tenant, TenantUpdate};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -22,6 +22,11 @@ use tubali_engine::SamplingParams;
 use tubali_tokenizer::Tokenizer;
 
 pub struct AppState {
+    /// How the model pools hidden states, whether it has a classifier head (rerankers),
+    /// and its `yes` and `no` tokens (to score with any chat model).
+    pub pooling: tubali_engine::Pooling,
+    pub classifier: bool,
+    pub yes_no: Option<Arc<(Vec<u32>, Vec<u32>)>>,
     /// Token bytes and a trie of them, built for the first constrained request (with and
     /// without control tokens' text).
     pub vocab: std::sync::OnceLock<Arc<crate::grammar::Vocab>>,
@@ -45,6 +50,9 @@ pub fn router(state: Arc<AppState>, body_limit: usize) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
+        .route("/rerank", post(rerank))
         .route("/v1/usage", get(own_usage))
         .route("/admin/usage", get(admin_usage))
         .route("/admin/usage/log", get(usage_log))
@@ -386,6 +394,7 @@ fn submit(
     let (tx, rx) = mpsc::unbounded_channel();
     let id = new_id(st, prefix);
     let job = Job {
+        kind: JobKind::Generate,
         id: id.clone(),
         tenant: tenant.clone(),
         prompt,
@@ -628,6 +637,7 @@ async fn whole_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Respo
     loop {
         match p.rx.recv().await {
             Some(Event::Text(t)) => text.push_str(&t),
+            Some(Event::Vector(_)) => {}
             Some(Event::Done(s)) => {
                 let choice = if chat {
                     let (message, finish) = match p.tools {
@@ -690,6 +700,7 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
         let mut ts = p.tools.map(ToolStream::new);
         while let Some(ev) = p.rx.recv().await {
             let out = match ev {
+                Event::Vector(_) => vec![],
                 Event::Text(t) => {
                     if let Some(ts) = ts.as_mut() {
                         match ts.push(&t) {
@@ -763,6 +774,324 @@ fn stream_response(st: Arc<AppState>, mut p: Prepared, chat: bool) -> Response {
         }
     });
     Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EmbedInput {
+    One(String),
+    Many(Vec<String>),
+    Tokens(Vec<u32>),
+    ManyTokens(Vec<Vec<u32>>),
+}
+
+#[derive(Deserialize)]
+struct EmbeddingRequest {
+    input: EmbedInput,
+    #[allow(dead_code)]
+    model: Option<String>,
+    encoding_format: Option<String>,
+    dimensions: Option<usize>,
+    /// "mean", "last" or "cls", for models whose file does not say (an extension).
+    pooling: Option<String>,
+}
+
+/// Inputs one embeddings or rerank request may carry.
+const MAX_INPUTS: usize = 512;
+
+/// Queue one prompt as an embedding or rank job; the receiver gets its vector.
+fn submit_vector(
+    st: &AppState,
+    tenant: &Arc<Tenant>,
+    prompt: Vec<u32>,
+    kind: JobKind,
+) -> Result<mpsc::UnboundedReceiver<Event>, Response> {
+    if prompt.is_empty() {
+        return Err(bad("an input is empty"));
+    }
+    if prompt.len() > st.max_context {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("context_length_exceeded"),
+            format!("an input is {} tokens; this server takes at most {}", prompt.len(), st.max_context),
+        ));
+    }
+    if let Err(refusal) = tenant.admit(prompt.len()) {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            Some("rate_limit_exceeded"),
+            refusal.to_string(),
+        ));
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let job = Job {
+        kind,
+        id: new_id(st, "emb"),
+        tenant: tenant.clone(),
+        prompt,
+        constraint: None,
+        special: false,
+        max_tokens: 0,
+        params: SamplingParams::greedy(),
+        stop: vec![],
+        events: tx,
+        received: Instant::now(),
+    };
+    if st.sched.submit(job).is_err() {
+        tenant.finish(0, 0, 0.0, 0);
+        return Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("shutting_down"),
+            "the server is shutting down",
+        ));
+    }
+    Ok(rx)
+}
+
+/// Wait for one job's vector and its token count.
+async fn vector_of(mut rx: mpsc::UnboundedReceiver<Event>) -> Result<(Vec<f32>, usize), String> {
+    let mut v = None;
+    loop {
+        match rx.recv().await {
+            Some(Event::Vector(x)) => v = Some(x),
+            Some(Event::Done(s)) => return v.map(|v| (v, s.prompt_tokens)).ok_or_else(|| "no result".to_string()),
+            Some(Event::Error(e)) => return Err(e),
+            Some(Event::Text(_)) => {}
+            None => return Err("request dropped".into()),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// OpenAI-compatible embeddings: hidden states pooled the way the model says (the mean
+/// for models that do not say), scaled to length 1.
+async fn embeddings(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let tenant = match auth(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let req: EmbeddingRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let base64_out = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(o) => return bad(format!("encoding_format {o} is not float or base64")),
+    };
+    let prompts: Vec<Vec<u32>> = match req.input {
+        EmbedInput::One(s) => vec![tokenize(&st, s).await],
+        EmbedInput::Many(v) => {
+            if v.len() > MAX_INPUTS {
+                return bad(format!("at most {MAX_INPUTS} inputs"));
+            }
+            let mut out = Vec::with_capacity(v.len());
+            for s in v {
+                out.push(tokenize(&st, s).await);
+            }
+            out
+        }
+        EmbedInput::Tokens(t) => vec![t],
+        EmbedInput::ManyTokens(v) => v,
+    };
+    if prompts.is_empty() || prompts.len() > MAX_INPUTS {
+        return bad(format!("give between 1 and {MAX_INPUTS} inputs"));
+    }
+    let vocab = st.tok.vocab_size() as u32;
+    if prompts.iter().flatten().any(|&t| t >= vocab) {
+        return bad("a token id is outside the vocabulary");
+    }
+    let pooling = match (req.pooling.as_deref(), st.pooling) {
+        (Some("mean"), _) => tubali_engine::Pooling::Mean,
+        (Some("last"), _) => tubali_engine::Pooling::Last,
+        (Some("cls"), _) => tubali_engine::Pooling::Cls,
+        (Some(o), _) => return bad(format!("pooling {o} is not mean, last or cls")),
+        (None, tubali_engine::Pooling::Rank) => tubali_engine::Pooling::Last,
+        (None, p) => p,
+    };
+    let mut rxs = Vec::with_capacity(prompts.len());
+    for p in prompts {
+        match submit_vector(&st, &tenant, p, JobKind::Embed { pooling, normalize: true }) {
+            Ok(rx) => rxs.push(rx),
+            Err(r) => return r,
+        }
+    }
+    let mut data = Vec::with_capacity(rxs.len());
+    let mut tokens = 0;
+    for (i, rx) in rxs.into_iter().enumerate() {
+        let (mut v, n) = match vector_of(rx).await {
+            Ok(x) => x,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, e),
+        };
+        tokens += n;
+        if let Some(d) = req.dimensions {
+            if d == 0 || d > v.len() {
+                return bad(format!("dimensions must be between 1 and {}", v.len()));
+            }
+            // shortened embeddings are scaled to length 1 again
+            v.truncate(d);
+            let n = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            if n > 0.0 {
+                v.iter_mut().for_each(|x| *x = (*x as f64 / n) as f32);
+            }
+        }
+        let emb = if base64_out {
+            Value::String(base64(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
+        } else {
+            json!(v)
+        };
+        data.push(json!({ "object": "embedding", "index": i, "embedding": emb }));
+    }
+    Json(json!({
+        "object": "list",
+        "data": data,
+        "model": st.model_name,
+        "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RerankRequest {
+    query: String,
+    documents: Vec<Value>,
+    top_n: Option<usize>,
+    return_documents: Option<bool>,
+    #[allow(dead_code)]
+    model: Option<String>,
+}
+
+/// Fill a reranker's template.
+fn rerank_prompt(tmpl: &str, query: &str, doc: &str) -> String {
+    tmpl.replace("{query}", "\u{0}q").replace("{document}", "\u{0}d").replace("\u{0}q", query).replace("\u{0}d", doc)
+}
+
+/// The prompt for scoring with a chat model's own `yes`/`no` (Qwen3-Reranker's layout).
+fn judge_prompt(query: &str, doc: &str) -> Vec<crate::chat::Message> {
+    use crate::chat::{Content, Message};
+    let sys = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".";
+    let user = format!("<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {doc}");
+    vec![
+        Message { role: "system".into(), content: Content::Text(sys.into()), ..Default::default() },
+        Message { role: "user".into(), content: Content::Text(user), ..Default::default() },
+    ]
+}
+
+/// Rerank documents for a query (the Jina/Cohere shape, as llama.cpp's server has it).
+/// Rerankers with a classifier head score with it; other models score by how likely
+/// they are to answer `yes` to "is this document relevant?".
+async fn rerank(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let tenant = match auth(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let req: RerankRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if req.documents.is_empty() || req.documents.len() > MAX_INPUTS {
+        return bad(format!("give between 1 and {MAX_INPUTS} documents"));
+    }
+    let docs: Vec<String> = req
+        .documents
+        .iter()
+        .map(|d| match d {
+            Value::String(s) => s.clone(),
+            o => o.get("text").and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| o.to_string()),
+        })
+        .collect();
+    let kind = if st.classifier {
+        JobKind::Rank { yes_no: None }
+    } else if let Some(yn) = &st.yes_no {
+        JobKind::Rank { yes_no: Some(yn.clone()) }
+    } else {
+        return bad("this model cannot rank: it has no classifier head and no yes/no tokens");
+    };
+    let mut rxs = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        let prompt = match (&st.tok.rerank_template, &kind) {
+            (Some(t), _) => {
+                let text = rerank_prompt(t, &req.query, doc);
+                let tok = st.tok.clone();
+                tokio::task::spawn_blocking(move || tok.encode(&text, false, true)).await.unwrap_or_default()
+            }
+            (None, JobKind::Rank { yes_no: Some(_) }) => {
+                let template = st.template.clone();
+                let msgs = judge_prompt(&req.query, doc);
+                let mut text = match tokio::task::spawn_blocking(move || template.render(&msgs, true)).await {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(e)) => return bad(e),
+                    Err(_) => {
+                        return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "template task failed")
+                    }
+                };
+                // thinking models: skip straight to the answer
+                if st.template.source.contains("<think>") {
+                    text.push_str("<think>\n\n</think>\n\n");
+                }
+                tokenize(&st, text).await
+            }
+            (None, _) => {
+                // cross-encoders: query and document as one sequence
+                let text = format!("{}\n{}", req.query, doc);
+                tokenize(&st, text).await
+            }
+        };
+        match submit_vector(&st, &tenant, prompt, kind.clone()) {
+            Ok(rx) => rxs.push(rx),
+            Err(r) => return r,
+        }
+    }
+    let mut results = Vec::with_capacity(rxs.len());
+    let mut tokens = 0;
+    for (i, rx) in rxs.into_iter().enumerate() {
+        let (v, n) = match vector_of(rx).await {
+            Ok(x) => x,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, e),
+        };
+        tokens += n;
+        results.push((i, v.first().copied().unwrap_or(f32::NEG_INFINITY)));
+    }
+    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    if let Some(n) = req.top_n {
+        results.truncate(n);
+    }
+    let with_docs = req.return_documents.unwrap_or(false);
+    let results: Vec<Value> = results
+        .into_iter()
+        .map(|(i, score)| {
+            let mut r = json!({ "index": i, "relevance_score": score });
+            if with_docs {
+                r["document"] = json!({ "text": docs[i] });
+            }
+            r
+        })
+        .collect();
+    Json(json!({
+        "object": "list",
+        "model": st.model_name,
+        "results": results,
+        "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+    }))
+    .into_response()
 }
 
 async fn own_usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {

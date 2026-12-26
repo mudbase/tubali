@@ -152,6 +152,9 @@ pub struct Weights {
     pub token_embd: Tensor,
     pub output_norm: Vec<f32>,
     pub output: Tensor,
+    /// A classifier head (rerankers): scores from the pooled state.
+    pub cls_out: Option<Tensor>,
+    pub cls_out_b: Option<Vec<f32>>,
     pub rope_freqs: Option<Vec<f32>>,
     pub layers: Vec<Layer>,
     /// Bytes of weights held in memory (trunk, plus experts when resident).
@@ -313,6 +316,8 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         None => token_embd.clone(),
     };
     let output_norm = l.vec("output_norm.weight")?.ok_or_else(|| Error::Format("missing output_norm".into()))?;
+    let cls_out = l.opt("cls.output.weight")?;
+    let cls_out_b = l.vec("cls.output.bias")?;
     let rope_freqs = l.vec("rope_freqs.weight")?;
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
@@ -378,5 +383,15 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         LoadMode::Ram => g.tensors.iter().map(|t| t.nbytes).sum(),
         LoadMode::Stream => trunk_bytes(g),
     };
-    Ok(Weights { token_embd, output_norm, output, rope_freqs, layers, resident_bytes, expert_bytes: expert_bytes(g) })
+    Ok(Weights {
+        token_embd,
+        output_norm,
+        output,
+        cls_out,
+        cls_out_b,
+        rope_freqs,
+        layers,
+        resident_bytes,
+        expert_bytes: expert_bytes(g),
+    })
 }

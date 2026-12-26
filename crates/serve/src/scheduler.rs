@@ -17,10 +17,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tubali_engine::spec::{lookup, DraftPlanner, StepCosts};
-use tubali_engine::{BatchItem, Engine, Logits, Sampler, SamplingParams, Sequence};
+use tubali_engine::{BatchItem, Engine, Logits, Pooling, Sampler, SamplingParams, Sequence};
 use tubali_tokenizer::{StreamDecoder, Tokenizer};
 
+/// What a request wants from its prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobKind {
+    /// Generate text after it.
+    Generate,
+    /// One vector for it: hidden states pooled, optionally scaled to length 1.
+    Embed { pooling: Pooling, normalize: bool },
+    /// A relevance score: the classifier head on the last state, or, for models scored by
+    /// their answer, the probability of a yes (any of the first tokens) against a no (the
+    /// second) after the prompt.
+    Rank { yes_no: Option<Arc<(Vec<u32>, Vec<u32>)>> },
+}
+
 pub struct Job {
+    pub kind: JobKind,
     pub id: String,
     pub tenant: Arc<Tenant>,
     pub prompt: Vec<u32>,
@@ -38,6 +52,8 @@ pub struct Job {
 #[derive(Debug)]
 pub enum Event {
     Text(String),
+    /// An embedding or rank scores (then `Done`).
+    Vector(Vec<f32>),
     Done(Summary),
     Error(String),
 }
@@ -99,6 +115,9 @@ struct Running {
     seq: Sequence,
     prompt_done: usize,
     cached: usize,
+    /// Pooled hidden states so far (embeddings), and how many were added.
+    pool: Vec<f32>,
+    pooled: usize,
     next: Option<u32>,
     sampler: Sampler,
     decoder: StreamDecoder,
@@ -336,7 +355,10 @@ fn run(
             }
             // the cached entry sharing the longest start with this prompt, if any; cached
             // entries give way when memory is short, this one last
-            let mut hit = cache.find(job.tenant.id(), &job.prompt);
+            let mut hit = match &job.kind {
+                JobKind::Embed { pooling: Pooling::Mean | Pooling::None | Pooling::Cls, .. } => None,
+                _ => cache.find(job.tenant.id(), &job.prompt),
+            };
             let seq = loop {
                 match engine.new_sequence(job.prompt.len() + job.max_tokens) {
                     Ok(s) => break Ok(s),
@@ -369,6 +391,8 @@ fn run(
                         seq,
                         prompt_done: cached,
                         cached,
+                        pool: Vec::new(),
+                        pooled: 0,
                         next: None,
                         sampler,
                         decoder,
@@ -472,7 +496,20 @@ fn run(
             if r.next.is_none() && r.prompt_done < r.job.prompt.len() && budget > 0 {
                 let n = (r.job.prompt.len() - r.prompt_done).min(budget).min(opts.prefill_chunk.max(1));
                 r.step_tokens.extend_from_slice(&r.job.prompt[r.prompt_done..r.prompt_done + n]);
-                r.step_logits = Logits::last_if(r.prompt_done + n == r.job.prompt.len());
+                let last = r.prompt_done + n == r.job.prompt.len();
+                r.step_logits = match &r.job.kind {
+                    JobKind::Generate | JobKind::Rank { yes_no: Some(_) } => Logits::last_if(last),
+                    JobKind::Embed { pooling: Pooling::Mean | Pooling::None, .. } => Logits::Hidden,
+                    JobKind::Embed { pooling: Pooling::Cls, .. } if r.prompt_done == 0 => Logits::Hidden,
+                    JobKind::Embed { pooling: Pooling::Cls, .. } => Logits::None,
+                    JobKind::Embed { .. } | JobKind::Rank { yes_no: None } => {
+                        if last {
+                            Logits::Hidden
+                        } else {
+                            Logits::None
+                        }
+                    }
+                };
                 budget -= n;
             }
         }
@@ -530,6 +567,60 @@ fn run(
                     }
                     match r.step_logits {
                         Logits::None => {}
+                        Logits::Hidden => {
+                            let rows = &logits[li..li + r.step_tokens.len()];
+                            li += r.step_tokens.len();
+                            match &r.job.kind {
+                                JobKind::Embed { pooling: Pooling::Mean | Pooling::None, .. } => {
+                                    if r.pool.is_empty() {
+                                        r.pool = vec![0.0; rows[0].len()];
+                                    }
+                                    for row in rows {
+                                        r.pool.iter_mut().zip(row).for_each(|(a, b)| *a += b);
+                                    }
+                                    r.pooled += rows.len();
+                                }
+                                JobKind::Embed { pooling: Pooling::Cls, .. } => {
+                                    r.pool = rows[0].clone();
+                                    r.pooled = 1;
+                                }
+                                _ => {
+                                    r.pool = rows[rows.len() - 1].clone();
+                                    r.pooled = 1;
+                                }
+                            }
+                            if r.prompt_done == r.job.prompt.len() {
+                                let v = match &r.job.kind {
+                                    JobKind::Embed { normalize, .. } => {
+                                        let mut v: Vec<f32> =
+                                            r.pool.iter().map(|x| x / r.pooled.max(1) as f32).collect();
+                                        if *normalize {
+                                            let n = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+                                            if n > 0.0 {
+                                                v.iter_mut().for_each(|x| *x = (*x as f64 / n) as f32);
+                                            }
+                                        }
+                                        v
+                                    }
+                                    _ => engine.classify(&r.pool).unwrap_or_default(),
+                                };
+                                let _ = r.job.events.send(Event::Vector(v));
+                                finish(r, "stop", &ledger, &opts.model_name);
+                            }
+                        }
+                        Logits::Last if matches!(r.job.kind, JobKind::Rank { .. }) => {
+                            let JobKind::Rank { yes_no: Some(yn) } = &r.job.kind else { unreachable!() };
+                            let l = &logits[li];
+                            li += 1;
+                            // P(yes) between yes and no, each over its spellings
+                            let lse = |ids: &[u32]| {
+                                let m = ids.iter().map(|&t| l[t as usize]).fold(f32::NEG_INFINITY, f32::max);
+                                m + ids.iter().map(|&t| (l[t as usize] - m).exp()).sum::<f32>().ln()
+                            };
+                            let p = 1.0 / (1.0 + (lse(&yn.1) - lse(&yn.0)).exp());
+                            let _ = r.job.events.send(Event::Vector(vec![p]));
+                            finish(r, "stop", &ledger, &opts.model_name);
+                        }
                         Logits::Last => {
                             let t = match r.job.constraint.as_mut() {
                                 None => Some(r.sampler.sample(&mut logits[li], &r.seq.tokens)),
@@ -615,7 +706,7 @@ fn retire(running: &mut Vec<Running>, cache: &mut PrefixCache, engine: &Engine) 
             continue;
         }
         let r = running.remove(i);
-        if r.finished != Some("error") {
+        if r.finished != Some("error") && r.job.kind == JobKind::Generate {
             cache.insert(engine, r.job.tenant.id(), r.seq);
         }
     }

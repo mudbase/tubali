@@ -20,6 +20,20 @@ pub enum QkNorm {
     Full,
 }
 
+/// How a model turns per-token hidden states into one vector (`{arch}.pooling_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Pooling {
+    /// Not an embedding model (generative); embeddings then average the tokens.
+    None,
+    Mean,
+    /// The first token's state.
+    Cls,
+    /// The last token's state.
+    Last,
+    /// A reranker: the last token's state through the classifier head.
+    Rank,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Gating {
     Softmax,
@@ -56,6 +70,7 @@ pub struct Config {
     pub residual_scale: f32,
     pub attn_scale: f32,
     pub logit_scale: f32,
+    pub pooling: Pooling,
 }
 
 impl Default for Config {
@@ -90,6 +105,7 @@ impl Default for Config {
             residual_scale: 0.0,
             attn_scale: 0.125,
             logit_scale: 0.0,
+            pooling: Pooling::None,
         }
     }
 }
@@ -213,6 +229,13 @@ impl Config {
             residual_scale: g.get_f64(&k("residual_scale")).unwrap_or(0.0) as f32,
             attn_scale: if attn_scale_meta != 0.0 { attn_scale_meta } else { 1.0 / (head_dim as f32).sqrt() },
             logit_scale: g.get_f64(&k("logit_scale")).unwrap_or(0.0) as f32,
+            pooling: match g.get_u64(&k("pooling_type")) {
+                Some(1) => Pooling::Mean,
+                Some(2) => Pooling::Cls,
+                Some(3) => Pooling::Last,
+                Some(4) => Pooling::Rank,
+                _ => Pooling::None,
+            },
             arch,
         };
         if cfg.n_head % cfg.n_head_kv != 0 {

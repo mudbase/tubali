@@ -17,7 +17,7 @@ pub mod sampler;
 pub mod spec;
 pub mod weights;
 
-pub use config::Config;
+pub use config::{Config, Pooling};
 pub use engine::{BatchItem, Engine, EngineOptions, EngineStats, GenerationStats, Logits, MemoryPlan, Sequence};
 pub use experts::{CacheStats, Policy};
 pub use governor::{Governor, GovernorOptions, GovernorStatus};
