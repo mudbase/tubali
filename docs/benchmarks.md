@@ -68,20 +68,20 @@ With everything in memory (the 1200 MiB rows), Tubali generates at 68 to 73 toke
 
 ## Dense models from Hugging Face
 
-Six models from Hugging Face in memory, 2 threads, on 26 December 2026 (afternoon, after the K-quant AMX rewrite). This VM's speed moves with its host's load (llama.cpp's own numbers moved by 15% over the day), so each model was measured twice in turns with llama.cpp and the best run of each is shown: `tubali bench MODEL --prompt-len 512 --gen 1 --runs 2 --batch 256` (and `--batch 512`) for prompts and `--prompt-len 8 --gen 128 --runs 2` for generation, against `llama-bench -p 512 -n 128 -r 2` (best sample). The script is `bench/vs_llama.sh`. Tokens per second:
+Six models from Hugging Face in memory, 2 threads, on 26 December 2026 (afternoon, after the K-quant AMX rewrite and the feed-forward slabs). This VM's speed moves with its host's load (llama.cpp's own numbers moved by 15% over the day), so the two engines were run in turns and the best run of each is shown: `bench/vs_llama.sh -t 2` runs `tubali bench MODEL --prompt-len 512 --gen 1 --runs 2 --batch 256` (and `--batch 512`) and `--prompt-len 8 --gen 128 --runs 2` for generation, against `llama-bench -p 512 -n 128 -r 2` (best sample), twice in turns; Phi-4-mini and Gemma 4 E2B four times, because the host was busy during their first round. Tokens per second:
 
 | Model | 512-token prompt: Tubali (batch 256 / 512) | llama.cpp | 128 generated: Tubali | llama.cpp |
 |---|---|---|---|---|
-| Qwen3 0.6B Q8_0 | 408 / 414 | 321 | 34.8 | 34.3 |
-| Qwen3.5 0.8B Q8_0 | 266 / 246 | 171 | 24.1 | 25.5 |
-| Gemma 3 1B instruct Q4_K_M | 253 / 302 | 104 | 21.3 | 14.4 |
-| Gemma 4 E2B instruct Q4_K_M | 188 / 216 | 275 | 9.8 | 7.8 |
-| Qwen3 4B Q4_K_M | 111 / 108 | 47 | 6.3 | 5.1 |
-| Phi-4-mini instruct Q4_K_M | 141 / 115 | 53 | 5.9 | 5.2 |
+| Qwen3 0.6B Q8_0 | 433 / 421 | 321 | 35.4 | 35.8 |
+| Qwen3.5 0.8B Q8_0 | 282 / 300 | 173 | 27.5 | 25.8 |
+| Gemma 3 1B instruct Q4_K_M | 292 / 352 | 103 | 22.7 | 14.9 |
+| Gemma 4 E2B instruct Q4_K_M | 212 / 233 | 232 | 9.7 | 7.7 |
+| Qwen3 4B Q4_K_M | 124 / 125 | 49 | 6.1 | 5.0 |
+| Phi-4-mini instruct Q4_K_M | 139 / 114 | 55 | 6.0 | 4.9 |
 
-That morning, before the rewrite, the same table read (prompt at batch 256): Qwen3 0.6B 388 against 328, Qwen3.5 282 against 182, Gemma 3 227 against 101, Gemma 4 E2B 120 against 247, Qwen3 4B 78 against 51, Phi-4-mini 95 against 56. Generation was 42.2, 32.5, 26.1, 11.3, 7.1 and 6.4 against 39.6, 30.1, 17.5, 8.2, 5.3 and 5.1: the host was faster then, for both engines. Generation on the two smallest models is even, with either engine ahead by a few percent from run to run.
+That morning, before the rewrite, the same table read (prompt at batch 256): Qwen3 0.6B 388 against 328, Qwen3.5 282 against 182, Gemma 3 227 against 101, Gemma 4 E2B 120 against 247, Qwen3 4B 78 against 51, Phi-4-mini 95 against 56. Generation was 42.2, 32.5, 26.1, 11.3, 7.1 and 6.4 against 39.6, 30.1, 17.5, 8.2, 5.3 and 5.1: the host was faster then, for both engines. Generation on the smallest model is even, with either engine ahead by a few percent from run to run.
 
-llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts now use AMX for every format in these files: Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K, Q5_K and Q6_K (see docs/architecture.md, "K-quants on AMX"). On one core a 12,288 x 1,536 Q4_K matrix times 512 tokens runs at 340 to 390 billion multiply-adds a second (250 before the rewrite) and Q6_K at about 320 (123 with VNNI); two cores reach 590 to 670 (`cargo run --release -p tubali-core --example gbench`). Gemma 4 E2B's prompts are the exception: llama.cpp reads them about 1.3 times as fast (twice as fast before). Its feed-forward layers are 8 times as wide as the model (12,288 against 1,536) and take about 60% of Tubali's time; the per-layer projection (BF16) now takes a sixth of the time it did, with a batch kernel for float weights. Tubali's default is 256 prompt tokens per pass and llama.cpp's 512; the larger pass suits Gemma, the smaller one Phi-4-mini and the Q8_0 models.
+llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts now use AMX for every format in these files: Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K, Q5_K and Q6_K (see docs/architecture.md, "K-quants on AMX"). On one core a 12,288 x 1,536 Q4_K matrix times 512 tokens runs at 340 to 390 billion multiply-adds a second (250 before the rewrite) and Q6_K at about 320 (123 with VNNI); two cores reach 590 to 670 (`cargo run --release -p tubali-core --example gbench`). Gemma 4 E2B's prompts are the closest race: level with llama.cpp at batch 512 in the best runs, at 0.9 of its speed at the default batch of 256, and 0.8 when the host is busy. Its feed-forward layers are 8 times as wide as the model (12,288 against 1,536) and take about 60% of Tubali's time; a profile of llama.cpp on the same prompt puts its Q4_K tile kernel at about 440 billion multiply-adds a second per core, against Tubali's 340, which is where the rest of the gap is. Tubali's default is 256 prompt tokens per pass and llama.cpp's 512; the larger pass suits Gemma and Qwen3.5, the smaller one Phi-4-mini and Qwen3 0.6B.
 
 ## Prompts
 
