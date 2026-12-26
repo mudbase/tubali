@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (26 December 2026)
 
 New
 - Models straight from Hugging Face: wherever a command takes a model file it also takes `owner/repo:QUANT`, `hf:owner/repo`, `hf:owner/repo/file.gguf` or a huggingface.co link. The file (every shard of a split model) is downloaded once with curl into `~/.cache/tubali` or `TUBALI_CACHE`, resumed if cut off, and used offline afterwards. Without a quantization the first of Q4_K_M, Q4_K_S, Q4_0, MXFP4, Q5_K_M, Q8_0 and IQ4_XS is taken; vision projectors are skipped. `HF_TOKEN` goes to curl through its standard input, so it never shows in the process list; `HF_ENDPOINT` picks a mirror
