@@ -10,6 +10,8 @@ pub mod scalar;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+pub mod kamx;
+#[cfg(target_arch = "x86_64")]
 pub mod kq;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
@@ -530,6 +532,8 @@ pub fn amx_fn(ty: GgmlType) -> Option<q32::GemmFn> {
         Q5_0 => q32::gemm_q5_0_amx,
         IQ4_NL => q32::gemm_iq4_nl_amx,
         MXFP4 => q32::gemm_mxfp4_amx,
+        Q4_K => kamx::gemm_q4_k_amx,
+        Q5_K => kamx::gemm_q5_k_amx,
         _ => return None,
     };
     Some(f)
@@ -999,8 +1003,16 @@ mod tests {
                     let vnni = crate::simd_x86_vnni();
                     let amx = crate::simd_x86_amx();
                     let variants: Vec<(&str, q32::GemmFn, bool)> = match ty {
-                        GgmlType::Q4_K => vec![("avx2", kq::gemm_q4_k, true), ("vnni", kq::gemm_q4_k_vnni, vnni)],
-                        GgmlType::Q5_K => vec![("avx2", kq::gemm_q5_k, true), ("vnni", kq::gemm_q5_k_vnni, vnni)],
+                        GgmlType::Q4_K => vec![
+                            ("avx2", kq::gemm_q4_k, true),
+                            ("vnni", kq::gemm_q4_k_vnni, vnni),
+                            ("amx", kamx::gemm_q4_k_amx, amx),
+                        ],
+                        GgmlType::Q5_K => vec![
+                            ("avx2", kq::gemm_q5_k, true),
+                            ("vnni", kq::gemm_q5_k_vnni, vnni),
+                            ("amx", kamx::gemm_q5_k_amx, amx),
+                        ],
                         GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
                         GgmlType::Q8_0 => vec![
                             ("avx2", q32::gemm_q8_0, true),
