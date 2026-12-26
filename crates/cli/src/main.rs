@@ -114,6 +114,10 @@ enum Cmd {
         /// Append one JSON line per finished request to this file.
         #[arg(long)]
         usage_log: Option<PathBuf>,
+        /// Finished requests kept for prompt caching (default 32, 0 turns it off). A request
+        /// that starts like an earlier one of the same customer skips that part.
+        #[arg(long)]
+        prompt_cache: Option<usize>,
         #[command(flatten)]
         eng: EngineArgs,
     },
@@ -327,7 +331,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("API key (give this to the customer; it is not stored anywhere):\n  {key}\n");
             println!("Config entry:\n[[tenant]]\nid = \"{tenant}\"\nkeys = [\"{digest}\"]");
         }
-        Cmd::Serve { model, config, listen, model_name, max_context, max_running, usage_log, eng } => {
+        Cmd::Serve { model, config, listen, model_name, max_context, max_running, usage_log, prompt_cache, eng } => {
             let (mut section, engine_opts, tenants) = match &config {
                 Some(path) => {
                     let c = tubali_serve::ServeConfig::from_file(path)?;
@@ -353,6 +357,9 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             if usage_log.is_some() {
                 section.usage_log = usage_log;
+            }
+            if prompt_cache.is_some() {
+                section.prompt_cache = prompt_cache;
             }
             let path = section.model.clone().ok_or("give a model path, or set server.model in the config file")?;
             let settings = tubali_serve::Settings::from_section(&section, tenants);

@@ -9,6 +9,7 @@
 pub mod api;
 pub mod chat;
 pub mod config;
+pub mod prefix;
 pub mod scheduler;
 pub mod tenants;
 
@@ -27,6 +28,7 @@ pub struct Settings {
     pub usage_log: Option<PathBuf>,
     pub max_running: usize,
     pub prefill_chunk: usize,
+    pub prompt_cache: usize,
     pub default_max_tokens: usize,
     pub max_context: Option<usize>,
     pub body_limit: usize,
@@ -46,6 +48,7 @@ impl Settings {
             usage_log: s.usage_log.clone(),
             max_running: s.max_running.unwrap_or(16).max(1),
             prefill_chunk: s.prefill_chunk.unwrap_or(256).max(1),
+            prompt_cache: s.prompt_cache.unwrap_or(32),
             default_max_tokens: s.default_max_tokens.unwrap_or(512).max(1),
             max_context: s.max_context,
             body_limit: s.body_limit.unwrap_or(4 << 20) as usize,
@@ -125,6 +128,8 @@ pub fn serve(engine: Engine, s: Settings) -> Result<(), String> {
             prefill_chunk: s.prefill_chunk,
             model_name: model_name.clone(),
             spec_max_running: 1,
+            prompt_cache: s.prompt_cache,
+            prompt_cache_min: 32,
         },
     ));
     let state = Arc::new(api::AppState {

@@ -185,6 +185,15 @@ impl Sequence {
     pub fn remaining(&self) -> usize {
         self.kv.max_tokens - self.pos
     }
+    /// Start this empty sequence with the first `n` tokens of `src`: their KV and ids.
+    /// The values are exactly those running the tokens again would give.
+    pub fn copy_prefix(&mut self, src: &Sequence, n: usize) {
+        assert!(self.pos == 0 && n <= src.pos && n <= self.capacity(), "copy_prefix: {n} tokens do not fit");
+        self.kv.copy_prefix(&src.kv, n);
+        self.pos = n;
+        self.tokens.clear();
+        self.tokens.extend_from_slice(&src.tokens[..n]);
+    }
     /// Forget everything after the first `len` tokens (for example guessed tokens the model
     /// rejected). Their KV entries are overwritten by the next tokens run.
     pub fn truncate(&mut self, len: usize) {

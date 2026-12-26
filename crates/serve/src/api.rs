@@ -345,6 +345,7 @@ fn usage(s: &Summary) -> Value {
         "prompt_tokens": s.prompt_tokens,
         "completion_tokens": s.completion_tokens,
         "total_tokens": s.prompt_tokens + s.completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": s.cached_tokens },
     })
 }
 
@@ -755,6 +756,12 @@ async fn admin_status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Re
         "waiting": live.waiting.load(Ordering::Relaxed),
         "steps": live.steps.load(Ordering::Relaxed),
         "tokens_processed": live.tokens.load(Ordering::Relaxed),
+        "prompt_cache": {
+            "entries": live.prompt_cache_entries.load(Ordering::Relaxed),
+            "tokens": live.prompt_cache_tokens.load(Ordering::Relaxed),
+            "hits": live.prompt_cache_hits.load(Ordering::Relaxed),
+            "hit_tokens": live.prompt_cache_hit_tokens.load(Ordering::Relaxed),
+        },
         "tenants": tenants,
         "engine": engine,
     }))
@@ -810,6 +817,13 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respons
     let _ = writeln!(o, "tubali_steps_total {}", live.steps.load(Ordering::Relaxed));
     family(&mut o, "tubali_tokens_processed_total", "counter", "Tokens run through the model");
     let _ = writeln!(o, "tubali_tokens_processed_total {}", live.tokens.load(Ordering::Relaxed));
+    family(&mut o, "tubali_prompt_cache_hits_total", "counter", "Requests that started from a cached prompt");
+    let _ = writeln!(o, "tubali_prompt_cache_hits_total {}", live.prompt_cache_hits.load(Ordering::Relaxed));
+    family(&mut o, "tubali_prompt_cache_hit_tokens_total", "counter", "Prompt tokens taken from the cache");
+    let _ =
+        writeln!(o, "tubali_prompt_cache_hit_tokens_total {}", live.prompt_cache_hit_tokens.load(Ordering::Relaxed));
+    family(&mut o, "tubali_prompt_cache_tokens", "gauge", "Tokens held in the prompt cache");
+    let _ = writeln!(o, "tubali_prompt_cache_tokens {}", live.prompt_cache_tokens.load(Ordering::Relaxed));
     let e = live.engine_stats.lock().unwrap().clone();
     let num = |v: &Value, path: &[&str]| -> Option<f64> {
         let mut c = v;

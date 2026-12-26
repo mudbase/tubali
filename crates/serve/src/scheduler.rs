@@ -8,6 +8,7 @@
 //! The time and disk reads of each step are split between the requests in it, by
 //! tokens, which is what the usage ledger bills.
 
+use crate::prefix::PrefixCache;
 use crate::tenants::{now_secs, Ledger, Tenant, UsageRecord};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +41,8 @@ pub enum Event {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Summary {
     pub prompt_tokens: usize,
+    /// Prompt tokens whose KV came from the prompt cache instead of being read again.
+    pub cached_tokens: usize,
     pub completion_tokens: usize,
     pub finish_reason: &'static str,
     pub queue_ms: u64,
@@ -60,6 +63,10 @@ pub struct SchedulerOptions {
     /// requests are running and none is reading its prompt. With more, the batch already
     /// shares the weights, and guesses would take room from other requests.
     pub spec_max_running: usize,
+    /// Finished requests kept for their KV (prompt caching); 0 turns it off.
+    pub prompt_cache: usize,
+    /// Shortest prompt start worth taking from the cache.
+    pub prompt_cache_min: usize,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -77,12 +84,17 @@ pub struct Live {
     pub waiting: AtomicUsize,
     pub tenants: Mutex<HashMap<String, TenantLive>>,
     pub engine_stats: Mutex<serde_json::Value>,
+    pub prompt_cache_entries: AtomicUsize,
+    pub prompt_cache_tokens: AtomicUsize,
+    pub prompt_cache_hits: AtomicU64,
+    pub prompt_cache_hit_tokens: AtomicU64,
 }
 
 struct Running {
     job: Job,
     seq: Sequence,
     prompt_done: usize,
+    cached: usize,
     next: Option<u32>,
     sampler: Sampler,
     decoder: StreamDecoder,
@@ -206,6 +218,7 @@ fn record(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) -
     let now = Instant::now();
     let s = Summary {
         prompt_tokens: r.job.prompt.len(),
+        cached_tokens: r.cached,
         completion_tokens: r.generated,
         finish_reason: reason,
         queue_ms: r.admitted.duration_since(r.job.received).as_millis() as u64,
@@ -221,6 +234,7 @@ fn record(r: &mut Running, reason: &'static str, ledger: &Ledger, model: &str) -
         request_id: r.job.id.clone(),
         model: model.to_string(),
         prompt_tokens: s.prompt_tokens as u64,
+        cached_tokens: s.cached_tokens as u64,
         completion_tokens: s.completion_tokens as u64,
         finish_reason: reason.to_string(),
         queue_ms: s.queue_ms,
@@ -244,6 +258,7 @@ fn run(
     let mut vtime: HashMap<String, f64> = HashMap::new();
     let mut running: Vec<Running> = Vec::new();
     let mut step_costs = StepCosts::new(engine.opts.spec.max_draft);
+    let mut cache = PrefixCache::new(opts.prompt_cache, opts.prompt_cache_min);
     let mut open = true;
     let max_batch = engine.max_batch();
     loop {
@@ -256,7 +271,7 @@ fn run(
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(j) => waiting.entry(j.tenant.id().to_string()).or_default().push_back(j),
                 Err(RecvTimeoutError::Timeout) => {
-                    publish(&live, &waiting, &running, &vtime, &engine);
+                    publish(&live, &waiting, &running, &vtime, &engine, &cache);
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -315,14 +330,41 @@ fn run(
                 let v = vtime.entry(t.clone()).or_insert(0.0);
                 *v = v.max(min_active);
             }
-            match engine.new_sequence(job.prompt.len() + job.max_tokens) {
-                Ok(seq) => {
+            // the cached entry sharing the longest start with this prompt, if any; cached
+            // entries give way when memory is short, this one last
+            let mut hit = cache.find(job.tenant.id(), &job.prompt);
+            let seq = loop {
+                match engine.new_sequence(job.prompt.len() + job.max_tokens) {
+                    Ok(s) => break Ok(s),
+                    Err(e) => {
+                        if cache.evict(hit.as_mut()) {
+                            continue;
+                        }
+                        if hit.take().is_some() {
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                }
+            };
+            match seq {
+                Ok(mut seq) => {
+                    let cached = match &hit {
+                        Some(h) => {
+                            cache.apply(h, &mut seq);
+                            live.prompt_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            live.prompt_cache_hit_tokens.fetch_add(h.tokens as u64, Ordering::Relaxed);
+                            h.tokens
+                        }
+                        None => 0,
+                    };
                     let sampler = Sampler::new(job.params.clone());
                     let decoder = StreamDecoder::new(&tok, false);
                     running.push(Running {
                         job,
                         seq,
-                        prompt_done: 0,
+                        prompt_done: cached,
+                        cached,
                         next: None,
                         sampler,
                         decoder,
@@ -359,9 +401,9 @@ fn run(
                 finish(r, "cancelled", &ledger, &opts.model_name);
             }
         }
-        running.retain(|r| r.finished.is_none());
+        retire(&mut running, &mut cache, &engine);
         if running.is_empty() {
-            publish(&live, &waiting, &running, &vtime, &engine);
+            publish(&live, &waiting, &running, &vtime, &engine, &cache);
             continue;
         }
 
@@ -527,8 +569,24 @@ fn run(
                 }
             }
         }
-        running.retain(|r| r.finished.is_none());
-        publish(&live, &waiting, &running, &vtime, &engine);
+        retire(&mut running, &mut cache, &engine);
+        publish(&live, &waiting, &running, &vtime, &engine, &cache);
+    }
+}
+
+/// Take finished requests out of the running set; keep their KV for prompt caching
+/// (unless the step that ended them failed).
+fn retire(running: &mut Vec<Running>, cache: &mut PrefixCache, engine: &Engine) {
+    let mut i = 0;
+    while i < running.len() {
+        if running[i].finished.is_none() {
+            i += 1;
+            continue;
+        }
+        let r = running.remove(i);
+        if r.finished != Some("error") {
+            cache.insert(engine, r.job.tenant.id(), r.seq);
+        }
     }
 }
 
@@ -538,8 +596,11 @@ fn publish(
     running: &[Running],
     vtime: &HashMap<String, f64>,
     engine: &Engine,
+    cache: &PrefixCache,
 ) {
     live.running.store(running.len(), Ordering::Relaxed);
+    live.prompt_cache_entries.store(cache.len(), Ordering::Relaxed);
+    live.prompt_cache_tokens.store(cache.tokens(), Ordering::Relaxed);
     live.waiting.store(waiting.values().map(|q| q.len()).sum(), Ordering::Relaxed);
     let mut m: HashMap<String, TenantLive> = HashMap::new();
     for (t, q) in waiting {

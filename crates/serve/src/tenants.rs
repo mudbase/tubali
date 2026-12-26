@@ -435,6 +435,9 @@ pub struct UsageRecord {
     pub request_id: String,
     pub model: String,
     pub prompt_tokens: u64,
+    /// Prompt tokens taken from the prompt cache (included in `prompt_tokens`).
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub finish_reason: String,
     pub queue_ms: u64,

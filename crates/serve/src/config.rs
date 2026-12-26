@@ -55,6 +55,9 @@ pub struct ServerSection {
     pub max_running: Option<usize>,
     /// Largest piece of a prompt read per step (smaller keeps other requests flowing).
     pub prefill_chunk: Option<usize>,
+    /// Finished requests whose KV is kept for prompt caching, per server (default 32; 0
+    /// turns it off). Each tenant only ever reuses its own.
+    pub prompt_cache: Option<usize>,
     pub default_max_tokens: Option<usize>,
     /// Longest request (prompt + completion) in tokens.
     pub max_context: Option<usize>,
