@@ -2,13 +2,15 @@
 
 use crate::attn::{self, AttnShape, QVec};
 use crate::config::{Config, Gating, Glu, QkNorm};
+use crate::delta::{self, RecState};
 use crate::experts::{CacheOptions, CacheStats, ExpertCache, ExpertView, Policy};
 use crate::governor::{Governor, GovernorOptions};
 use crate::kv::{KvCache, KvType};
+use crate::math;
 use crate::predict::{Predictor, PredictorSummary};
 use crate::rope::{self, RopeTable};
 use crate::sampler::Sampler;
-use crate::weights::{self, ExpertBias, ExpertLayout, Ffn, LoadMode, Tensor, Weights};
+use crate::weights::{self, ExpertBias, ExpertLayout, Ffn, LoadMode, Mixer, Tensor, Weights};
 use crate::{fmt_bytes, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +40,11 @@ pub struct EngineOptions {
     pub max_seqs: usize,
     /// How keys and values are stored (f16, or 8-bit for about half the memory).
     pub kv_type: KvType,
+    /// Most sequences with a recurrent state (models with linear-attention layers, such
+    /// as Qwen3.5) to reserve memory for: each holds its state and a saved copy whatever
+    /// its length (tens of MB on large models). Sequences past this wait, and cached
+    /// prompts make way for them.
+    pub recurrent_seqs: usize,
     /// Largest number of tokens one forward call may take.
     pub max_batch: usize,
     pub io_threads: usize,
@@ -74,6 +81,7 @@ impl Default for EngineOptions {
             kv_tokens: 4096,
             max_seqs: 0,
             kv_type: KvType::F16,
+            recurrent_seqs: 4,
             max_batch: 256,
             io_threads: 8,
             demand_threads: 3,
@@ -177,9 +185,15 @@ impl GenerationStats {
     }
 }
 
-/// A sequence's state: its KV cache and how far it has got.
+/// A sequence's state: its KV cache, the recurrent state of any Gated DeltaNet layers,
+/// and how far it has got.
 pub struct Sequence {
     pub kv: KvCache,
+    pub rs: Option<RecState>,
+    /// Positions to save the recurrent state at as the prompt is read (where later prompts
+    /// are likely to part from this one: the start of a chat message). Empty: after each
+    /// call that reads several tokens.
+    pub save_at: Vec<usize>,
     pub pos: usize,
     pub tokens: Vec<u32>,
     reserved: u64,
@@ -194,23 +208,64 @@ impl Sequence {
         self.kv.max_tokens - self.pos
     }
     /// Whether [`Sequence::copy_prefix`] can take the first `n` tokens of this sequence
-    /// (a sliding-window layer keeps only its recent positions).
+    /// (a sliding-window layer keeps only its recent positions; a recurrent state exists
+    /// only after all the tokens run and after the saved point).
     pub fn can_share_prefix(&self, n: usize) -> bool {
-        n <= self.pos && self.kv.can_copy_prefix(n)
+        n <= self.pos
+            && self.kv.can_copy_prefix(n)
+            && self.rs.as_ref().is_none_or(|rs| n == self.pos || rs.saved(n).is_some())
     }
-    /// Start this empty sequence with the first `n` tokens of `src`: their KV and ids.
-    /// The values are exactly those running the tokens again would give.
+    /// The most of the first `n` tokens [`Sequence::copy_prefix`] can take (0: none).
+    pub fn share_len(&self, n: usize) -> usize {
+        let n = n.min(self.pos);
+        match &self.rs {
+            None => {
+                if self.kv.can_copy_prefix(n) {
+                    n
+                } else {
+                    0
+                }
+            }
+            Some(rs) => {
+                // the saved points, and the end
+                rs.snaps
+                    .iter()
+                    .map(|s| s.0)
+                    .chain([self.pos])
+                    .filter(|&m| m <= n && self.can_share_prefix(m))
+                    .max()
+                    .unwrap_or(0)
+            }
+        }
+    }
+    /// Start this empty sequence with the first `n` tokens of `src`: their KV, recurrent
+    /// state and ids. The values are exactly those running the tokens again would give.
     pub fn copy_prefix(&mut self, src: &Sequence, n: usize) {
         assert!(self.pos == 0 && n <= src.pos && n <= self.capacity(), "copy_prefix: {n} tokens do not fit");
+        assert!(src.can_share_prefix(n), "copy_prefix: no state after {n} tokens");
         self.kv.copy_prefix(&src.kv, n);
+        if let (Some(dst), Some(rs)) = (self.rs.as_mut(), src.rs.as_ref()) {
+            dst.data.copy_from_slice(if n == src.pos { &rs.data } else { rs.saved(n).unwrap() });
+            // saved points within the copy stay usable
+            dst.snaps = rs.snaps.iter().filter(|s| s.0 <= n).cloned().collect();
+        }
         self.pos = n;
         self.tokens.clear();
         self.tokens.extend_from_slice(&src.tokens[..n]);
     }
     /// Forget everything after the first `len` tokens (for example guessed tokens the model
-    /// rejected). Their KV entries are overwritten by the next tokens run.
+    /// rejected). Their KV entries are overwritten by the next tokens run. A recurrent
+    /// state can only go back to its saved point.
     pub fn truncate(&mut self, len: usize) {
         if len < self.pos {
+            if let Some(rs) = self.rs.as_mut() {
+                let Some(i) = rs.snaps.iter().position(|s| s.0 == len) else {
+                    panic!("a recurrent state cannot go back to position {len} (it is at {})", self.pos)
+                };
+                let (data, snaps) = (&mut rs.data, &rs.snaps);
+                data.copy_from_slice(&snaps[i].1);
+                rs.snaps.retain(|s| s.0 <= len);
+            }
             self.pos = len;
             self.tokens.truncate(len);
         }
@@ -263,6 +318,16 @@ struct Scratch {
     att: Vec<f32>,
     /// Attention output gates (t * natt).
     gate: Vec<f32>,
+    /// Queries and gates as projected, interleaved per head (t * 2 * nq; Qwen3.5).
+    qg: Vec<f32>,
+    /// Gated DeltaNet: Q, K and V before and after the convolution (t * conv channels),
+    /// the gate z and the output (t * d_inner), beta and the log decay (t * value heads).
+    dqkv: Vec<f32>,
+    dconv: Vec<f32>,
+    dz: Vec<f32>,
+    dout: Vec<f32>,
+    dbeta: Vec<f32>,
+    dalpha: Vec<f32>,
     proj: Vec<f32>,
     g: Vec<f32>,
     u: Vec<f32>,
@@ -287,6 +352,7 @@ impl Scratch {
         let natt = cfg.n_head * cfg.head_dim_v;
         let ff = cfg.n_ff.max(cfg.n_ff_shexp);
         let k = cfg.n_expert_used.max(1);
+        let (cd, vd, nvh) = cfg.ssm.as_ref().map_or((0, 0, 0), |s| (s.conv_dim(), s.d_inner, s.n_v_heads));
         Scratch {
             x: vec![0.0; t * d],
             xn: vec![0.0; t * d],
@@ -295,7 +361,14 @@ impl Scratch {
             k: vec![0.0; t * nk],
             v: vec![0.0; t * nv],
             att: vec![0.0; t * natt],
-            gate: if cfg.arch == "muse-glimmer" { vec![0.0; t * natt] } else { Vec::new() },
+            gate: if cfg.arch == "muse-glimmer" || cfg.q_gate { vec![0.0; t * natt] } else { Vec::new() },
+            qg: if cfg.q_gate { vec![0.0; t * 2 * nq] } else { Vec::new() },
+            dqkv: vec![0.0; t * cd],
+            dconv: vec![0.0; t * cd],
+            dz: vec![0.0; t * vd],
+            dout: vec![0.0; t * vd],
+            dbeta: vec![0.0; t * nvh],
+            dalpha: vec![0.0; t * nvh],
             proj: vec![0.0; t * d.max(1)],
             g: vec![0.0; t * ff],
             u: vec![0.0; t * ff],
@@ -324,7 +397,9 @@ impl Scratch {
                 + cfg.n_expert
                 + 2 * k * cfg.n_ff_exp
                 + k * d
-                + 2 * cfg.rope_dim);
+                + 2 * cfg.rope_dim
+                + if cfg.q_gate { 3 * cfg.n_head * cfg.head_dim } else { 0 }
+                + cfg.ssm.as_ref().map_or(0, |s| 2 * s.conv_dim() + 2 * s.d_inner + 2 * s.n_v_heads));
         // activations quantized (at most f32-sized) for a few of those buffers
         (floats * 4 + t * (2 * d + k * cfg.n_ff_exp.max(ff)) * 4) as u64
     }
@@ -467,7 +542,10 @@ impl Engine {
         let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes).sum();
         let trunk = weights::trunk_bytes(&g);
         let experts = weights::expert_bytes(&g);
-        let kv_bytes = KvCache::pool_bytes(&cfg, opts.kv_tokens, opts.kv_type, max_batch, opts.max_seqs);
+        // KV for the attention layers, and a recurrent state per sequence for any others
+        let rec_seqs = if opts.max_seqs == 0 { opts.recurrent_seqs } else { opts.max_seqs.min(opts.recurrent_seqs) };
+        let kv_bytes = KvCache::pool_bytes(&cfg, opts.kv_tokens, opts.kv_type, max_batch, opts.max_seqs)
+            + rec_seqs.max(1) as u64 * RecState::bytes(&cfg);
         let mut scratch = Scratch::bytes_estimate(&cfg, max_batch);
         // Tokenizer tables, code, thread stacks and allocator slack. Measured at about
         // 23 MiB plus the tokenizer for a 49K-token vocabulary; 40 MiB keeps a margin.
@@ -651,16 +729,20 @@ impl Engine {
                 w.rope_short.clone()
             }
         });
-        let mut ropes = vec![RopeTable::new(&cfg.rope, cfg.rope_dim, factors.clone())];
+        let mut ropes = vec![RopeTable::new(&cfg.rope, cfg.rope_dim, factors.clone()).with_fixed(&cfg.rope_fixed)];
         let layer_rope: Vec<usize> =
             (0..cfg.n_layer).map(|l| if cfg.window(l) > 0 && cfg.rope_swa != cfg.rope { 1 } else { 0 }).collect();
         if layer_rope.contains(&1) {
-            ropes.push(RopeTable::new(&cfg.rope_swa, cfg.rope_dim, factors));
+            ropes.push(RopeTable::new(&cfg.rope_swa, cfg.rope_dim, factors).with_fixed(&cfg.rope_fixed));
         }
         let s = Scratch::new(&cfg, max_batch);
         let n_layer = cfg.n_layer;
         let mut opts = opts;
         opts.max_batch = max_batch;
+        if cfg.has_recurrent() {
+            // guessed tokens the model rejects would need the recurrent state from before them
+            opts.spec.max_draft = 0;
+        }
         let predictor = (cache.is_some() && opts.prefetch).then(|| {
             Predictor::new(n_layer, cfg.n_expert_used.max(1), opts.prefetch_depth.max(1), opts.prefetch_threshold)
         });
@@ -762,15 +844,15 @@ impl Engine {
         (self.kv_used.load(Ordering::SeqCst), self.kv_limit)
     }
 
-    /// Bytes a sequence of `max_tokens` reserves.
+    /// Bytes a sequence of `max_tokens` reserves (its KV cache and any recurrent state).
     pub fn kv_bytes_for(&self, max_tokens: usize) -> u64 {
-        KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch)
+        KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch) + RecState::bytes(&self.cfg)
     }
 
     /// Reserve KV memory for a sequence of up to `max_tokens` tokens.
     pub fn new_sequence(&self, max_tokens: usize) -> Result<Sequence> {
         let max_tokens = max_tokens.max(1);
-        let bytes = KvCache::bytes_for(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch);
+        let bytes = self.kv_bytes_for(max_tokens);
         let mut cur = self.kv_used.load(Ordering::SeqCst);
         loop {
             if cur + bytes > self.kv_limit {
@@ -787,6 +869,8 @@ impl Engine {
         }
         Ok(Sequence {
             kv: KvCache::new(&self.cfg, max_tokens, self.opts.kv_type, self.opts.max_batch),
+            rs: RecState::new(&self.cfg),
+            save_at: Vec::new(),
             pos: 0,
             tokens: Vec::new(),
             reserved: bytes,
@@ -828,6 +912,16 @@ impl Engine {
         for it in items.iter_mut() {
             it.seq.pos += it.tokens.len();
             it.seq.tokens.extend_from_slice(it.tokens);
+            // save the recurrent state at the asked points (or after reading part of a
+            // prompt): a later prompt that starts the same way continues from there
+            let pos = it.seq.pos;
+            let save = if it.seq.save_at.is_empty() { it.tokens.len() > 1 } else { it.seq.save_at.contains(&pos) };
+            if save {
+                let keep_first = it.seq.save_at.len() > 1;
+                if let Some(rs) = it.seq.rs.as_mut() {
+                    rs.save(pos, keep_first);
+                }
+            }
         }
         if let Some(c) = &self.cache {
             c.advance(n as u64);
@@ -937,76 +1031,115 @@ impl Engine {
 
         for l in 0..cfg.n_layer {
             let lw = &w.layers[l];
-            // ---------------- attention
+            // ---------------- attention (or the recurrent mixer)
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.attn_norm, eps, t, d);
-            project_many(
-                pool,
-                &s.xn,
-                t,
-                d,
-                &mut s.a,
-                &mut [(&lw.wq, &mut s.q[..], nq), (&lw.wk, &mut s.k[..], nk), (&lw.wv, &mut s.v[..], nv)],
-            )?;
-            add_bias(&mut s.q, &lw.bq, t, nq);
-            add_bias(&mut s.k, &lw.bk, t, nk);
-            add_bias(&mut s.v, &lw.bv, t, nv);
-            lap!(1);
-            if let (Some(qn), Some(kn)) = (&lw.q_norm, &lw.k_norm) {
-                for r in 0..t {
-                    match cfg.qk_norm {
-                        QkNorm::PerHead | QkNorm::None if qn.len() == hd => {
+            match &lw.mixer {
+                Mixer::Attn(at) => {
+                    if cfg.q_gate {
+                        // one projection gives each head's query, then its output gate
+                        project_many(
+                            pool,
+                            &s.xn,
+                            t,
+                            d,
+                            &mut s.a,
+                            &mut [
+                                (&at.wq, &mut s.qg[..], 2 * nq),
+                                (&at.wk, &mut s.k[..], nk),
+                                (&at.wv, &mut s.v[..], nv),
+                            ],
+                        )?;
+                        for r in 0..t {
                             for h in 0..nh {
-                                rmsnorm_inplace(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], qn, eps);
-                            }
-                            for h in 0..nkv {
-                                rmsnorm_inplace(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], kn, eps);
+                                let src = r * 2 * nq + h * 2 * hd;
+                                s.q[r * nq + h * hd..r * nq + (h + 1) * hd].copy_from_slice(&s.qg[src..src + hd]);
+                                s.gate[r * natt + h * hdv..r * natt + (h + 1) * hdv]
+                                    .copy_from_slice(&s.qg[src + hd..src + hd + hdv]);
                             }
                         }
-                        _ => {
-                            rmsnorm_inplace(&mut s.q[r * nq..(r + 1) * nq], qn, eps);
-                            rmsnorm_inplace(&mut s.k[r * nk..(r + 1) * nk], kn, eps);
+                    } else {
+                        project_many(
+                            pool,
+                            &s.xn,
+                            t,
+                            d,
+                            &mut s.a,
+                            &mut [(&at.wq, &mut s.q[..], nq), (&at.wk, &mut s.k[..], nk), (&at.wv, &mut s.v[..], nv)],
+                        )?;
+                    }
+                    add_bias(&mut s.q, &at.bq, t, nq);
+                    add_bias(&mut s.k, &at.bk, t, nk);
+                    add_bias(&mut s.v, &at.bv, t, nv);
+                    lap!(1);
+                    if let (Some(qn), Some(kn)) = (&at.q_norm, &at.k_norm) {
+                        for r in 0..t {
+                            match cfg.qk_norm {
+                                QkNorm::PerHead | QkNorm::None if qn.len() == hd => {
+                                    for h in 0..nh {
+                                        rmsnorm_inplace(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], qn, eps);
+                                    }
+                                    for h in 0..nkv {
+                                        rmsnorm_inplace(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], kn, eps);
+                                    }
+                                }
+                                _ => {
+                                    rmsnorm_inplace(&mut s.q[r * nq..(r + 1) * nq], qn, eps);
+                                    rmsnorm_inplace(&mut s.k[r * nk..(r + 1) * nk], kn, eps);
+                                }
+                            }
                         }
                     }
+                    let rbase = layer_rope[l] * t * half;
+                    let nope = cfg.nope.get(l).copied().unwrap_or(false);
+                    for r in (0..t).filter(|_| !nope) {
+                        let o = rbase + r * half;
+                        let (c, sn) = (&s.cos[o..o + half], &s.sin[o..o + half]);
+                        for h in 0..nh {
+                            rope::apply(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
+                        }
+                        for h in 0..nkv {
+                            rope::apply(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
+                        }
+                    }
+                    for (r, row) in rows.iter().enumerate() {
+                        items[row.item].seq.kv.store(
+                            l,
+                            row.pos,
+                            &s.k[r * nk..(r + 1) * nk],
+                            &s.v[r * nv..(r + 1) * nv],
+                        );
+                    }
+                    lap!(2);
+                    {
+                        let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
+                        let q = &s.q;
+                        let att = SyncPtr::new(s.att.as_mut_ptr());
+                        let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: cfg.window(l) };
+                        let atasks = &atasks;
+                        let sinks = at.sinks.as_deref();
+                        pool.run(atasks.len(), &|ti| {
+                            let (it, kvh, qv) = &atasks[ti];
+                            attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, sinks);
+                        });
+                    }
+                    lap!(3);
+                    if let Some(gate) = &at.gate {
+                        // out *= sigmoid(gate . x), x the normalized layer input
+                        project(pool, gate, &s.xn, t, d, &mut s.a, &mut s.gate, natt)?;
+                    }
+                    if at.gate.is_some() || cfg.q_gate {
+                        for (o, &g) in s.att[..t * natt].iter_mut().zip(&s.gate[..t * natt]) {
+                            *o *= 1.0 / (1.0 + attn::exp_s(-g));
+                        }
+                    }
+                    project(pool, &at.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
+                    add_bias(&mut s.proj, &at.bo, t, d);
+                }
+                Mixer::Delta(dn) => {
+                    delta_layer(cfg, pool, dn, l, items, s, t)?;
+                    lap!(3);
                 }
             }
-            let rbase = layer_rope[l] * t * half;
-            let nope = cfg.nope.get(l).copied().unwrap_or(false);
-            for r in (0..t).filter(|_| !nope) {
-                let o = rbase + r * half;
-                let (c, sn) = (&s.cos[o..o + half], &s.sin[o..o + half]);
-                for h in 0..nh {
-                    rope::apply(&mut s.q[r * nq + h * hd..r * nq + (h + 1) * hd], c, sn, cfg.rope_style);
-                }
-                for h in 0..nkv {
-                    rope::apply(&mut s.k[r * nk + h * hd..r * nk + (h + 1) * hd], c, sn, cfg.rope_style);
-                }
-            }
-            for (r, row) in rows.iter().enumerate() {
-                items[row.item].seq.kv.store(l, row.pos, &s.k[r * nk..(r + 1) * nk], &s.v[r * nv..(r + 1) * nv]);
-            }
-            lap!(2);
-            {
-                let kvs: Vec<&KvCache> = items.iter().map(|it| &it.seq.kv).collect();
-                let q = &s.q;
-                let att = SyncPtr::new(s.att.as_mut_ptr());
-                let sh = AttnShape { hd, hdv, scale: cfg.attn_scale, window: cfg.window(l) };
-                let atasks = &atasks;
-                let sinks = lw.sinks.as_deref();
-                pool.run(atasks.len(), &|ti| {
-                    let (it, kvh, qv) = &atasks[ti];
-                    attn::attend(kvs[*it], l, *kvh, q, att, qv, &sh, sinks);
-                });
-            }
-            lap!(3);
-            if let Some(gate) = &lw.attn_gate {
-                // out *= sigmoid(gate . x), x the normalized layer input
-                project(pool, gate, &s.xn, t, d, &mut s.a, &mut s.gate, natt)?;
-                for (o, &g) in s.att[..t * natt].iter_mut().zip(&s.gate[..t * natt]) {
-                    *o *= 1.0 / (1.0 + attn::exp_s(-g));
-                }
-            }
-            project(pool, &lw.wo, &s.att, t, natt, &mut s.a, &mut s.proj, d)?;
-            add_bias(&mut s.proj, &lw.bo, t, d);
             if let Some(pn) = &lw.attn_post_norm {
                 for r in 0..t {
                     rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, cfg.post_norm_eps);
@@ -1039,18 +1172,18 @@ impl Engine {
                         let probs: Vec<f32> = match cfg.gating {
                             Gating::Softmax => {
                                 let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                                let e: Vec<f32> = lg.iter().map(|&v| (v - mx).exp()).collect();
+                                let e: Vec<f32> = lg.iter().map(|&v| math::expf(v - mx)).collect();
                                 let sum: f32 = e.iter().sum();
                                 e.iter().map(|v| v / sum).collect()
                             }
-                            Gating::Sigmoid => lg.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
+                            Gating::Sigmoid => lg.iter().map(|&v| math::sigmoidf(v)).collect(),
                             Gating::SoftmaxWeight => lg.to_vec(),
                         };
                         let top = top_k(&probs, k);
                         let mut ws: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
                         if cfg.gating == Gating::SoftmaxWeight {
                             let mx = ws.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                            ws.iter_mut().for_each(|v| *v = (*v - mx).exp());
+                            ws.iter_mut().for_each(|v| *v = math::expf(*v - mx));
                             let sum: f32 = ws.iter().sum();
                             ws.iter_mut().for_each(|v| *v /= sum);
                         }
@@ -1291,7 +1424,7 @@ impl Engine {
                             let gate = match &sh.gate_inp {
                                 Some(gi) => {
                                     let z: f32 = gi.iter().zip(&s.xn[r * d..(r + 1) * d]).map(|(a, b)| a * b).sum();
-                                    1.0 / (1.0 + (-z).exp())
+                                    math::sigmoidf(z)
                                 }
                                 None => 1.0,
                             };
@@ -1354,7 +1487,7 @@ impl Engine {
             }
             if cfg.final_softcap != 0.0 {
                 let cap = cfg.final_softcap;
-                logits.iter_mut().for_each(|v| *v = (*v * (1.0 / cap)).tanh() * cap);
+                logits.iter_mut().for_each(|v| *v = math::tanhf(*v * (1.0 / cap)) * cap);
             }
         }
         lap!(12);
@@ -1408,7 +1541,7 @@ impl Engine {
             let mx = out.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0;
             for o in out.iter_mut() {
-                *o = (*o - mx).exp();
+                *o = math::expf(*o - mx);
                 sum += *o;
             }
             out.iter_mut().for_each(|o| *o /= sum);
@@ -1669,6 +1802,109 @@ impl MoeCtx<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A Gated DeltaNet layer over the normalized rows `s.xn` (`t` rows of `items`, in order),
+/// into `s.proj`; each item's recurrent state moves on by its tokens.
+fn delta_layer(
+    cfg: &Config,
+    pool: &ThreadPool,
+    dn: &weights::DeltaNet,
+    l: usize,
+    items: &mut [BatchItem],
+    s: &mut Scratch,
+    t: usize,
+) -> Result<()> {
+    let ss = cfg.ssm.as_ref().ok_or_else(|| Error::Format("recurrent layer without its sizes".into()))?;
+    let d = cfg.n_embd;
+    let eps = cfg.rms_eps;
+    let (sk, nkh, nvh, vd, cd, dc) = (ss.d_state, ss.n_k_heads, ss.n_v_heads, ss.d_inner, ss.conv_dim(), ss.d_conv);
+    let (kd, sv) = (ss.key_dim(), ss.head_v_dim());
+    project_many(
+        pool,
+        &s.xn,
+        t,
+        d,
+        &mut s.a,
+        &mut [
+            (&dn.wqkv, &mut s.dqkv[..], cd),
+            (&dn.wz, &mut s.dz[..], vd),
+            (&dn.wbeta, &mut s.dbeta[..], nvh),
+            (&dn.walpha, &mut s.dalpha[..], nvh),
+        ],
+    )?;
+    for r in 0..t {
+        for h in 0..nvh {
+            let i = r * nvh + h;
+            s.dbeta[i] = delta::beta(s.dbeta[i]);
+            s.dalpha[i] = delta::log_decay(s.dalpha[i], dn.dt_bias[h], dn.a[h]);
+        }
+    }
+    // the convolution continues each sequence's history
+    let (coff, soff) = delta::offsets(cfg, l);
+    let mut spans = Vec::with_capacity(items.len());
+    let mut r0 = 0;
+    for it in items.iter_mut() {
+        let len = it.tokens.len();
+        let rs = it.seq.rs.as_mut().ok_or_else(|| Error::Format("sequence without a recurrent state".into()))?;
+        delta::conv_silu(
+            &s.dqkv[r0 * cd..(r0 + len) * cd],
+            &mut rs.data[coff..coff + ss.conv_len()],
+            &dn.conv,
+            dc,
+            cd,
+            &mut s.dconv[r0 * cd..(r0 + len) * cd],
+        );
+        spans.push((r0, len));
+        r0 += len;
+    }
+    for r in 0..t {
+        for h in 0..nkh {
+            delta::l2norm(&mut s.dconv[r * cd + h * sk..r * cd + (h + 1) * sk], eps);
+            delta::l2norm(&mut s.dconv[r * cd + kd + h * sk..r * cd + kd + (h + 1) * sk], eps);
+        }
+    }
+    // the delta rule: each (sequence, value head) runs its tokens in order
+    {
+        let states: Vec<SyncPtr<f32>> =
+            items.iter_mut().map(|it| SyncPtr::new(it.seq.rs.as_mut().unwrap().data.as_mut_ptr())).collect();
+        let out = SyncPtr::new(s.dout.as_mut_ptr());
+        let (conv, g, beta) = (&s.dconv, &s.dalpha, &s.dbeta);
+        let scale = 1.0 / (sv as f32).sqrt();
+        let spans = &spans;
+        pool.run(items.len() * nvh, &|ti| {
+            let (i, h) = (ti / nvh, ti % nvh);
+            let (r0, len) = spans[i];
+            // SAFETY: each task owns one head of one sequence's state, and that head's
+            // columns of the output rows.
+            let st = unsafe { std::slice::from_raw_parts_mut(states[i].add(soff + h * sv * sv), sv * sv) };
+            // value heads share key heads in turn (llama.cpp's files are ordered for this)
+            let kh = h % nkh;
+            for r in r0..r0 + len {
+                let row = &conv[r * cd..(r + 1) * cd];
+                let o = unsafe { std::slice::from_raw_parts_mut(out.add(r * vd + h * sv), sv) };
+                delta::step(
+                    st,
+                    &row[kh * sk..(kh + 1) * sk],
+                    &row[kd + kh * sk..kd + (kh + 1) * sk],
+                    &row[2 * kd + h * sv..2 * kd + (h + 1) * sv],
+                    delta::decay(g[r * nvh + h]),
+                    beta[r * nvh + h],
+                    scale,
+                    o,
+                );
+            }
+        });
+    }
+    // each head's output: RMS norm, times silu(z) (into z's rows)
+    for r in 0..t {
+        for h in 0..nvh {
+            let o = &mut s.dout[r * vd + h * sv..r * vd + (h + 1) * sv];
+            rmsnorm_inplace(o, &dn.norm, eps);
+        }
+        attn::silu_mul_inplace(&mut s.dz[r * vd..(r + 1) * vd], &s.dout[r * vd..(r + 1) * vd]);
+    }
+    project(pool, &dn.wout, &s.dz, t, vd, &mut s.a, &mut s.proj, d)
+}
+
 fn norm_rows(pool: &ThreadPool, x: &[f32], out: &mut [f32], inv: &mut [f32], w: &[f32], eps: f32, t: usize, d: usize) {
     if t < 8 {
         for r in 0..t {

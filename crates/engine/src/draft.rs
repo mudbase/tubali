@@ -21,6 +21,12 @@ pub struct Drafter {
 impl Drafter {
     /// `engine` must read text the way the large model does (the same vocabulary).
     pub fn new(engine: Engine, main: &Engine, p_min: f32) -> Result<Drafter> {
+        if engine.cfg.has_recurrent() || main.cfg.has_recurrent() {
+            // rejected guesses would need the recurrent state from before them
+            return Err(Error::Unsupported(
+                "a draft model with a model that has recurrent (linear-attention) layers".into(),
+            ));
+        }
         let (a, b) = (&engine.tokenizer, &main.tokenizer);
         let n = a.vocab_size().min(b.vocab_size());
         let differ = a.vocab_size().abs_diff(b.vocab_size()) > 128

@@ -81,7 +81,12 @@ impl Shape {
         for l in 0..cfg.n_layer {
             let w = cfg.window(l);
             let ring = if w > 0 { (w + step.max(1) + KB - 2) / KB + 2 } else { usize::MAX };
-            if ring < all {
+            if cfg.is_recurrent(l) {
+                // a Gated DeltaNet layer keeps a recurrent state instead (see `Sequence`)
+                chunks.push(0);
+                rows.push(0);
+                window.push(0);
+            } else if ring < all {
                 chunks.push(ring);
                 rows.push(ring * KB);
                 window.push(w);
@@ -191,6 +196,9 @@ impl KvCache {
         let one = Shape::new(cfg, tokens, step);
         let (mut k, mut v) = (0, 0);
         for l in 0..cfg.n_layer {
+            if cfg.is_recurrent(l) {
+                continue;
+            }
             let (kp, vp) = if one.window[l] > 0 && max_seqs > 0 {
                 ((max_seqs * one.chunks[l] * KB).min(tokens.div_ceil(KB) * KB), (max_seqs * one.rows[l]).min(tokens))
             } else {
@@ -322,6 +330,9 @@ impl KvCache {
 
     /// The chunks of layer `l` a sequence continuing after position `n` still reads.
     fn needed_chunks(&self, l: usize, n: usize) -> std::ops::Range<usize> {
+        if self.shape.chunks[l] == 0 {
+            return 0..0; // no KV (a recurrent layer)
+        }
         let w = self.shape.window[l];
         let lo = if w > 0 { n.saturating_sub(w) / KB } else { 0 };
         lo..n.div_ceil(KB)

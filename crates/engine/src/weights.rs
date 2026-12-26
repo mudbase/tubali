@@ -158,8 +158,9 @@ pub enum Ffn {
     },
 }
 
-pub struct Layer {
-    pub attn_norm: Vec<f32>,
+/// Softmax attention over the KV cache.
+pub struct Attn {
+    /// Queries; with [`crate::config::Config::q_gate`], a query then an output gate per head.
     pub wq: Tensor,
     pub wk: Tensor,
     pub wv: Tensor,
@@ -170,15 +171,45 @@ pub struct Layer {
     pub bo: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// A learned logit per query head that joins each softmax (gpt-oss).
+    pub sinks: Option<Vec<f32>>,
+    /// Gate on the attention output, `out * sigmoid(gate . x)` (Muse Glimmer).
+    pub gate: Option<Tensor>,
+}
+
+/// Gated DeltaNet: linear attention with a recurrent state per sequence (Qwen3.5).
+pub struct DeltaNet {
+    /// Q, K and V before the convolution (`2 * key_dim + d_inner` rows).
+    pub wqkv: Tensor,
+    /// The output gate z (`d_inner` rows).
+    pub wz: Tensor,
+    /// One row per value head each.
+    pub wbeta: Tensor,
+    pub walpha: Tensor,
+    /// Convolution taps, `[tap][channel]`, oldest input first.
+    pub conv: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// `-exp(A_log)` per value head.
+    pub a: Vec<f32>,
+    /// RMS norm weights of a value head's output.
+    pub norm: Vec<f32>,
+    pub wout: Tensor,
+}
+
+/// What mixes information across positions in a layer.
+pub enum Mixer {
+    Attn(Attn),
+    Delta(DeltaNet),
+}
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub mixer: Mixer,
     /// Norm of the attention output before the residual add (Gemma 3).
     pub attn_post_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     /// Norm of the feed-forward output before the residual add (Gemma 3).
     pub ffn_post_norm: Option<Vec<f32>>,
-    /// A learned logit per query head that joins each softmax (gpt-oss).
-    pub sinks: Option<Vec<f32>>,
-    /// Gate on the attention output, `out * sigmoid(gate . x)` (Muse Glimmer).
-    pub attn_gate: Option<Tensor>,
     pub ffn: Ffn,
 }
 
@@ -361,7 +392,9 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
     let rope_long = l.vec("rope_factors_long.weight")?;
     let rope_short = l.vec("rope_factors_short.weight")?;
     let gpt_oss = cfg.arch == "gpt-oss";
-    let (nq, nk, nv) = (cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_head_kv * cfg.head_dim_v);
+    // with a query gate, the query projection gives a query and a gate per head
+    let nq = cfg.n_head * cfg.head_dim * if cfg.q_gate { 2 } else { 1 };
+    let (nk, nv) = (cfg.n_head_kv * cfg.head_dim, cfg.n_head_kv * cfg.head_dim_v);
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
         let n = |s: &str| format!("blk.{i}.{s}");
@@ -451,59 +484,17 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
                 }
             }
         };
-        // Q, K and V: separate, or stacked in one matrix (Phi-3)
-        let (wq, wk, wv, bq, bk, bv) = match l.opt(&n("attn_qkv.weight"))? {
-            Some(qkv) => {
-                if qkv.rows() != nq + nk + nv {
-                    return Err(Error::Format(format!(
-                        "blk.{i}.attn_qkv has {} rows, not {}",
-                        qkv.rows(),
-                        nq + nk + nv
-                    )));
-                }
-                let (bq, bk, bv) = match l.vec(&n("attn_qkv.bias"))? {
-                    Some(b) => (Some(b[..nq].to_vec()), Some(b[nq..nq + nk].to_vec()), Some(b[nq + nk..].to_vec())),
-                    None => (l.vec(&n("attn_q.bias"))?, l.vec(&n("attn_k.bias"))?, l.vec(&n("attn_v.bias"))?),
-                };
-                (
-                    qkv.rows_view(0, nq, &n("attn_q.weight"))?,
-                    qkv.rows_view(nq, nk, &n("attn_k.weight"))?,
-                    qkv.rows_view(nq + nk, nv, &n("attn_v.weight"))?,
-                    bq,
-                    bk,
-                    bv,
-                )
-            }
-            None => (
-                l.get(&n("attn_q.weight"))?,
-                l.get(&n("attn_k.weight"))?,
-                l.get(&n("attn_v.weight"))?,
-                l.vec(&n("attn_q.bias"))?,
-                l.vec(&n("attn_k.bias"))?,
-                l.vec(&n("attn_v.bias"))?,
-            ),
+        let mixer = if cfg.is_recurrent(i) {
+            Mixer::Delta(load_delta(&l, cfg, i)?)
+        } else {
+            Mixer::Attn(load_attn(&l, cfg, i, nq, nk, nv)?)
         };
-        let sinks = l.vec(&n("attn_sinks.weight"))?;
-        if sinks.as_ref().is_some_and(|s| s.len() != cfg.n_head) {
-            return Err(Error::Format(format!("blk.{i}.attn_sinks does not have one value per head")));
-        }
         layers.push(Layer {
             attn_norm,
-            wq,
-            wk,
-            wv,
-            wo: l.get(&n("attn_output.weight"))?,
-            bq,
-            bk,
-            bv,
-            bo: l.vec(&n("attn_output.bias"))?,
-            q_norm: l.vec(&n("attn_q_norm.weight"))?,
-            k_norm: l.vec(&n("attn_k_norm.weight"))?,
+            mixer,
             attn_post_norm,
             ffn_norm,
             ffn_post_norm: l.vec(&n("post_ffw_norm.weight"))?,
-            sinks,
-            attn_gate: l.opt(&n("attn_gate.weight"))?,
             ffn,
         });
     }
@@ -524,5 +515,122 @@ pub fn load(g: &Gguf, cfg: &Config, mode: LoadMode, progress: &dyn Fn(u64, u64))
         layers,
         resident_bytes,
         expert_bytes: expert_bytes(g),
+    })
+}
+
+fn load_attn(l: &Loader, cfg: &Config, i: usize, nq: usize, nk: usize, nv: usize) -> Result<Attn> {
+    let n = |s: &str| format!("blk.{i}.{s}");
+    // Q, K and V: separate, or stacked in one matrix (Phi-3)
+    let (wq, wk, wv, bq, bk, bv) = match l.opt(&n("attn_qkv.weight"))? {
+        Some(qkv) => {
+            if qkv.rows() != nq + nk + nv {
+                return Err(Error::Format(format!("blk.{i}.attn_qkv has {} rows, not {}", qkv.rows(), nq + nk + nv)));
+            }
+            let (bq, bk, bv) = match l.vec(&n("attn_qkv.bias"))? {
+                Some(b) => (Some(b[..nq].to_vec()), Some(b[nq..nq + nk].to_vec()), Some(b[nq + nk..].to_vec())),
+                None => (l.vec(&n("attn_q.bias"))?, l.vec(&n("attn_k.bias"))?, l.vec(&n("attn_v.bias"))?),
+            };
+            (
+                qkv.rows_view(0, nq, &n("attn_q.weight"))?,
+                qkv.rows_view(nq, nk, &n("attn_k.weight"))?,
+                qkv.rows_view(nq + nk, nv, &n("attn_v.weight"))?,
+                bq,
+                bk,
+                bv,
+            )
+        }
+        None => (
+            l.get(&n("attn_q.weight"))?,
+            l.get(&n("attn_k.weight"))?,
+            l.get(&n("attn_v.weight"))?,
+            l.vec(&n("attn_q.bias"))?,
+            l.vec(&n("attn_k.bias"))?,
+            l.vec(&n("attn_v.bias"))?,
+        ),
+    };
+    let sinks = l.vec(&n("attn_sinks.weight"))?;
+    if sinks.as_ref().is_some_and(|s| s.len() != cfg.n_head) {
+        return Err(Error::Format(format!("blk.{i}.attn_sinks does not have one value per head")));
+    }
+    if wq.rows() != nq {
+        return Err(Error::Format(format!("blk.{i}.attn_q has {} rows, not {nq}", wq.rows())));
+    }
+    Ok(Attn {
+        wq,
+        wk,
+        wv,
+        wo: l.get(&n("attn_output.weight"))?,
+        bq,
+        bk,
+        bv,
+        bo: l.vec(&n("attn_output.bias"))?,
+        q_norm: l.vec(&n("attn_q_norm.weight"))?,
+        k_norm: l.vec(&n("attn_k_norm.weight"))?,
+        sinks,
+        gate: if cfg.q_gate { None } else { l.opt(&n("attn_gate.weight"))? },
+    })
+}
+
+/// A Gated DeltaNet layer: Q, K, V and the gate z come fused in one matrix or as two,
+/// beta and alpha likewise.
+fn load_delta(l: &Loader, cfg: &Config, i: usize) -> Result<DeltaNet> {
+    let n = |s: &str| format!("blk.{i}.{s}");
+    let ss = cfg.ssm.as_ref().ok_or_else(|| Error::Format("linear-attention layer without its sizes".into()))?;
+    let (cd, vd, nvh) = (ss.conv_dim(), ss.d_inner, ss.n_v_heads);
+    let (wqkv, wz) = match l.opt(&n("attn_qkv_gate.weight"))? {
+        Some(t) => {
+            if t.rows() != cd + vd {
+                return Err(Error::Format(format!("blk.{i}.attn_qkv_gate has {} rows, not {}", t.rows(), cd + vd)));
+            }
+            (t.rows_view(0, cd, &n("attn_qkv.weight"))?, t.rows_view(cd, vd, &n("attn_gate.weight"))?)
+        }
+        None => (l.get(&n("attn_qkv.weight"))?, l.get(&n("attn_gate.weight"))?),
+    };
+    let (wbeta, walpha) = match l.opt(&n("ssm_beta_alpha.weight"))? {
+        Some(t) => {
+            if t.rows() != 2 * nvh {
+                return Err(Error::Format(format!("blk.{i}.ssm_beta_alpha has {} rows, not {}", t.rows(), 2 * nvh)));
+            }
+            (t.rows_view(0, nvh, &n("ssm_beta.weight"))?, t.rows_view(nvh, nvh, &n("ssm_alpha.weight"))?)
+        }
+        None => (l.get(&n("ssm_beta.weight"))?, l.get(&n("ssm_alpha.weight"))?),
+    };
+    let need = |name: String, len: usize| -> Result<Vec<f32>> {
+        let v = l.vec(&name)?.ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
+        if v.len() != len {
+            return Err(Error::Format(format!("{name} has {} values, not {len}", v.len())));
+        }
+        Ok(v)
+    };
+    let check = |t: &Tensor, rows: usize, cols: usize| -> Result<()> {
+        if t.rows() != rows || t.cols() != cols {
+            return Err(Error::Format(format!("{} is {}x{}, not {rows}x{cols}", t.name, t.rows(), t.cols())));
+        }
+        Ok(())
+    };
+    check(&wqkv, cd, cfg.n_embd)?;
+    check(&wz, vd, cfg.n_embd)?;
+    check(&wbeta, nvh, cfg.n_embd)?;
+    check(&walpha, nvh, cfg.n_embd)?;
+    let wout = l.get(&n("ssm_out.weight"))?;
+    check(&wout, cfg.n_embd, vd)?;
+    // the file keeps each channel's taps together; the convolution reads a tap's channels
+    let taps = need(n("ssm_conv1d.weight"), cd * ss.d_conv)?;
+    let mut conv = vec![0f32; cd * ss.d_conv];
+    for c in 0..cd {
+        for k in 0..ss.d_conv {
+            conv[k * cd + c] = taps[c * ss.d_conv + k];
+        }
+    }
+    Ok(DeltaNet {
+        wqkv,
+        wz,
+        wbeta,
+        walpha,
+        conv,
+        dt_bias: need(n("ssm_dt.bias"), nvh)?,
+        a: need(n("ssm_a"), nvh)?,
+        norm: need(n("ssm_norm.weight"), ss.head_v_dim())?,
+        wout,
     })
 }

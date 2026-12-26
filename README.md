@@ -31,10 +31,10 @@ With llama.cpp the kernel pushes the database's data out of memory to make room 
 
 **Correctness.**
 
-- Logits match llama.cpp on 11 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time.
+- Logits match llama.cpp on 14 architectures and 20 quantization types, from F32 down to IQ1_S (`tools/check_matrix.sh`). On the real Granite model in F32, the mean KL divergence from llama.cpp is 0.00000 and the top token agrees 100% of the time; on real Qwen3.5, Gemma 3 and Phi-4-mini files the differences are the size of llama.cpp's own between its two attention paths.
 - Streaming experts from disk gives bit-identical results to holding the whole model in memory.
 - Results are batch-invariant: a request's numbers are bit-identical whether it runs alone or batched with other customers' requests. The batch kernels unpack each weight block once for many tokens and still do exactly the arithmetic of the single-token kernels.
-- For K-quant and i-quant models the arithmetic is the same on every CPU: an x86 server with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit.
+- For K-quant and i-quant models the arithmetic is the same on every CPU: an x86 server with AVX-512, one with only AVX2 and an ARM server give the same logits bit for bit (mixture-of-experts routers and Qwen3.5's recurrent layers included).
 
 **Prompts** with everything in memory: Tubali reads 314 to 342 tokens/s on Granite (64- and 512-token prompts), llama.cpp 162 to 171 by default and 246 to 334 with repacking off.
 
@@ -149,13 +149,14 @@ No dependencies; Node 18+, Deno, Bun and browsers. Retries `429` and `503` as th
 - **Prefetching.** Weights are requested 4 KiB ahead of the row being computed, because generation mostly waits for memory and the hardware prefetcher stops at every 4 KiB page.
 - **Kernels.** Dot products for ggml's formats (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4) with AVX2, AVX-512 and VNNI on x86 and NEON on ARM, and batch kernels that unpack each weight block once for many tokens. For the K-quants and i-quants every kernel computes each block's exact integer sums and then the same float steps, so the bits never depend on the CPU or the batch.
 - **Attention.** FlashAttention-style: keys in chunks of 16 positions with a running softmax, nothing the size of the context ever stored, f16 or 8-bit KV cache. Sliding-window layers (Gemma 3, gpt-oss) keep only a ring of recent positions.
+- **Linear attention.** Qwen3.5's Gated DeltaNet layers keep a fixed-size state per request instead of a KV cache, so only one layer in four grows with the context. The state is saved where a chat's next turn is likely to part from the current one, and prompt caching resumes from there.
 - **Tokenizer.** Byte-level BPE and SentencePiece, matching llama.cpp token for token on its reference vocabularies.
 
 ## Supported models
 
-Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss, Muse Glimmer (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
+Architectures: Llama (including Llama 3.1's rope), Mistral, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5 (also Qwen3.6 and Qwen3.8: the dense 0.8B to 27B models and the 35B-A3B, 122B-A10B and 397B-A17B mixtures of experts), OLMoE, Granite, Granite MoE, Gemma 3, Phi-3 and Phi-4, gpt-oss, Muse Glimmer (GGUF files), with RoPE scaling (linear, YaRN, LongRoPE). Formats: F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S to IQ4_XS, MXFP4. Streaming needs a mixture-of-experts model; dense models run in memory.
 
-Not yet: GPUs, DeepSeek's attention (MLA), hybrid models such as Qwen3-Next, Gemma 3n and Gemma 4, vision, Windows and macOS builds.
+Not yet: GPUs, DeepSeek's attention (MLA), Qwen3-Next, Gemma 3n and Gemma 4, multi-token prediction drafting, vision, Windows and macOS builds.
 
 ## Tests and benchmarks
 

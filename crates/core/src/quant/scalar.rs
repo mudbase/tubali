@@ -112,32 +112,50 @@ pub fn quantize_q8k_act(x: &[f32], out: &mut [u8]) {
 
 // ---------------------------------------------------------------- dot products (weight row x activation row)
 
-pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let w = w as *const f32;
-    let a = a as *const f32;
-    let mut s = 0f32;
-    for i in 0..n {
-        s += ptr::read_unaligned(w.add(i)) * ptr::read_unaligned(a.add(i));
+/// The dot product of float weights that every path computes, so x86 and ARM give the
+/// same bits: 32 lanes of fused multiply-adds (four accumulators of eight lanes, a run of
+/// 8 left over going to the first), the accumulators added lane by lane as
+/// `(a0 + a1) + (a2 + a3)`, the eight lanes summed as
+/// `((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))`, then the last values one by one.
+#[inline(always)]
+pub unsafe fn dot_float(n: usize, w: impl Fn(usize) -> f32, a: *const f32) -> f32 {
+    let mut acc = [[0f32; 8]; 4];
+    let mut i = 0;
+    while i + 32 <= n {
+        for (k, ak) in acc.iter_mut().enumerate() {
+            for (l, x) in ak.iter_mut().enumerate() {
+                let j = i + 8 * k + l;
+                *x = w(j).mul_add(ptr::read_unaligned(a.add(j)), *x);
+            }
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        for (l, x) in acc[0].iter_mut().enumerate() {
+            *x = w(i + l).mul_add(ptr::read_unaligned(a.add(i + l)), *x);
+        }
+        i += 8;
+    }
+    let v: [f32; 8] = std::array::from_fn(|l| (acc[0][l] + acc[1][l]) + (acc[2][l] + acc[3][l]));
+    let mut s = ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+    while i < n {
+        s += w(i) * ptr::read_unaligned(a.add(i));
+        i += 1;
     }
     s
+}
+
+pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let w = w as *const f32;
+    dot_float(n, |i| ptr::read_unaligned(w.add(i)), a as *const f32)
 }
 
 pub unsafe fn dot_f16(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let a = a as *const f32;
-    let mut s = 0f32;
-    for i in 0..n {
-        s += f16_to_f32(rd16(w.add(i * 2))) * ptr::read_unaligned(a.add(i));
-    }
-    s
+    dot_float(n, |i| f16_to_f32(rd16(w.add(i * 2))), a as *const f32)
 }
 
 pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let a = a as *const f32;
-    let mut s = 0f32;
-    for i in 0..n {
-        s += bf16_to_f32(rd16(w.add(i * 2))) * ptr::read_unaligned(a.add(i));
-    }
-    s
+    dot_float(n, |i| bf16_to_f32(rd16(w.add(i * 2))), a as *const f32)
 }
 
 pub unsafe fn dot_q4_0(n: usize, w: *const u8, a: *const u8) -> f32 {

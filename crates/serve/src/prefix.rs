@@ -65,7 +65,9 @@ impl PrefixCache {
                 continue;
             }
             let n = common_start(&e.seq.tokens[..e.seq.pos.min(e.seq.tokens.len())], prompt, limit);
-            if n >= self.min_tokens && best.as_ref().map_or(true, |b| n > b.tokens) && e.seq.can_share_prefix(n) {
+            // a model with recurrent layers can only resume at the points it saved
+            let n = e.seq.share_len(n);
+            if n >= self.min_tokens && best.as_ref().map_or(true, |b| n > b.tokens) {
                 best = Some(Hit { index: i, tokens: n });
             }
         }

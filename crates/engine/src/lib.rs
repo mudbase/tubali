@@ -8,11 +8,13 @@
 
 pub mod attn;
 pub mod config;
+pub mod delta;
 pub mod draft;
 pub mod engine;
 pub mod experts;
 pub mod governor;
 pub mod kv;
+pub mod math;
 pub mod predict;
 pub mod rope;
 pub mod sampler;

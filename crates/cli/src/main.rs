@@ -164,6 +164,10 @@ struct EngineArgs {
     /// How the KV cache stores keys and values: f16, or q8 (8-bit, about half the memory).
     #[arg(long, default_value = "f16")]
     kv_type: String,
+    /// Requests with a recurrent state to reserve memory for (Qwen3.5 and other models with
+    /// linear-attention layers): each holds a fixed-size state whatever its length.
+    #[arg(long, default_value_t = 4)]
+    recurrent_seqs: usize,
     /// Most tokens per forward pass.
     #[arg(long, default_value_t = 256)]
     batch: usize,
@@ -253,6 +257,7 @@ impl EngineArgs {
             // one sequence unless the server says otherwise
             max_seqs: 1,
             kv_type: self.kv_type.parse()?,
+            recurrent_seqs: self.recurrent_seqs.max(1),
             max_batch: self.batch,
             io_threads: self.io_threads,
             demand_threads: self.demand_threads,

@@ -3,6 +3,8 @@
 ## Unreleased
 
 Models and formats
+- Qwen3.5, Qwen3.6 and Qwen3.8 (llama.cpp's `qwen35` and `qwen35moe`): Gated DeltaNet layers (a short convolution, then the gated delta rule with a recurrent state per request) with a full gated-attention layer every fourth, partial interleaved M-RoPE, mixtures of experts with a gated shared expert, fused or separate projections, and the multi-token prediction layer skipped. Matches llama.cpp on synthetic models (F32 to 2e-6, Q8_0 to 1e-7) and on the real Qwen3.5-0.8B (mean KL divergence 0.0009 over 600 tokens, llama.cpp against itself 0.0007; perplexity 26.30 against 26.26). Streaming the experts of the mixtures gives bit-identical results
+- A request's recurrent state is saved where later prompts usually part from it (before the second message and before the reply's header), so prompt caching works for these models too: the next turn of a chat and a new question after the same system prompt resume from a saved state. `--recurrent-seqs` / `engine.recurrent_seqs` bounds the memory kept for states (default 4 requests). Guessing ahead and draft models are off for them for now
 - New architectures: Gemma 3 (sliding-window layers with their own rope, post norms, GELU), Phi-3, Phi-3.5 and Phi-4 (fused matrices, LongRoPE, partial rotary), gpt-oss (attention sinks, alternating sliding window, YaRN, biases on every expert, top-k-then-softmax routing) and Meta's Muse Glimmer 1.5 (normalized embeddings, a sigmoid gate on the attention output, rope only in the sliding-window layers, logit multiplier). Each matches llama.cpp on synthetic models in several formats
 - New formats: MXFP4 (gpt-oss), IQ4_NL, IQ4_XS and the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S (IQ2_M files), IQ3_XXS and IQ3_S (IQ3_M files). The i-quants and IQ4_XS compute an exact integer per block, like the K-quants
 - RoPE scaling: YaRN and LongRoPE, computed as ggml does, and a separate rope for sliding-window layers
@@ -14,6 +16,7 @@ Speed
 - Speculative decoding with a draft model (`--model-draft`, `engine.model_draft`): a small model of the same family proposes tokens and the model checks them in one step. It shares the model's threads, stops when unsure (`--draft-p-min`), and drafts only as much as its measured cost and keep rate pay for. Greedy output is identical with and without it
 - Q5_0 (which Gemma 3 files use for tensors whose width is not a multiple of 256) gets AVX2, VNNI and NEON kernels, single and batched; it was scalar
 - ARM64: NEON kernels for the common formats (with the dot-product instructions when present), attention and activations. A Q4_K_M model gives the same logits bit for bit on ARM as on x86. CI tests on ARM runners; releases get an ARM64 binary
+- Float weights (F32, F16, BF16: the routers of most mixture-of-experts files) now take the same lanes and order on every CPU, and the router softmax, gates and softcap use exp and tanh built from basic arithmetic, so mixture-of-experts models with float routers (Qwen2-MoE, Qwen3.5) also give the same bits on ARM as on x86
 
 Server
 - Prompt caching: a tenant's finished requests keep their KV, and a new request that starts the same way (a system prompt, earlier turns of a chat) skips that part. Entries never cross tenants. `prompt_cache` (default 32 entries), `usage.prompt_tokens_details.cached_tokens`

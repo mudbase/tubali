@@ -15,6 +15,9 @@ pub struct RopeTable {
     attn_factor: f32,
     corr: [f32; 2],
     factors: Option<Vec<f32>>,
+    /// Pairs turned by position 0 whatever the token's position (M-RoPE's fourth section,
+    /// which text tokens leave at 0).
+    fixed: Vec<bool>,
 }
 
 impl RopeTable {
@@ -29,7 +32,14 @@ impl RopeTable {
             attn_factor: r.attn_factor,
             corr: corr_dims(n_dims, r.n_ctx_orig, r.base, r.beta_fast, r.beta_slow),
             factors,
+            fixed: Vec::new(),
         }
+    }
+
+    /// Turn the pairs marked in `fixed` by position 0 (see [`crate::config::Config::rope_fixed`]).
+    pub fn with_fixed(mut self, fixed: &[bool]) -> RopeTable {
+        self.fixed = fixed.to_vec();
+        self
     }
 
     /// cos and sin of every rotated pair at position `pos`.
@@ -37,7 +47,9 @@ impl RopeTable {
         let mut theta = pos as f32;
         for i in 0..self.half {
             let ff = self.factors.as_ref().map_or(1.0, |f| f[i]);
-            let (c, s) = yarn(theta / ff, self.freq_scale, self.corr, i, self.ext_factor, self.attn_factor);
+            // ggml keeps a separate angle per M-RoPE section; the fourth starts (and stays) at 0
+            let th = if self.fixed.get(i).copied().unwrap_or(false) { 0.0 } else { theta };
+            let (c, s) = yarn(th / ff, self.freq_scale, self.corr, i, self.ext_factor, self.attn_factor);
             cos[i] = c;
             sin[i] = s;
             theta *= self.theta_scale;

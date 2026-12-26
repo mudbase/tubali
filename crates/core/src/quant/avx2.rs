@@ -75,18 +75,24 @@ pub unsafe fn dot_f16(n: usize, w: *const u8, a: *const u8) -> f32 {
 
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
+    // the same lanes and order as dot_f32 (see scalar::dot_float)
     let a = a as *const f32;
-    let mut acc = [_mm256_setzero_ps(); 2];
+    let bf = |p: *const u8| {
+        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i)), 16))
+    };
+    let mut acc = [_mm256_setzero_ps(); 4];
     let mut i = 0;
-    while i + 16 <= n {
-        for k in 0..2 {
-            let h = _mm_loadu_si128(w.add((i + k * 8) * 2) as *const __m128i);
-            let f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
-            acc[k] = _mm256_fmadd_ps(f, _mm256_loadu_ps(a.add(i + k * 8)), acc[k]);
+    while i + 32 <= n {
+        for k in 0..4 {
+            acc[k] = _mm256_fmadd_ps(bf(w.add((i + k * 8) * 2)), _mm256_loadu_ps(a.add(i + k * 8)), acc[k]);
         }
-        i += 16;
+        i += 32;
     }
-    let mut s = hsum_ps(_mm256_add_ps(acc[0], acc[1]));
+    while i + 8 <= n {
+        acc[0] = _mm256_fmadd_ps(bf(w.add(i * 2)), _mm256_loadu_ps(a.add(i)), acc[0]);
+        i += 8;
+    }
+    let mut s = hsum_ps(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])));
     while i < n {
         s += crate::f16::bf16_to_f32(rd16(w.add(i * 2))) * *a.add(i);
         i += 1;

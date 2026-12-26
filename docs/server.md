@@ -33,6 +33,7 @@
 | `mode` | `auto` | `auto`, `ram`, `stream` or `mmap` |
 | `kv_tokens` | 4096 | KV cache tokens shared by all running requests |
 | `kv_type` | `f16` | `f16`, or `q8` for 8-bit keys and values (about half the memory) |
+| `recurrent_seqs` | `4` | requests with a recurrent state to reserve memory for (Qwen3.5 and other models with linear-attention layers; each state is a fixed size, about 60 MB per request on Qwen3.5-35B-A3B). More requests wait, and cached prompts make way |
 | `max_batch` | 256 | Most tokens in one step |
 | `io_threads` | 8 | Expert reader threads |
 | `demand_threads` | 3 | Of those, threads kept for reads compute is waiting for |

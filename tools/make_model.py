@@ -39,6 +39,10 @@ ARCHES = {
     # Muse Glimmer: normalized embeddings, gated attention output, post norms, rope only in
     # sliding-window layers, logit multiplier and softcap
     "muse-glimmer": ("qwen2", False, "head", False, False, False),
+    # Qwen3.5 (also 3.6, 3.8): Gated DeltaNet layers with a full gated-attention layer every
+    # fourth, partial M-RoPE, optional multi-token prediction layer; MoE with a gated shared expert
+    "qwen35": ("qwen2", False, "head", False, False, False),
+    "qwen35moe": ("qwen2", True, "head", False, True, False),
 }
 
 
@@ -89,6 +93,17 @@ def main():
     ap.add_argument("--router-std", type=float, default=0.5,
                     help="router weight scale; larger values make routing less uniform")
     ap.add_argument("--dtype", default="f32", choices=["f32", "f16"])
+    # Qwen3.5
+    ap.add_argument("--head-dim", type=int, default=0, help="attention head size (default embd / heads)")
+    ap.add_argument("--rope-dim", type=int, default=0, help="rotated dimensions (default all)")
+    ap.add_argument("--rope-sections", default="3,3,2,0", help="M-RoPE sections (pairs)")
+    ap.add_argument("--ssm-state", type=int, default=32, help="key and value head size of DeltaNet layers")
+    ap.add_argument("--ssm-k-heads", type=int, default=4)
+    ap.add_argument("--ssm-v-heads", type=int, default=8)
+    ap.add_argument("--interval", type=int, default=4, help="every n-th layer is full attention")
+    ap.add_argument("--recurrent-array", action="store_true", help="list recurrent layers in the file")
+    ap.add_argument("--fused", action="store_true", help="fused attn_qkv_gate and ssm_beta_alpha tensors")
+    ap.add_argument("--mtp", type=int, default=0, help="multi-token prediction layers after the main ones")
     a = ap.parse_args()
 
     vocab_name, moe, qk_norm, biases, shared, granite = ARCHES[a.arch]
@@ -99,12 +114,15 @@ def main():
     gguf_arch = "llama" if a.arch == "mixtral" else a.arch
     rng = np.random.default_rng(a.seed)
     dt = np.float32 if a.dtype == "f32" else np.float16
-    d, hd = a.embd, a.embd // a.heads
+    d, hd = a.embd, a.head_dim or a.embd // a.heads
+    qwen35 = a.arch in ("qwen35", "qwen35moe")
+    if not qwen35:
+        a.mtp = 0
 
     w = gguf.GGUFWriter(a.out, gguf_arch)
     n_vocab = copy_tokenizer(w, os.path.join(LLAMA_CPP, "models", f"ggml-vocab-{vocab_name}.gguf"))
     w.add_name(f"tubali-test-{a.arch}")
-    w.add_block_count(a.layers)
+    w.add_block_count(a.layers + a.mtp)
     w.add_context_length(a.ctx)
     w.add_embedding_length(d)
     # Mixtral, Granite MoE and OLMoE describe the expert width with feed_forward_length.
@@ -113,7 +131,7 @@ def main():
     w.add_head_count_kv(a.kv_heads)
     w.add_key_length(hd)
     w.add_value_length(hd)
-    rope_dim = hd * 3 // 4 if a.arch == "phi3" else hd
+    rope_dim = a.rope_dim or (hd * 3 // 4 if a.arch == "phi3" else hd)
     w.add_rope_dimension_count(rope_dim)
     base = {"llama": 10000.0, "mixtral": 10000.0, "gpt-oss": 150000.0, "phi3": 10000.0,
             "muse-glimmer": 500000.0}.get(a.arch, 1000000.0)
@@ -144,6 +162,21 @@ def main():
         w.add_array(arch_key("attention.sliding_window_pattern"), [i % 4 < 3 for i in range(a.layers)])
         w.add_float32(arch_key("logit_scale"), 0.1961161345243454)
         w.add_float32(arch_key("final_logit_softcapping"), 20.0)
+    if qwen35:
+        S, nkh, nvh = a.ssm_state, a.ssm_k_heads, a.ssm_v_heads
+        w.add_array(arch_key("rope.dimension_sections"), [int(x) for x in a.rope_sections.split(",")])
+        w.add_uint32(arch_key("ssm.conv_kernel"), 4)
+        w.add_uint32(arch_key("ssm.state_size"), S)
+        w.add_uint32(arch_key("ssm.group_count"), nkh)
+        w.add_uint32(arch_key("ssm.time_step_rank"), nvh)
+        w.add_uint32(arch_key("ssm.inner_size"), nvh * S)
+        recurrent = [(i < a.layers) and (i + 1) % a.interval != 0 for i in range(a.layers + a.mtp)]
+        if a.recurrent_array:
+            w.add_array(arch_key("attention.recurrent_layers"), recurrent)
+        else:
+            w.add_uint32(arch_key("full_attention_interval"), a.interval)
+        if a.mtp:
+            w.add_uint32(arch_key("nextn_predict_layers"), a.mtp)
     w.add_vocab_size(n_vocab)
     w.add_file_type(gguf.LlamaFileType.ALL_F32 if a.dtype == "f32" else gguf.LlamaFileType.MOSTLY_F16)
     if moe:
@@ -174,8 +207,61 @@ def main():
     if a.arch == "phi3":
         w.add_tensor("rope_factors_long.weight", (1.0 + np.arange(rope_dim // 2) * 0.5).astype(np.float32))
         w.add_tensor("rope_factors_short.weight", (1.0 + np.arange(rope_dim // 2) * 0.1).astype(np.float32))
-    for i in range(a.layers):
+    def qwen35_layer(p, rec, mtp):
+        S, nkh, nvh = a.ssm_state, a.ssm_k_heads, a.ssm_v_heads
+        kd, vd = S * nkh, S * nvh
+        cd = 2 * kd + vd
+        w.add_tensor(p + "attn_norm.weight", norm(d))
+        w.add_tensor(p + "post_attention_norm.weight", norm(d))
+        if rec:
+            if a.fused:
+                w.add_tensor(p + "attn_qkv_gate.weight", rnd(cd + vd, d, std=0.1))
+                w.add_tensor(p + "ssm_beta_alpha.weight", rnd(2 * nvh, d, std=0.1))
+            else:
+                w.add_tensor(p + "attn_qkv.weight", rnd(cd, d, std=0.1))
+                w.add_tensor(p + "attn_gate.weight", rnd(vd, d, std=0.1))
+                w.add_tensor(p + "ssm_beta.weight", rnd(nvh, d, std=0.1))
+                w.add_tensor(p + "ssm_alpha.weight", rnd(nvh, d, std=0.1))
+            # taps [channel][4]; ggml shape [4, channels]
+            w.add_tensor(p + "ssm_conv1d.weight", (rng.standard_normal((cd, 4)) * 0.5).astype(np.float32))
+            # as the reference model initializes them: A in [1, 16), dt in [0.001, 0.1]
+            A = rng.uniform(1.0, 16.0, nvh)
+            dtv = np.exp(rng.uniform(np.log(0.001), np.log(0.1), nvh))
+            w.add_tensor(p + "ssm_a", (-A).astype(np.float32))
+            w.add_tensor(p + "ssm_dt.bias", (dtv + np.log(-np.expm1(-dtv))).astype(np.float32))
+            w.add_tensor(p + "ssm_norm.weight", norm(S))
+            w.add_tensor(p + "ssm_out.weight", rnd(d, vd, std=0.05))
+        else:
+            w.add_tensor(p + "attn_q.weight", rnd(2 * a.heads * hd, d, std=0.05))
+            w.add_tensor(p + "attn_k.weight", rnd(a.kv_heads * hd, d, std=0.05))
+            w.add_tensor(p + "attn_v.weight", rnd(a.kv_heads * hd, d, std=0.05))
+            w.add_tensor(p + "attn_output.weight", rnd(d, a.heads * hd, std=0.05))
+            w.add_tensor(p + "attn_q_norm.weight", norm(hd))
+            w.add_tensor(p + "attn_k_norm.weight", norm(hd))
+        if mtp:
+            w.add_tensor(p + "nextn.eh_proj.weight", rnd(d, 2 * d, std=0.05))
+            w.add_tensor(p + "nextn.enorm.weight", norm(d))
+            w.add_tensor(p + "nextn.hnorm.weight", norm(d))
+            w.add_tensor(p + "nextn.shared_head_norm.weight", norm(d))
+        if moe:
+            w.add_tensor(p + "ffn_gate_inp.weight", rnd(a.experts, d, std=a.router_std).astype(np.float32))
+            w.add_tensor(p + "ffn_gate_exps.weight", rnd(a.experts, a.ff_exp, d, std=0.05))
+            w.add_tensor(p + "ffn_up_exps.weight", rnd(a.experts, a.ff_exp, d, std=0.05))
+            w.add_tensor(p + "ffn_down_exps.weight", rnd(a.experts, d, a.ff_exp, std=0.05))
+            w.add_tensor(p + "ffn_gate_shexp.weight", rnd(a.ff_shexp, d, std=0.05))
+            w.add_tensor(p + "ffn_up_shexp.weight", rnd(a.ff_shexp, d, std=0.05))
+            w.add_tensor(p + "ffn_down_shexp.weight", rnd(d, a.ff_shexp, std=0.05))
+            w.add_tensor(p + "ffn_gate_inp_shexp.weight", rnd(d, std=0.1).astype(np.float32))
+        else:
+            w.add_tensor(p + "ffn_gate.weight", rnd(a.ff, d, std=0.05))
+            w.add_tensor(p + "ffn_up.weight", rnd(a.ff, d, std=0.05))
+            w.add_tensor(p + "ffn_down.weight", rnd(d, a.ff, std=0.05))
+
+    for i in range(a.layers + a.mtp):
         p = f"blk.{i}."
+        if qwen35:
+            qwen35_layer(p, i < a.layers and (i + 1) % a.interval != 0, i >= a.layers)
+            continue
         w.add_tensor(p + "attn_norm.weight", norm(d))
         if a.arch == "phi3":
             w.add_tensor(p + "attn_qkv.weight", rnd((a.heads + 2 * a.kv_heads) * hd, d, std=0.05))

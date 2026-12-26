@@ -314,41 +314,46 @@ both!(dot_iq4_xs, iq4_xs_body);
 
 // ---------------------------------------------------------------- float weights
 
-pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let (w, a) = (w as *const f32, a as *const f32);
-    let mut acc = [vdupq_n_f32(0.0); 4];
+/// The float-weight dot product in the lanes and order of the x86 kernels (see
+/// `scalar::dot_float`): eight accumulators of four lanes stand for four of eight.
+#[inline(always)]
+unsafe fn dot_float(n: usize, w: impl Fn(usize) -> float32x4_t, wt: impl Fn(usize) -> f32, a: *const f32) -> f32 {
+    let mut acc = [vdupq_n_f32(0.0); 8];
     let mut i = 0;
-    while i + 16 <= n {
+    while i + 32 <= n {
         for k in 0..4 {
-            acc[k] = vfmaq_f32(acc[k], vld1q_f32(w.add(i + 4 * k)), vld1q_f32(a.add(i + 4 * k)));
+            let j = i + 8 * k;
+            acc[2 * k] = vfmaq_f32(acc[2 * k], w(j), vld1q_f32(a.add(j)));
+            acc[2 * k + 1] = vfmaq_f32(acc[2 * k + 1], w(j + 4), vld1q_f32(a.add(j + 4)));
         }
-        i += 16;
+        i += 32;
     }
-    let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])));
+    while i + 8 <= n {
+        acc[0] = vfmaq_f32(acc[0], w(i), vld1q_f32(a.add(i)));
+        acc[1] = vfmaq_f32(acc[1], w(i + 4), vld1q_f32(a.add(i + 4)));
+        i += 8;
+    }
+    // lanes 0..3 and 4..7 of (a0 + a1) + (a2 + a3)
+    let lo = vaddq_f32(vaddq_f32(acc[0], acc[2]), vaddq_f32(acc[4], acc[6]));
+    let hi = vaddq_f32(vaddq_f32(acc[1], acc[3]), vaddq_f32(acc[5], acc[7]));
+    let s4 = vaddq_f32(lo, hi);
+    let mut s =
+        (vgetq_lane_f32::<0>(s4) + vgetq_lane_f32::<2>(s4)) + (vgetq_lane_f32::<1>(s4) + vgetq_lane_f32::<3>(s4));
     while i < n {
-        s += *w.add(i) * *a.add(i);
+        s += wt(i) * *a.add(i);
         i += 1;
     }
     s
 }
 
+pub unsafe fn dot_f32(n: usize, w: *const u8, a: *const u8) -> f32 {
+    let w = w as *const f32;
+    dot_float(n, |j| vld1q_f32(w.add(j)), |j| *w.add(j), a as *const f32)
+}
+
 pub unsafe fn dot_f16(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let (w, a) = (w as *const u16, a as *const f32);
-    let mut acc = [vdupq_n_f32(0.0); 2];
-    let mut i = 0;
-    while i + 8 <= n {
-        for k in 0..2 {
-            let h = vld1_u16(w.add(i + 4 * k));
-            acc[k] = vfmaq_f32(acc[k], f16x4_to_f32(h), vld1q_f32(a.add(i + 4 * k)));
-        }
-        i += 8;
-    }
-    let mut s = vaddvq_f32(vaddq_f32(acc[0], acc[1]));
-    while i < n {
-        s += f16_to_f32(*w.add(i)) * *a.add(i);
-        i += 1;
-    }
-    s
+    let w = w as *const u16;
+    dot_float(n, |j| f16x4_to_f32(vld1_u16(w.add(j))), |j| f16_to_f32(*w.add(j)), a as *const f32)
 }
 
 /// Four f16 values to f32 (exact). FCVTL is in every ARMv8 CPU, though Rust ties its
@@ -361,21 +366,11 @@ pub unsafe fn f16x4_to_f32(h: uint16x4_t) -> float32x4_t {
 }
 
 pub unsafe fn dot_bf16(n: usize, w: *const u8, a: *const u8) -> f32 {
-    let (w, a) = (w as *const u16, a as *const f32);
-    let mut acc = [vdupq_n_f32(0.0); 2];
-    let mut i = 0;
-    while i + 8 <= n {
-        for k in 0..2 {
-            let h = vld1_u16(w.add(i + 4 * k));
-            let f = vreinterpretq_f32_u32(vshll_n_u16::<16>(h));
-            acc[k] = vfmaq_f32(acc[k], f, vld1q_f32(a.add(i + 4 * k)));
-        }
-        i += 8;
-    }
-    let mut s = vaddvq_f32(vaddq_f32(acc[0], acc[1]));
-    while i < n {
-        s += bf16_to_f32(*w.add(i)) * *a.add(i);
-        i += 1;
-    }
-    s
+    let w = w as *const u16;
+    dot_float(
+        n,
+        |j| vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(w.add(j)))),
+        |j| bf16_to_f32(*w.add(j)),
+        a as *const f32,
+    )
 }

@@ -84,6 +84,9 @@ pub struct EngineSection {
     pub kv_tokens: Option<usize>,
     /// "f16" (default) or "q8": keys and values as 8-bit integers, about half the memory.
     pub kv_type: Option<String>,
+    /// Requests with a recurrent state to reserve memory for (Qwen3.5 and other models with
+    /// linear-attention layers; default 4).
+    pub recurrent_seqs: Option<usize>,
     pub max_batch: Option<usize>,
     pub io_threads: Option<usize>,
     pub demand_threads: Option<usize>,
@@ -132,6 +135,9 @@ impl EngineSection {
         }
         if let Some(v) = &self.kv_type {
             o.kv_type = v.parse()?;
+        }
+        if let Some(v) = self.recurrent_seqs {
+            o.recurrent_seqs = v.max(1);
         }
         if let Some(v) = self.max_batch {
             o.max_batch = v.max(1);

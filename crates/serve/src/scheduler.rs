@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tubali_engine::spec::{lookup, DraftPlanner, StepCosts};
 use tubali_engine::{BatchItem, Engine, Logits, Pooling, Sampler, SamplingParams, Sequence};
-use tubali_tokenizer::{StreamDecoder, Tokenizer};
+use tubali_tokenizer::{StreamDecoder, TokenType, Tokenizer};
 
 /// What a request wants from its prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +203,23 @@ fn flush_text(r: &mut Running, final_flush: bool) -> bool {
 
 /// Send a newly chosen token. Returns false when the request is finished. `last` marks the
 /// token that will be run next, which needs room in the sequence.
+/// Where a model with a recurrent state should save it while reading `prompt` past the
+/// cached `from` tokens: before the second message and before the last one, found as the
+/// control token that opens the reply's header (`<|im_start|>` in ChatML). A later prompt
+/// usually parts from this one there: a new question after the same system prompt, the
+/// next turn of the chat (earlier replies come back without their reasoning), or the same
+/// prompt again. Empty when the prompt has no such token (the state is then saved where
+/// the prompt ends).
+fn save_points(tok: &Tokenizer, prompt: &[u32], from: usize) -> Vec<usize> {
+    let control = |t: u32| tok.token_type(t) == TokenType::Control && !tok.is_eog(t);
+    let Some(last) = (1..prompt.len()).rev().find(|&i| control(prompt[i])) else { return Vec::new() };
+    let first = (1..last).find(|&i| prompt[i] == prompt[last]).unwrap_or(last);
+    let mut points = vec![first, last];
+    points.dedup();
+    points.retain(|&p| p > from);
+    points
+}
+
 fn emit(r: &mut Running, t: u32, last: bool, tok: &Tokenizer, ledger: &Ledger, model: &str) -> bool {
     if r.first_token.is_none() {
         r.first_token = Some(Instant::now());
@@ -384,6 +401,9 @@ fn run(
                         }
                         None => 0,
                     };
+                    if seq.rs.is_some() {
+                        seq.save_at = save_points(&tok, &job.prompt, cached);
+                    }
                     let sampler = Sampler::new(job.params.clone());
                     let decoder = StreamDecoder::new(&tok, job.special);
                     running.push(Running {
@@ -516,7 +536,11 @@ fn run(
         for &i in &order {
             let r = &mut running[i];
             if r.next.is_none() && r.prompt_done < r.job.prompt.len() && budget > 0 {
-                let n = (r.job.prompt.len() - r.prompt_done).min(budget).min(opts.prefill_chunk.max(1));
+                let mut n = (r.job.prompt.len() - r.prompt_done).min(budget).min(opts.prefill_chunk.max(1));
+                // stop where the recurrent state is to be saved
+                if let Some(&p) = r.seq.save_at.iter().find(|&&p| p > r.prompt_done && p < r.prompt_done + n) {
+                    n = p - r.prompt_done;
+                }
                 r.step_tokens.extend_from_slice(&r.job.prompt[r.prompt_done..r.prompt_done + n]);
                 let last = r.prompt_done + n == r.job.prompt.len();
                 r.step_logits = match &r.job.kind {

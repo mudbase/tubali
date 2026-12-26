@@ -857,6 +857,26 @@ mod tests {
         }
     }
 
+    /// Float weights (routers, small tensors kept in F32, F16 or BF16) give the same bits on
+    /// every path: the SIMD kernels follow the scalar kernel's lanes and order.
+    #[test]
+    fn float_kernels_match_scalar_exactly() {
+        let mut rng = Rng(33);
+        for &ty in &[GgmlType::F32, GgmlType::F16, GgmlType::BF16] {
+            for &n in &[1usize, 7, 8, 31, 32, 33, 40, 100, 256, 1000, 2048] {
+                for _ in 0..10 {
+                    let w = random_row(ty, n, &mut rng);
+                    let x: Vec<f32> = (0..n).map(|_| rng.f() * 3.0).collect();
+                    let mut act = Act::new();
+                    act.quantize(act_kind(ty).unwrap(), &x, 1, n);
+                    let s = unsafe { scalar_dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) };
+                    let f = unsafe { dot_fn(ty).unwrap()(n, w.as_ptr(), act.row_ptr(0)) };
+                    assert_eq!(s.to_bits(), f.to_bits(), "{ty} n={n}: scalar {s} vs simd {f}");
+                }
+            }
+        }
+    }
+
     /// Activations at the edges of their range and weights at the edges of theirs: the
     /// exactness argument of the VNNI Q4_K kernel rests on these bounds.
     #[test]

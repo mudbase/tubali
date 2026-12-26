@@ -83,6 +83,41 @@ impl Default for Rope {
     }
 }
 
+/// Sizes of Gated DeltaNet layers (linear attention with a recurrent state: Qwen3.5,
+/// Qwen3.6, Qwen3.8, Qwen3-Next).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Ssm {
+    /// Taps of the short causal convolution over Q, K and V.
+    pub d_conv: usize,
+    /// Size of a key head, and of a value head (the state of one head is `d_state x d_state`).
+    pub d_state: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    /// Width of all value heads together.
+    pub d_inner: usize,
+}
+
+impl Ssm {
+    pub fn key_dim(&self) -> usize {
+        self.d_state * self.n_k_heads
+    }
+    pub fn head_v_dim(&self) -> usize {
+        self.d_inner / self.n_v_heads
+    }
+    /// Channels of the convolution: Q, K and V.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.d_inner
+    }
+    /// f32 values of one layer's convolution history (its last `d_conv - 1` inputs).
+    pub fn conv_len(&self) -> usize {
+        (self.d_conv - 1) * self.conv_dim()
+    }
+    /// f32 values of one layer's delta-rule state (one square matrix per value head).
+    pub fn state_len(&self) -> usize {
+        self.n_v_heads * self.head_v_dim() * self.head_v_dim()
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Config {
     pub arch: String,
@@ -109,6 +144,15 @@ pub struct Config {
     pub swa: Vec<bool>,
     /// Layers without rotary positions (Muse Glimmer's full-attention layers).
     pub nope: Vec<bool>,
+    /// Rotated pairs that M-RoPE turns by a position text tokens leave at 0 (its fourth section).
+    pub rope_fixed: Vec<bool>,
+    /// Gated DeltaNet layers (recurrent state, no KV cache).
+    pub recurrent: Vec<bool>,
+    pub ssm: Option<Ssm>,
+    /// Multi-token prediction layers after the main ones (not run in the main pass).
+    pub n_nextn: usize,
+    /// The query projection gives a query and an output gate per head (Qwen3.5, Qwen3-Next).
+    pub q_gate: bool,
     pub qk_norm: QkNorm,
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -159,6 +203,11 @@ impl Default for Config {
             n_swa: 0,
             swa: vec![false],
             nope: vec![false],
+            rope_fixed: Vec::new(),
+            recurrent: vec![false],
+            ssm: None,
+            n_nextn: 0,
+            q_gate: false,
             qk_norm: QkNorm::None,
             n_expert: 0,
             n_expert_used: 0,
@@ -197,6 +246,8 @@ const SUPPORTED: &[&str] = &[
     "phi3",
     "gpt-oss",
     "muse-glimmer",
+    "qwen35",
+    "qwen35moe",
 ];
 
 impl Config {
@@ -221,7 +272,14 @@ impl Config {
             }
         };
         let n_embd = req("embedding_length")?;
-        let n_layer = req("block_count")?;
+        let qwen35 = matches!(arch.as_str(), "qwen35" | "qwen35moe");
+        let block_count = req("block_count")?;
+        // Qwen3.5 files can carry multi-token prediction layers after the main ones
+        let n_nextn = if qwen35 { g.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize } else { 0 };
+        if n_nextn >= block_count {
+            return Err(Error::Format("no layers left after the multi-token prediction layers".into()));
+        }
+        let n_layer = block_count - n_nextn;
         let n_head = per_layer("attention.head_count").ok_or_else(|| Error::Format("missing head count".into()))?;
         let n_head_kv = per_layer("attention.head_count_kv").unwrap_or(n_head);
         let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
@@ -242,17 +300,19 @@ impl Config {
             .unwrap_or(0);
         let n_ff_shexp = g.get_u64(&k("expert_shared_feed_forward_length")).unwrap_or(0) as usize;
         let rope_style = match arch.as_str() {
-            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "gemma3" | "phi3" | "gpt-oss" => RopeStyle::Halves,
+            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "gemma3" | "phi3" | "gpt-oss" | "qwen35"
+            | "qwen35moe" => RopeStyle::Halves,
             _ => RopeStyle::Interleaved,
         };
         let qk_norm = match arch.as_str() {
-            "qwen3" | "qwen3moe" | "gemma3" | "muse-glimmer" => QkNorm::PerHead,
+            "qwen3" | "qwen3moe" | "gemma3" | "muse-glimmer" | "qwen35" | "qwen35moe" => QkNorm::PerHead,
             "olmoe" => QkNorm::Full,
             _ => QkNorm::None,
         };
         let default_norm =
             matches!(arch.as_str(), "llama" | "mistral" | "qwen3moe" | "granitemoe" | "granitemoeshared");
-        let norm_topk = g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
+        // llama.cpp always normalizes Qwen3.5's expert weights, whatever the file says
+        let norm_topk = arch == "qwen35moe" || g.get_bool(&k("expert_weights_norm")).unwrap_or(default_norm);
         let gating = match g.get_u64(&k("expert_gating_func")) {
             _ if arch == "gpt-oss" => Gating::SoftmaxWeight,
             Some(2) => Gating::Sigmoid,
@@ -351,6 +411,60 @@ impl Config {
             "muse-glimmer" => swa.iter().map(|&w| !w).collect(),
             _ => vec![false; n_layer],
         };
+        // Gated DeltaNet layers: listed in the file, or all but every full_attention_interval-th
+        let (recurrent, ssm) = if qwen35 {
+            let mut rec: Vec<bool> = match g.get_arr(&k("attention.recurrent_layers")) {
+                Some(a) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+                None => {
+                    let every = g.get_u64(&k("full_attention_interval")).unwrap_or(4).max(1) as usize;
+                    (0..n_layer).map(|i| (i + 1) % every != 0).collect()
+                }
+            };
+            rec.resize(n_layer, false);
+            let ssm = Ssm {
+                d_conv: req("ssm.conv_kernel")?,
+                d_state: req("ssm.state_size")?,
+                n_k_heads: req("ssm.group_count")?,
+                n_v_heads: req("ssm.time_step_rank")?,
+                d_inner: req("ssm.inner_size")?,
+            };
+            if ssm.d_conv < 1
+                || ssm.n_k_heads == 0
+                || ssm.n_v_heads == 0
+                || ssm.n_v_heads % ssm.n_k_heads != 0
+                || ssm.d_inner % ssm.n_v_heads != 0
+                || ssm.head_v_dim() != ssm.d_state
+            {
+                return Err(Error::Format(format!("unsupported linear-attention sizes {ssm:?}")));
+            }
+            (rec, Some(ssm))
+        } else {
+            (vec![false; n_layer], None)
+        };
+        // M-RoPE (Qwen3.5 rotates with interleaved sections): text tokens take position
+        // p in the first three sections and 0 in the fourth.
+        let rope_dim = g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim);
+        let rope_fixed: Vec<bool> = match g.get_arr(&k("rope.dimension_sections")) {
+            Some(a) if qwen35 => {
+                let sec: Vec<usize> = a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).take(4).collect();
+                let sec = [0, 1, 2, 3].map(|i| sec.get(i).copied().unwrap_or(0));
+                let total: usize = sec.iter().sum();
+                if total == 0 {
+                    Vec::new()
+                } else {
+                    (0..rope_dim / 2)
+                        .map(|i| {
+                            let s = i % total;
+                            !((s % 3 == 1 && s < 3 * sec[1])
+                                || (s % 3 == 2 && s < 3 * sec[2])
+                                || (s % 3 == 0 && s < 3 * sec[0]))
+                        })
+                        .collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        let rope_fixed = if rope_fixed.iter().any(|&f| f) { rope_fixed } else { Vec::new() };
         let (glu, glu_exp) = match arch.as_str() {
             "gemma3" => (Glu::Gelu, Glu::Gelu),
             "gpt-oss" => (Glu::Silu, Glu::SwigluOai { alpha: 1.702, limit: 7.0 }),
@@ -377,13 +491,18 @@ impl Config {
             n_ff,
             ctx_train,
             rms_eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6) as f32,
-            rope_dim: g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim),
+            rope_dim,
             rope_style,
             rope,
             rope_swa,
             n_swa,
             swa,
             nope,
+            rope_fixed,
+            recurrent,
+            ssm,
+            n_nextn,
+            q_gate: qwen35,
             qk_norm,
             n_expert,
             n_expert_used,
@@ -434,6 +553,26 @@ impl Config {
         self.n_expert > 0
     }
 
+    /// Whether layer `l` is a Gated DeltaNet layer (a recurrent state, no KV cache).
+    pub fn is_recurrent(&self, l: usize) -> bool {
+        self.recurrent.get(l).copied().unwrap_or(false)
+    }
+
+    /// Whether any layer keeps a recurrent state. Such a sequence cannot go back to an
+    /// earlier position without a saved state (no speculative decoding, prompt reuse only
+    /// at saved points).
+    pub fn has_recurrent(&self) -> bool {
+        self.recurrent.iter().any(|&r| r)
+    }
+
+    /// f32 values of a sequence's recurrent state (all Gated DeltaNet layers).
+    pub fn recurrent_len(&self) -> usize {
+        match &self.ssm {
+            Some(s) => self.recurrent.iter().filter(|&&r| r).count() * (s.conv_len() + s.state_len()),
+            None => 0,
+        }
+    }
+
     /// The sliding window of layer `l` (0: it sees the whole context).
     pub fn window(&self, l: usize) -> usize {
         if self.swa.get(l).copied().unwrap_or(false) {
@@ -452,8 +591,9 @@ impl Config {
         }
     }
 
-    /// KV cache bytes per token (f16 keys and values, all layers).
+    /// KV cache bytes per token (f16 keys and values, all attention layers).
     pub fn kv_bytes_per_token(&self) -> usize {
-        self.n_layer * self.n_head_kv * (self.head_dim + self.head_dim_v) * 2
+        let attn = (0..self.n_layer).filter(|&l| !self.is_recurrent(l)).count();
+        attn * self.n_head_kv * (self.head_dim + self.head_dim_v) * 2
     }
 }
