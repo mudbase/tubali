@@ -1,3 +1,5 @@
+mod hf;
+
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -363,7 +365,35 @@ fn main() {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+/// Turns model arguments that name a Hugging Face repository into the downloaded file.
+fn resolve_models(cmd: &mut Cmd) -> Result<(), String> {
+    fn fix(p: &mut PathBuf) -> Result<(), String> {
+        *p = hf::resolve(p)?;
+        Ok(())
+    }
+    match cmd {
+        Cmd::Info { model, .. } | Cmd::Tokenize { model, .. } | Cmd::Template { model, .. } => fix(model)?,
+        Cmd::Logits { model, eng, .. } | Cmd::Run { model, eng, .. } | Cmd::Bench { model, eng, .. } => {
+            fix(model)?;
+            if let Some(d) = &mut eng.model_draft {
+                fix(d)?;
+            }
+        }
+        Cmd::Serve { model, eng, .. } => {
+            if let Some(m) = model {
+                fix(m)?;
+            }
+            if let Some(d) = &mut eng.model_draft {
+                fix(d)?;
+            }
+        }
+        Cmd::Keygen { .. } => {}
+    }
+    Ok(())
+}
+
+fn run(mut cli: Cli) -> Result<(), String> {
+    resolve_models(&mut cli.cmd)?;
     match cli.cmd {
         Cmd::Template { model, messages, tokens, template, tools, kwargs } => {
             let tok = tubali_tokenizer::from_file(&model).map_err(|e| e.to_string())?;
@@ -430,6 +460,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 section.prompt_cache = prompt_cache;
             }
             let path = section.model.clone().ok_or("give a model path, or set server.model in the config file")?;
+            let path = hf::resolve(&path)?;
             let settings = tubali_serve::Settings::from_section(&section, tenants);
             let mut engine_opts = engine_opts;
             // running requests plus finished ones kept for prompt caching
@@ -437,7 +468,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut engine = load_with(&path, engine_opts, false)?;
             let mut eng = eng;
             if let Some(c) = &config_draft {
-                eng.model_draft = c.0.clone();
+                eng.model_draft = c.0.as_deref().map(hf::resolve).transpose()?;
                 eng.draft_p_min = c.1.unwrap_or(eng.draft_p_min);
                 eng.draft = engine.opts.spec.max_draft;
             }

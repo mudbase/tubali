@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+New
+- Models straight from Hugging Face: wherever a command takes a model file it also takes `owner/repo:QUANT`, `hf:owner/repo`, `hf:owner/repo/file.gguf` or a huggingface.co link. The file (every shard of a split model) is downloaded once with curl into `~/.cache/tubali` or `TUBALI_CACHE`, resumed if cut off, and used offline afterwards. Without a quantization the first of Q4_K_M, Q4_K_S, Q4_0, MXFP4, Q5_K_M, Q8_0 and IQ4_XS is taken; vision projectors are skipped. `HF_TOKEN` goes to curl through its standard input, so it never shows in the process list; `HF_ENDPOINT` picks a mirror
+
 Fixes
 - The memory budget now counts what the process holds before any weight is loaded (code, the GGUF metadata, tokenizer tables), measured at load, plus 24 MiB for threads and allocator slack. The fixed estimate it replaces missed big vocabularies: gpt-oss-20b (201K tokens, about 136 MiB before its weights) went up to 40 MiB past its budget and was killed in a cgroup of the same size. It now runs inside hard limits of 3 and 4 GiB. Small-vocabulary models lose a few MiB of expert cache (Granite: 9 MiB)
 

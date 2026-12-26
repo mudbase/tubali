@@ -86,6 +86,13 @@ $T bench model.gguf --budget 400M --json   # speed, memory and cache statistics
 $T serve model.gguf                        # OpenAI-compatible API on 127.0.0.1:8080, no keys
 ```
 
+Models can come straight from Hugging Face: give `owner/repo:QUANT` (or `hf:owner/repo`, `hf:owner/repo/file.gguf`, or a huggingface.co link) wherever a command takes a model file. The GGUF file, every shard of a split one, is downloaded once with curl into `~/.cache/tubali` (or `TUBALI_CACHE`) and later runs use that copy, offline too. Without a quantization Tubali picks Q4_K_M, then Q4_K_S, Q4_0, MXFP4, Q5_K_M, Q8_0 or IQ4_XS. `HF_TOKEN` is sent for gated repositories and `HF_ENDPOINT` picks a mirror. Tubali contacts nothing else: no telemetry, no update checks.
+
+```sh
+$T run Qwen/Qwen3-0.6B-GGUF:Q8_0 -p "Why is the sky blue?"
+$T serve ggml-org/gpt-oss-20b-GGUF:MXFP4 --budget 4G    # a 21B mixture of experts in 4 GiB
+```
+
 ## Serving many customers
 
 ```sh
