@@ -10,6 +10,7 @@ pub mod scalar;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+pub mod fgemm;
 pub mod kamx;
 #[cfg(target_arch = "x86_64")]
 pub mod kq;
@@ -278,6 +279,31 @@ impl Act {
         self.quantize_with(kind, rows, cols, |r| &x[r * cols..(r + 1) * cols]);
     }
 
+    /// [`Act::quantize`] with the rows shared among the pool's threads (same bytes).
+    pub fn quantize_par(&mut self, pool: &ThreadPool, kind: ActKind, x: &[f32], rows: usize, cols: usize) {
+        assert!(x.len() >= rows * cols);
+        let parts = pool.active().min(rows);
+        if parts <= 1 || rows * cols < 1 << 16 {
+            return self.quantize(kind, x, rows, cols);
+        }
+        match kind {
+            ActKind::Q8 => assert!(cols % 32 == 0, "Q8 activations need a multiple of 32 columns"),
+            ActKind::Q8K => assert!(cols % 256 == 0, "Q8_K activations need a multiple of 256 columns"),
+            ActKind::F32 => {}
+        }
+        self.reserve(kind, rows, cols);
+        let n = act_row_bytes(kind, cols);
+        let this = &*self;
+        pool.run(parts, &|p| {
+            for r in p * rows / parts..(p + 1) * rows / parts {
+                let o = this.row_mut_ptr(r);
+                // SAFETY: each task writes only its own rows, inside the buffer.
+                let o = unsafe { std::slice::from_raw_parts_mut(o.add(0), n) };
+                quantize_into(kind, &x[r * cols..(r + 1) * cols], o);
+            }
+        });
+    }
+
     /// Quantize selected rows of a row-major matrix with `cols` columns.
     pub fn quantize_gather(&mut self, kind: ActKind, x: &[f32], cols: usize, which: &[usize]) {
         self.quantize_with(kind, which.len(), cols, |r| &x[which[r] * cols..(which[r] + 1) * cols]);
@@ -453,7 +479,7 @@ pub fn gemm_rows(
                 return;
             }
         }
-        if a1 >= a0 + TILED_MIN {
+        if a1 >= a0 + TILED_MIN && (w.ty.block_size() > 1 || w.cols % 32 == 0) {
             if let Some(f) = tiled_fn(w.ty) {
                 // SAFETY: tiled_fn checked the CPU features; rows and activations are in
                 // range; callers give each task its own (row, activation) outputs.
@@ -560,6 +586,7 @@ pub fn amx_fn(ty: GgmlType) -> Option<q32::GemmFn> {
         MXFP4 => q32::gemm_mxfp4_amx,
         Q4_K => kamx::gemm_q4_k_amx,
         Q5_K => kamx::gemm_q5_k_amx,
+        Q6_K => kamx::gemm_q6_k_amx,
         _ => return None,
     };
     Some(f)
@@ -602,6 +629,9 @@ pub fn tiled_fn(ty: GgmlType) -> Option<q32::GemmFn> {
     }
     let vnni = crate::simd_x86_vnni();
     let f: q32::GemmFn = match ty {
+        F32 if crate::simd_x86_512() => fgemm::gemm_f32,
+        F16 if crate::simd_x86_512() => fgemm::gemm_f16,
+        BF16 if crate::simd_x86_512() => fgemm::gemm_bf16,
         Q4_K if vnni => kq::gemm_q4_k_vnni,
         Q4_K => kq::gemm_q4_k,
         Q5_K if vnni => kq::gemm_q5_k_vnni,
@@ -984,6 +1014,9 @@ mod tests {
             GgmlType::IQ3_S,
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
         ] {
             let kquant = ty.block_size() == 256;
             let shapes = if kquant { kq_shapes } else { q0 };
@@ -1039,7 +1072,11 @@ mod tests {
                             ("vnni", kq::gemm_q5_k_vnni, vnni),
                             ("amx", kamx::gemm_q5_k_amx, amx),
                         ],
-                        GgmlType::Q6_K => vec![("avx2", kq::gemm_q6_k, true), ("vnni", kq::gemm_q6_k_vnni, vnni)],
+                        GgmlType::Q6_K => vec![
+                            ("avx2", kq::gemm_q6_k, true),
+                            ("vnni", kq::gemm_q6_k_vnni, vnni),
+                            ("amx", kamx::gemm_q6_k_amx, amx),
+                        ],
                         GgmlType::Q8_0 => vec![
                             ("avx2", q32::gemm_q8_0, true),
                             ("vnni", q32::gemm_q8_0_vnni, vnni),
@@ -1065,6 +1102,9 @@ mod tests {
                             ("vnni", q32::gemm_mxfp4_vnni, vnni),
                             ("amx", q32::gemm_mxfp4_amx, amx),
                         ],
+                        GgmlType::F32 => vec![("avx512", fgemm::gemm_f32, crate::simd_x86_512())],
+                        GgmlType::F16 => vec![("avx512", fgemm::gemm_f16, crate::simd_x86_512())],
+                        GgmlType::BF16 => vec![("avx512", fgemm::gemm_bf16, crate::simd_x86_512())],
                         _ => vec![],
                     };
                     for (name, f, on) in variants {

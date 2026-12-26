@@ -175,6 +175,13 @@ trait Ops {
     unsafe fn exp_shift(s: *const f32, m: f32, p: &mut [f32; KB]);
     /// `o = o * corr`, then `o += p[j] * v[j]` for `j` in `a..b`, in order.
     unsafe fn update(o: &mut [f32], corr: f32, p: &[f32; KB], v: &[f32], hdv: usize, a: usize, b: usize);
+    /// [`Ops::update`] for four queries over the same keys `a..b` (the same operations per
+    /// value; kernels may share the value loads).
+    unsafe fn update4(o: [*mut f32; 4], corr: [f32; 4], p: &[[f32; KB]; 4], v: &[f32], hdv: usize, a: usize, b: usize) {
+        for k in 0..4 {
+            Self::update(std::slice::from_raw_parts_mut(o[k], hdv), corr[k], &p[k], v, hdv, a, b);
+        }
+    }
     unsafe fn f16_to_f32(src: &[u16], dst: &mut [f32]);
     /// `scores` with keys already in f32.
     unsafe fn scores_f32(kt: *const f32, hd: usize, q: *const f32, offs: &[usize], scale: f32, out: *mut f32);
@@ -392,44 +399,88 @@ unsafe fn attend_core<S: Ops>(
     st.offs.extend(qv.iter().map(|v| v.q));
     let max_pos = qv.iter().map(|v| v.pos).max().unwrap_or(0);
     let first = qv.iter().map(|v| sh.start(v.pos)).min().unwrap_or(0);
-    let mut p = [0f32; KB];
+    let mut p4 = [[0f32; KB]; 4];
+    // queries in position order: each chunk is needed by a run of them (those not before
+    // it and whose window reaches it), so the others' scores are not computed
+    let ordered = qv.windows(2).all(|w| w[0].pos <= w[1].pos);
+    let (mut qa, mut qb) = (0, 0);
     for c in first / KB..=max_pos / KB {
         let c0 = c * KB;
         let cnt = (max_pos + 1 - c0).min(KB);
+        let (ia, ib) = if ordered {
+            while qa < n && qv[qa].pos < c0 {
+                qa += 1;
+            }
+            while qb < n && sh.start(qv[qb].pos) < c0 + KB {
+                qb += 1;
+            }
+            (qa, qb.max(qa))
+        } else {
+            (0, n)
+        };
+        if ia >= ib {
+            continue;
+        }
         match kv.values(layer, kvh, c0, c0 + cnt) {
             ValueRows::F16(vals) => S::f16_to_f32(vals, &mut st.v[..cnt * hdv]),
             ValueRows::Q8(vals, scales) => S::dq8_rows(vals, scales, kv.blocks(layer).1, hdv, &mut st.v[..cnt * hdv]),
         }
+        let sp = st.s.as_mut_ptr().add(ia * KB);
         match kv.key_chunk(layer, kvh, c) {
-            KeyChunk::F16(kt) => S::scores(kt.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr()),
+            KeyChunk::F16(kt) => S::scores(kt.as_ptr(), hd, q.as_ptr(), &st.offs[ia..ib], sh.scale, sp),
             KeyChunk::Q8(kq, ks) => {
                 S::dq8_keys(kq, ks, kv.blocks(layer).0, &mut st.k[..hd * KB]);
-                S::scores_f32(st.k.as_ptr(), hd, q.as_ptr(), &st.offs, sh.scale, st.s.as_mut_ptr())
+                S::scores_f32(st.k.as_ptr(), hd, q.as_ptr(), &st.offs[ia..ib], sh.scale, sp)
             }
         }
-        for (i, v) in qv.iter().enumerate() {
-            let lo = sh.start(v.pos).max(c0);
-            let hi = (v.pos + 1).min(c0 + KB);
+        let range = |v: &QVec| (sh.start(v.pos).max(c0), (v.pos + 1).min(c0 + KB));
+        let mut i = ia;
+        while i < ib {
+            // four queries that see the same keys (the heads of one token) share the work
+            let four = i + 4 <= ib && (1..4).all(|k| range(&qv[i + k]) == range(&qv[i]));
+            let cnt = if four { 4 } else { 1 };
+            let (lo, hi) = range(&qv[i]);
             if lo >= hi {
+                i += cnt;
                 continue;
             }
             let (a, b) = (lo - c0, hi - c0);
-            let s = &st.s[i * KB..(i + 1) * KB];
-            let mut mc = f32::NEG_INFINITY;
-            for &x in &s[a..b] {
-                mc = mc.max(x);
+            let mut corrs = [0f32; 4];
+            // each query's running max and sum in the defined order; the queries' chains
+            // are interleaved so they run side by side
+            let mut mc = [f32::NEG_INFINITY; 4];
+            for j in a..b {
+                for (k, m) in mc.iter_mut().enumerate().take(cnt) {
+                    *m = m.max(st.s[(i + k) * KB + j]);
+                }
             }
-            let m_old = st.m[i];
-            let m_new = m_old.max(mc);
-            let corr = if m_old == f32::NEG_INFINITY { 0.0 } else { exp_s(m_old - m_new) };
-            S::exp_shift(s.as_ptr(), m_new, &mut p);
-            let mut l = st.l[i] * corr;
-            for &pj in &p[a..b] {
-                l += pj;
+            let mut ls = [0f32; 4];
+            for k in 0..cnt {
+                let g = i + k;
+                let m_old = st.m[g];
+                let m_new = m_old.max(mc[k]);
+                let corr = if m_old == f32::NEG_INFINITY { 0.0 } else { exp_s(m_old - m_new) };
+                S::exp_shift(st.s.as_ptr().add(g * KB), m_new, &mut p4[k]);
+                ls[k] = st.l[g] * corr;
+                st.m[g] = m_new;
+                corrs[k] = corr;
             }
-            st.l[i] = l;
-            S::update(&mut st.o[i * hdv..(i + 1) * hdv], corr, &p, &st.v, hdv, a, b);
-            st.m[i] = m_new;
+            for j in a..b {
+                for (k, l) in ls.iter_mut().enumerate().take(cnt) {
+                    *l += p4[k][j];
+                }
+            }
+            for (k, &l) in ls.iter().enumerate().take(cnt) {
+                st.l[i + k] = l;
+            }
+            if four {
+                let o = st.o.as_mut_ptr();
+                let rows = [o.add(i * hdv), o.add((i + 1) * hdv), o.add((i + 2) * hdv), o.add((i + 3) * hdv)];
+                S::update4(rows, corrs, &p4, &st.v, hdv, a, b);
+            } else {
+                S::update(&mut st.o[i * hdv..(i + 1) * hdv], corrs[0], &p4[0], &st.v, hdv, a, b);
+            }
+            i += cnt;
         }
     }
     for (i, v) in qv.iter().enumerate() {
@@ -818,6 +869,57 @@ mod x86 {
                     acc = p[j].mul_add(v[j * hdv + d], acc);
                 }
                 o[d] = acc;
+            }
+        }
+        #[inline(always)]
+        unsafe fn update4(
+            o: [*mut f32; 4],
+            corr: [f32; 4],
+            p: &[[f32; KB]; 4],
+            v: &[f32],
+            hdv: usize,
+            a: usize,
+            b: usize,
+        ) {
+            if hdv % 64 != 0 {
+                for k in 0..4 {
+                    Self::update(std::slice::from_raw_parts_mut(o[k], hdv), corr[k], &p[k], v, hdv, a, b);
+                }
+                return;
+            }
+            let c: [__m512; 4] =
+                [_mm512_set1_ps(corr[0]), _mm512_set1_ps(corr[1]), _mm512_set1_ps(corr[2]), _mm512_set1_ps(corr[3])];
+            let vp = v.as_ptr();
+            let mut d = 0;
+            while d < hdv {
+                // 4 queries x 64 values: each value row's loads serve the four queries
+                let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+                for q in 0..4 {
+                    for k in 0..4 {
+                        acc[q][k] = _mm512_mul_ps(_mm512_loadu_ps(o[q].add(d + 16 * k)), c[q]);
+                    }
+                }
+                for j in a..b {
+                    let row = vp.add(j * hdv + d);
+                    let vs = [
+                        _mm512_loadu_ps(row),
+                        _mm512_loadu_ps(row.add(16)),
+                        _mm512_loadu_ps(row.add(32)),
+                        _mm512_loadu_ps(row.add(48)),
+                    ];
+                    for q in 0..4 {
+                        let pj = _mm512_set1_ps(p[q][j]);
+                        for k in 0..4 {
+                            acc[q][k] = _mm512_fmadd_ps(pj, vs[k], acc[q][k]);
+                        }
+                    }
+                }
+                for q in 0..4 {
+                    for k in 0..4 {
+                        _mm512_storeu_ps(o[q].add(d + 16 * k), acc[q][k]);
+                    }
+                }
+                d += 64;
             }
         }
         #[inline(always)]

@@ -130,3 +130,37 @@ impl Drop for AnonMap {
         }
     }
 }
+
+/// A zeroed f32 buffer aligned to 64 bytes (a cache line), used as a slice. Matrix products
+/// write whole cache lines of it past the caches when it is large.
+pub struct F32Buf {
+    buf: AlignedBuf,
+    len: usize,
+}
+
+impl F32Buf {
+    pub fn zeroed(len: usize) -> F32Buf {
+        F32Buf { buf: AlignedBuf::new(len * 4, 64), len }
+    }
+}
+
+impl Default for F32Buf {
+    fn default() -> Self {
+        F32Buf::zeroed(0)
+    }
+}
+
+impl std::ops::Deref for F32Buf {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        // SAFETY: allocated zeroed for len f32s, 64-aligned.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const f32, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for F32Buf {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        // SAFETY: as above, uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr() as *mut f32, self.len) }
+    }
+}

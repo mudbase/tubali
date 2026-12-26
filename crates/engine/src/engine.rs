@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tubali_core::aligned::F32Buf;
 use tubali_core::gguf::Gguf;
 use tubali_core::pool::{PoolOptions, SyncPtr, ThreadPool};
 use tubali_core::quant::{self, act_kind, act_row_bytes, gemm, gemm_rows, Act, ActKind, QMat};
@@ -322,10 +323,10 @@ struct Scratch {
     x: Vec<f32>,
     xn: Vec<f32>,
     inv: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    att: Vec<f32>,
+    q: F32Buf,
+    k: F32Buf,
+    v: F32Buf,
+    att: F32Buf,
     /// Attention output gates (t * natt).
     gate: Vec<f32>,
     /// Queries and gates as projected, interleaved per head (t * 2 * nq; Qwen3.5).
@@ -343,9 +344,9 @@ struct Scratch {
     dout: Vec<f32>,
     dbeta: Vec<f32>,
     dalpha: Vec<f32>,
-    proj: Vec<f32>,
-    g: Vec<f32>,
-    u: Vec<f32>,
+    proj: F32Buf,
+    g: F32Buf,
+    u: F32Buf,
     router: Vec<f32>,
     eg: Vec<f32>,
     eu: Vec<f32>,
@@ -372,10 +373,10 @@ impl Scratch {
             x: vec![0.0; t * d],
             xn: vec![0.0; t * d],
             inv: vec![0.0; t],
-            q: vec![0.0; t * nq],
-            k: vec![0.0; t * nk],
-            v: vec![0.0; t * nv],
-            att: vec![0.0; t * natt],
+            q: F32Buf::zeroed(t * nq),
+            k: F32Buf::zeroed(t * nk),
+            v: F32Buf::zeroed(t * nv),
+            att: F32Buf::zeroed(t * natt),
             gate: if cfg.arch == "muse-glimmer" || cfg.q_gate { vec![0.0; t * natt] } else { Vec::new() },
             qg: if cfg.q_gate { vec![0.0; t * 2 * nq] } else { Vec::new() },
             xr: if cfg.arch == "gemma4" && cfg.is_moe() { vec![0.0; t * d] } else { Vec::new() },
@@ -387,9 +388,9 @@ impl Scratch {
             dout: vec![0.0; t * vd],
             dbeta: vec![0.0; t * nvh],
             dalpha: vec![0.0; t * nvh],
-            proj: vec![0.0; t * d.max(1)],
-            g: vec![0.0; t * ff],
-            u: vec![0.0; t * ff],
+            proj: F32Buf::zeroed(t * d.max(1)),
+            g: F32Buf::zeroed(t * ff),
+            u: F32Buf::zeroed(t * ff),
             router: vec![0.0; t * cfg.n_expert.max(1)],
             eg: vec![0.0; t * k * cfg.n_ff_exp],
             eu: vec![0.0; t * k * cfg.n_ff_exp],
@@ -496,8 +497,27 @@ pub struct Engine {
     predictor: Option<Predictor>,
 }
 
+/// The sum of squares every RMS norm takes: in f64 (each square is exact), eight lanes
+/// (value i into lane i % 8), then the lanes as `((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))`.
+/// The same order on every CPU, and short enough dependency chains to vectorize.
+#[inline]
+fn sumsq(x: &[f32]) -> f64 {
+    let mut l = [0f64; 8];
+    let mut c = x.chunks_exact(8);
+    // (a square of an f32 is exact in f64, so a plain add rounds once, like a fused one)
+    for ch in &mut c {
+        for k in 0..8 {
+            l[k] += ch[k] as f64 * ch[k] as f64;
+        }
+    }
+    for (k, &v) in c.remainder().iter().enumerate() {
+        l[k] += v as f64 * v as f64;
+    }
+    ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]))
+}
+
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> f32 {
-    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let ss = sumsq(x);
     let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
     for i in 0..x.len() {
         out[i] = x[i] * inv * w[i];
@@ -507,13 +527,13 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> f32 {
 
 /// RMS norm with no weight.
 fn rmsnorm_plain(x: &mut [f32], eps: f32) {
-    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let ss = sumsq(x);
     let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
     x.iter_mut().for_each(|v| *v *= inv);
 }
 
 fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
-    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    let ss = sumsq(x);
     let inv = (1.0 / (ss / x.len() as f64 + eps as f64).sqrt()) as f32;
     for i in 0..x.len() {
         x[i] = x[i] * inv * w[i];
@@ -1175,13 +1195,20 @@ impl Engine {
                     lap!(3);
                 }
             }
-            if let Some(pn) = &lw.attn_post_norm {
-                for r in 0..t {
-                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, cfg.post_norm_eps);
-                }
-            }
-            for i in 0..t * d {
-                s.x[i] += s.proj[i] * rscale;
+            {
+                let pn = lw.attn_post_norm.as_deref();
+                let (proj, eps2) = (&mut s.proj[..t * d], cfg.post_norm_eps);
+                rows_par(pool, proj, t, d, &|_, row| {
+                    if let Some(pn) = pn {
+                        rmsnorm_inplace(row, pn, eps2);
+                    }
+                });
+                let pr = &s.proj[..t * d];
+                rows_par(pool, &mut s.x[..t * d], t, d, &|r, row| {
+                    for (i, x) in row.iter_mut().enumerate() {
+                        *x += pr[r * d + i] * rscale;
+                    }
+                });
             }
 
             lap!(4);
@@ -1191,7 +1218,7 @@ impl Engine {
                 Ffn::Dense { gate, up, down } => {
                     let ff = gate.rows();
                     project_many(pool, &s.xn, t, d, &mut s.a, &mut [(gate, &mut s.g[..], ff), (up, &mut s.u[..], ff)])?;
-                    crate::attn::glu_mul_inplace(cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
+                    glu_mul_par(pool, cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                     project(pool, down, &s.g, t, ff, &mut s.a, &mut s.proj, d)?;
                     lap!(13);
                 }
@@ -1481,7 +1508,7 @@ impl Engine {
                             &mut s.a,
                             &mut [(&sh.gate, &mut s.g[..], ff), (&sh.up, &mut s.u[..], ff)],
                         )?;
-                        crate::attn::glu_mul_inplace(cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
+                        glu_mul_par(pool, cfg.glu, &mut s.g[..t * ff], &s.u[..t * ff]);
                         let mut so = vec![0f32; t * d];
                         project(pool, &sh.down, &s.g, t, ff, &mut s.a, &mut so, d)?;
                         if let Some(nm) = norms {
@@ -1504,32 +1531,45 @@ impl Engine {
                     }
                 }
             }
-            if let Some(pn) = &lw.ffn_post_norm {
-                for r in 0..t {
-                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], pn, cfg.post_norm_eps);
-                }
-            }
-            for i in 0..t * d {
-                s.x[i] += s.proj[i] * rscale;
+            {
+                let pn = lw.ffn_post_norm.as_deref();
+                let eps2 = cfg.post_norm_eps;
+                rows_par(pool, &mut s.proj[..t * d], t, d, &|_, row| {
+                    if let Some(pn) = pn {
+                        rmsnorm_inplace(row, pn, eps2);
+                    }
+                });
+                let pr = &s.proj[..t * d];
+                rows_par(pool, &mut s.x[..t * d], t, d, &|r, row| {
+                    for (i, x) in row.iter_mut().enumerate() {
+                        *x += pr[r * d + i] * rscale;
+                    }
+                });
             }
             if let Some(pe) = &lw.per_layer {
                 // x += norm(proj(gelu(gate . x) * this layer's slice of the token's embedding))
                 let n = cfg.n_embd_per_layer;
                 project(pool, &pe.gate, &s.x, t, d, &mut s.a, &mut s.pe, n)?;
-                for r in 0..t {
-                    let off = (r * cfg.n_layer + l) * n;
-                    crate::attn::glu_mul_inplace(Glu::Gelu, &mut s.pe[r * n..(r + 1) * n], &s.pl[off..off + n]);
-                }
+                let (pl, nl) = (&s.pl, cfg.n_layer);
+                rows_par(pool, &mut s.pe[..t * n], t, n, &|r, row| {
+                    let off = (r * nl + l) * n;
+                    crate::attn::glu_mul_inplace(Glu::Gelu, row, &pl[off..off + n]);
+                });
                 project(pool, &pe.proj, &s.pe, t, n, &mut s.a, &mut s.proj, d)?;
-                for r in 0..t {
-                    rmsnorm_inplace(&mut s.proj[r * d..(r + 1) * d], &pe.post_norm, eps);
-                }
-                for i in 0..t * d {
-                    s.x[i] += s.proj[i];
-                }
-            }
-            if let Some(sc) = lw.out_scale {
-                s.x[..t * d].iter_mut().for_each(|v| *v *= sc);
+                let post = &pe.post_norm;
+                rows_par(pool, &mut s.proj[..t * d], t, d, &|_, row| rmsnorm_inplace(row, post, eps));
+                let pr = &s.proj[..t * d];
+                let sc = lw.out_scale;
+                rows_par(pool, &mut s.x[..t * d], t, d, &|r, row| {
+                    for (i, x) in row.iter_mut().enumerate() {
+                        *x += pr[r * d + i];
+                    }
+                    if let Some(sc) = sc {
+                        row.iter_mut().for_each(|v| *v *= sc);
+                    }
+                });
+            } else if let Some(sc) = lw.out_scale {
+                rows_par(pool, &mut s.x[..t * d], t, d, &|_, row| row.iter_mut().for_each(|v| *v *= sc));
             }
             lap!(11);
         }
@@ -2050,6 +2090,24 @@ fn delta_layer(
     project(pool, &dn.wout, &s.dz, t, vd, &mut s.a, &mut s.proj, d)
 }
 
+/// `f(row, x[row])` for each of `t` rows of `d` values, the rows shared among the pool's
+/// threads (each row's arithmetic is the same wherever it runs).
+fn rows_par(pool: &ThreadPool, x: &mut [f32], t: usize, d: usize, f: &(dyn Fn(usize, &mut [f32]) + Sync)) {
+    if t < 8 || pool.active() == 1 {
+        for r in 0..t {
+            f(r, &mut x[r * d..(r + 1) * d]);
+        }
+        return;
+    }
+    let xp = SyncPtr::new(x.as_mut_ptr());
+    pool.run_ranges(t, pool.active(), &|a, b| {
+        for r in a..b {
+            // SAFETY: each row is touched by exactly one task.
+            f(r, unsafe { std::slice::from_raw_parts_mut(xp.add(r * d), d) });
+        }
+    });
+}
+
 fn norm_rows(pool: &ThreadPool, x: &[f32], out: &mut [f32], inv: &mut [f32], w: &[f32], eps: f32, t: usize, d: usize) {
     if t < 8 {
         for r in 0..t {
@@ -2092,7 +2150,7 @@ fn project_many(
         while j < outs.len() && act_kind(outs[j].0.ty)? == kind {
             j += 1;
         }
-        act.quantize(kind, x, t, cols);
+        act.quantize_par(pool, kind, x, t, cols);
         let group = &mut outs[i..j];
         let mats: Vec<QMat> = group.iter().map(|(wt, _, _)| wt.mat()).collect();
         let ldos: Vec<usize> = group.iter().map(|(_, _, rows)| *rows).collect();
@@ -2118,9 +2176,27 @@ fn project(
     if m.cols != cols || m.rows != rows {
         return Err(Error::Format(format!("{} is {}x{}, expected {}x{}", wt.name, m.rows, m.cols, rows, cols)));
     }
-    act.quantize(act_kind(wt.ty)?, x, t, cols);
+    act.quantize_par(pool, act_kind(wt.ty)?, x, t, cols);
     gemm(pool, &m, act, out, rows)?;
     Ok(())
+}
+
+/// [`crate::attn::glu_mul_inplace`] with the values shared among the pool's threads (each
+/// value is computed the same way wherever it lands).
+fn glu_mul_par(pool: &ThreadPool, kind: Glu, g: &mut [f32], u: &[f32]) {
+    let n = g.len().min(u.len());
+    let parts = pool.active().min(n / 4096).max(1);
+    if parts == 1 {
+        return crate::attn::glu_mul_inplace(kind, &mut g[..n], &u[..n]);
+    }
+    let gp = SyncPtr::new(g.as_mut_ptr());
+    pool.run(parts, &|p| {
+        // chunks of whole cache lines
+        let (a, b) = ((p * n / parts) & !15, if p + 1 == parts { n } else { ((p + 1) * n / parts) & !15 });
+        // SAFETY: each task takes its own range of g.
+        let gs = unsafe { std::slice::from_raw_parts_mut(gp.add(a), b - a) };
+        crate::attn::glu_mul_inplace(kind, gs, &u[a..b]);
+    });
 }
 
 fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>, t: usize, n: usize) {
