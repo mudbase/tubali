@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tubali_engine::Engine;
 
-pub use config::{EngineSection, ServeConfig, ServerSection};
+pub use config::{EngineSection, LicenseSection, ServeConfig, ServerSection};
 pub use tenants::{new_key, TenantConfig, TenantDefaults};
 
 pub struct Settings {

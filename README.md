@@ -245,6 +245,7 @@ TUBALI_PROFILE=1 $T bench MODEL      # time spent in each part of the model
 - [Server](docs/server.md): configuration, endpoints, scheduling, limits and metering
 - [Running Tubali behind your backend](docs/gateway.md): service keys, tenants added at run time, billing from the usage log
 - [Benchmarks](docs/benchmarks.md): every number above, how it was measured and how to reproduce it
+- [Licence files](docs/licence.md): how paid editions are checked on the server, and the file format
 - [Examples](examples/): the TypeScript SDK, the OpenAI Python client, a multi-customer config
 
 ## Use it with Mudbase

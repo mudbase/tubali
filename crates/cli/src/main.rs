@@ -151,12 +151,89 @@ enum Cmd {
         #[arg(long)]
         kwargs: Option<String>,
     },
+    /// Licence of a paid edition: check it, install it, show this server's id.
+    License {
+        #[command(subcommand)]
+        action: LicenseCmd,
+    },
     /// Make a new API key and print the line to put in the server config.
     Keygen {
         /// Tenant id to show in the example config.
         #[arg(default_value = "customer")]
         tenant: String,
     },
+}
+
+#[derive(Subcommand)]
+enum LicenseCmd {
+    /// Check a licence file and print its edition, servers and expiry.
+    Status {
+        /// The file (default /etc/tubali/tubali.lic).
+        file: Option<PathBuf>,
+    },
+    /// Check a licence file, then copy it where the server looks for it.
+    Install {
+        file: PathBuf,
+        /// Where to put it.
+        #[arg(long, default_value = DEFAULT_LICENSE)]
+        to: PathBuf,
+    },
+    /// Print the id this server would report for a licence (a hash; it reveals nothing else).
+    MachineId { licence_id: String },
+    /// For Mudbase: make a new signing key pair for the licence web app.
+    #[command(hide = true)]
+    Keypair {
+        /// Key id to give it, e.g. k2027a.
+        kid: String,
+    },
+}
+
+const DEFAULT_LICENSE: &str = "/etc/tubali/tubali.lic";
+
+fn license_cmd(action: LicenseCmd) -> Result<(), String> {
+    match action {
+        LicenseCmd::Status { file } => {
+            let path = file.unwrap_or_else(|| PathBuf::from(DEFAULT_LICENSE));
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let l = tubali_license::verify(&text).map_err(|e| e.to_string())?;
+            println!("{}", l.summary());
+            println!("features: {}", if l.payload.features.is_empty() { "none".to_string() } else { l.payload.features.join(", ") });
+            println!("checks: {}", if l.payload.offline { "offline only" } else { "offline, plus activation and a daily check with the licence API" });
+        }
+        LicenseCmd::Install { file, to } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let l = tubali_license::verify(&text).map_err(|e| e.to_string())?;
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&to, &text).map_err(|e| format!("{}: {e}", to.display()))?;
+            println!("installed {}\n{}", to.display(), l.summary());
+        }
+        LicenseCmd::MachineId { licence_id } => println!("{}", tubali_license::machine_id(&licence_id)),
+        LicenseCmd::Keypair { kid } => {
+            let (secret, public) = tubali_license::keypair();
+            println!("Private key: put it only in the licence web app's server secrets, never in a repo or a log.");
+            println!("TUBALI_LICENSE_SIGNING_KEY={{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"{kid}\",\"d\":\"{secret}\",\"x\":\"{public}\"}}");
+            println!("\nPublic key: add this line to KEYS in crates/license/src/lib.rs:");
+            println!("    (\"{kid}\", \"{public}\"),");
+        }
+    }
+    Ok(())
+}
+
+/// Logs what the server's licence allows. Never fails: without a valid licence the engine runs
+/// as the Community edition.
+fn report_license(file: Option<PathBuf>) {
+    let explicit = file.is_some();
+    let path = file.unwrap_or_else(|| PathBuf::from(DEFAULT_LICENSE));
+    match std::fs::read_to_string(&path) {
+        Err(e) if explicit => eprintln!("licence: cannot read {}: {e}; running as the Community edition", path.display()),
+        Err(_) => {}
+        Ok(text) => match tubali_license::verify(&text) {
+            Ok(l) => eprintln!("licence: {}", l.summary()),
+            Err(e) => eprintln!("licence: {}: {e}; running as the Community edition", path.display()),
+        },
+    }
 }
 
 #[derive(Args, Clone)]
@@ -397,7 +474,7 @@ fn resolve_models(cmd: &mut Cmd) -> Result<(), String> {
                 fix(d)?;
             }
         }
-        Cmd::Keygen { .. } => {}
+        Cmd::Keygen { .. } | Cmd::License { .. } => {}
     }
     Ok(())
 }
@@ -430,6 +507,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
                 println!("{} tokens: {:?}", ids.len(), ids);
             }
         }
+        Cmd::License { action } => license_cmd(action)?,
         Cmd::Keygen { tenant } => {
             let (key, digest) = tubali_serve::new_key();
             println!("API key (give this to the customer; it is not stored anywhere):\n  {key}\n");
@@ -437,9 +515,11 @@ fn run(mut cli: Cli) -> Result<(), String> {
         }
         Cmd::Serve { model, config, listen, model_name, max_context, max_running, usage_log, prompt_cache, eng } => {
             let mut config_draft = None;
+            let mut license_file = None;
             let (mut section, engine_opts, tenants) = match &config {
                 Some(path) => {
                     let c = tubali_serve::ServeConfig::from_file(path)?;
+                    license_file = c.license.file.clone();
                     let o = c.engine.options()?;
                     if c.engine.model_draft.is_some() {
                         config_draft = Some((c.engine.model_draft.clone(), c.engine.draft_p_min));
@@ -448,6 +528,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
                 }
                 None => (tubali_serve::ServerSection::default(), eng.options()?, vec![]),
             };
+            report_license(license_file);
             if let Some(m) = model {
                 section.model = Some(m);
             }

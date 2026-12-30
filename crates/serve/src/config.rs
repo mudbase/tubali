@@ -212,6 +212,16 @@ pub struct ServeConfig {
     pub engine: EngineSection,
     #[serde(default)]
     pub tenant: Vec<TenantConfig>,
+    /// `[license]`: the licence file of a paid edition. The engine runs the same without one.
+    #[serde(default)]
+    pub license: LicenseSection,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LicenseSection {
+    /// Path to `tubali.lic` (default: /etc/tubali/tubali.lic if it exists).
+    pub file: Option<PathBuf>,
 }
 
 impl ServeConfig {
@@ -230,6 +240,7 @@ impl ServeConfig {
         fix(&mut cfg.server.model);
         fix(&mut cfg.server.usage_log);
         fix(&mut cfg.server.tenants_file);
+        fix(&mut cfg.license.file);
         Ok(cfg)
     }
 }

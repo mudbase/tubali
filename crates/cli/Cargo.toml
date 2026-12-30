@@ -16,6 +16,7 @@ tubali-core = { path = "../core" }
 tubali-tokenizer = { path = "../tokenizer" }
 tubali-engine = { path = "../engine" }
 tubali-serve = { path = "../serve" }
+tubali-license = { path = "../license" }
 clap = { version = "4.6", features = ["derive"] }
 serde_json.workspace = true
 serde.workspace = true

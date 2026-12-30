@@ -1,6 +1,6 @@
 # Architecture
 
-Tubali is a Rust workspace of five crates:
+Tubali is a Rust workspace of six crates:
 
 | Crate | What it holds |
 |---|---|
@@ -8,7 +8,8 @@ Tubali is a Rust workspace of five crates:
 | `tubali-tokenizer` | Byte-level BPE and SentencePiece tokenizers built from GGUF metadata |
 | `tubali-engine` | Model config, weights, rope, attention, KV cache, expert cache, governor, sampler, draft models, the forward pass and the memory plan |
 | `tubali-serve` | HTTP API, chat templates, grammars and JSON schemas, tool calls, reasoning, prompt cache, customers (tenants), scheduler, usage metering |
-| `tubali` (cli) | `info`, `tokenize`, `template`, `logits`, `run`, `bench`, `serve`, `keygen` |
+| `tubali-license` | Ed25519-signed licence files for the paid editions, checked offline (docs/licence.md) |
+| `tubali` (cli) | `info`, `tokenize`, `template`, `logits`, `run`, `bench`, `serve`, `keygen`, `license` |
 
 ## Memory plan
 
