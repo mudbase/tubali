@@ -178,14 +178,8 @@ enum LicenseCmd {
         #[arg(long, default_value = DEFAULT_LICENSE)]
         to: PathBuf,
     },
-    /// Print the id this server would report for a licence (a hash; it reveals nothing else).
-    MachineId { licence_id: String },
-    /// For Mudbase: make a new signing key pair for the licence web app.
-    #[command(hide = true)]
-    Keypair {
-        /// Key id to give it, e.g. k2027a.
-        kid: String,
-    },
+    /// Print the id this server sends to the licence API (a SHA-256 of the machine id).
+    MachineId,
 }
 
 const DEFAULT_LICENSE: &str = "/etc/tubali/tubali.lic";
@@ -209,14 +203,7 @@ fn license_cmd(action: LicenseCmd) -> Result<(), String> {
             std::fs::write(&to, &text).map_err(|e| format!("{}: {e}", to.display()))?;
             println!("installed {}\n{}", to.display(), l.summary());
         }
-        LicenseCmd::MachineId { licence_id } => println!("{}", tubali_license::machine_id(&licence_id)),
-        LicenseCmd::Keypair { kid } => {
-            let (secret, public) = tubali_license::keypair();
-            println!("Private key: put it only in the licence web app's server secrets, never in a repo or a log.");
-            println!("TUBALI_LICENSE_SIGNING_KEY={{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"{kid}\",\"d\":\"{secret}\",\"x\":\"{public}\"}}");
-            println!("\nPublic key: add this line to KEYS in crates/license/src/lib.rs:");
-            println!("    (\"{kid}\", \"{public}\"),");
-        }
+        LicenseCmd::MachineId => println!("{}", tubali_license::machine_id()),
     }
     Ok(())
 }

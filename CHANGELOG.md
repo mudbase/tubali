@@ -3,7 +3,7 @@
 ## Unreleased
 
 New
-- Licence files for the paid editions: a new crate, `tubali-license`, checks Ed25519-signed `tubali.lic` files on the server itself, with no call home. `tubali license status`, `install` and `machine-id`; `[license] file` in the server config, reported in one line when `tubali serve` starts. A missing or expired licence never stops the engine. The file format and the web app's side are in docs/licence.md, with a Node signer in `tools/sign-licence.mjs`
+- Licence files for the paid editions: a new crate, `tubali-license`, checks Ed25519-signed `tubali.lic` files on the server itself, with no call home. `tubali license status`, `install` and `machine-id`; `[license] file` in the server config, reported in one line when `tubali serve` starts; activation tokens from the licence API checked offline. A missing or expired licence never stops the engine. The file format is the licence shop's (docs/licence.md), and its public test vector is a test here
 
 ## 0.2.2 (26 December 2026)
 
