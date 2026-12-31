@@ -1,0 +1,37 @@
+# Maintainer: Your Name <your@email.com>
+#
+# Arch Linux AUR package for tubali-bin.
+# Install from the AUR: yay -S tubali-bin
+# Or manually:
+#   git clone https://aur.archlinux.org/tubali-bin.git
+#   cd tubali-bin
+#   makepkg -si
+#
+# This PKGBUILD installs the pre-built x86-64 or aarch64 binary from the
+# GitHub release. Glibc 2.28 or newer is required (Arch ships a much newer
+# version, so this is not a constraint in practice).
+
+pkgname=tubali-bin
+pkgver=0.2.2
+pkgrel=1
+pkgdesc="Run mixture-of-experts LLMs on ordinary CPU servers within a hard memory limit"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mudbase/tubali"
+license=('Apache-2.0')
+provides=('tubali')
+conflicts=('tubali')
+
+source_x86_64=("tubali-${pkgver}-x86_64.tar.gz::https://github.com/mudbase/tubali/releases/download/v${pkgver}/tubali-x86_64-linux.tar.gz")
+source_aarch64=("tubali-${pkgver}-aarch64.tar.gz::https://github.com/mudbase/tubali/releases/download/v${pkgver}/tubali-aarch64-linux.tar.gz")
+
+# Update these checksums when bumping pkgver.
+# Run: makepkg -g >> PKGBUILD
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    install -Dm755 "tubali/tubali" "${pkgdir}/usr/bin/tubali"
+    install -Dm644 "tubali/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "tubali/THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+    install -Dm644 "tubali/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
