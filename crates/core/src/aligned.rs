@@ -115,7 +115,8 @@ impl AnonMap {
     }
     /// Ask for transparent huge pages on the whole mapping (best effort).
     pub fn advise_huge(&self) {
-        // SAFETY: inside our own mapping.
+        // Transparent huge pages (THP) are Linux-only. On other unix platforms this is a no-op.
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::madvise(self.ptr.as_ptr() as *mut libc::c_void, self.len, libc::MADV_HUGEPAGE);
         }

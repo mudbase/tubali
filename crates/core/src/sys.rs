@@ -1,8 +1,9 @@
-//! Linux system helpers: memory figures, pressure stall information (PSI),
+//! System helpers: memory figures, pressure stall information (Linux PSI),
 //! cgroup limits, resident set size, thread priorities and direct I/O.
 //!
 //! Everything here degrades gracefully: on a kernel or container without a
-//! given file, the function returns `None` instead of failing.
+//! given file, the function returns `None` instead of failing. Functions that
+//! have no equivalent on the current platform are no-ops or return defaults.
 
 use std::fs;
 use std::io;
@@ -29,23 +30,64 @@ pub struct MemInfo {
 }
 
 pub fn mem_info() -> Option<MemInfo> {
-    let s = fs::read_to_string("/proc/meminfo").ok()?;
-    let mut m = MemInfo::default();
-    for line in s.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
-        let v: u64 = v.parse().unwrap_or(0) * 1024;
-        match k {
-            "MemTotal:" => m.total = v,
-            "MemAvailable:" => m.available = v,
-            "MemFree:" => m.free = v,
-            "Cached:" => m.cached = v,
-            "SwapTotal:" => m.swap_total = v,
-            "SwapFree:" => m.swap_free = v,
-            _ => {}
+    #[cfg(target_os = "linux")]
+    {
+        let s = fs::read_to_string("/proc/meminfo").ok()?;
+        let mut m = MemInfo::default();
+        for line in s.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            let v: u64 = v.parse().unwrap_or(0) * 1024;
+            match k {
+                "MemTotal:" => m.total = v,
+                "MemAvailable:" => m.available = v,
+                "MemFree:" => m.free = v,
+                "Cached:" => m.cached = v,
+                "SwapTotal:" => m.swap_total = v,
+                "SwapFree:" => m.swap_free = v,
+                _ => {}
+            }
+        }
+        return Some(m);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: sysctlbyname and host_statistics64 are safe to call with these arguments.
+    unsafe {
+        use std::mem;
+        // Read total physical memory from hw.memsize.
+        let mut total: u64 = 0;
+        let mut total_len = mem::size_of::<u64>();
+        libc::sysctlbyname(
+            b"hw.memsize\0".as_ptr() as *const libc::c_char,
+            &mut total as *mut _ as *mut libc::c_void,
+            &mut total_len,
+            std::ptr::null_mut(),
+            0,
+        );
+        let mut info: libc::vm_statistics64_data_t = mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        if libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            &mut info as *mut _ as libc::host_info64_t,
+            &mut count,
+        ) == libc::KERN_SUCCESS
+        {
+            let page = page_size() as u64;
+            let free = info.free_count as u64 * page;
+            let inactive = info.inactive_count as u64 * page;
+            return Some(MemInfo {
+                total,
+                available: free + inactive,
+                free,
+                ..Default::default()
+            });
+        }
+        if total > 0 {
+            return Some(MemInfo { total, ..Default::default() });
         }
     }
-    Some(m)
+    None
 }
 
 /// One line pair of a PSI file: the share of time some (or all) tasks were stalled.
@@ -197,6 +239,7 @@ pub struct Rss {
 
 pub fn self_rss() -> Rss {
     let mut r = Rss::default();
+    #[cfg(target_os = "linux")]
     if let Ok(s) = fs::read_to_string("/proc/self/status") {
         for line in s.lines() {
             let mut it = line.split_whitespace();
@@ -211,18 +254,39 @@ pub fn self_rss() -> Rss {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    // SAFETY: getrusage is always safe to call with RUSAGE_SELF.
+    unsafe {
+        use std::mem;
+        let mut usage: libc::rusage = mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+            // On macOS ru_maxrss is in bytes (peak RSS). No per-category breakdown is available.
+            r.rss = usage.ru_maxrss as u64;
+        }
+    }
     r
 }
 
 /// Cumulative bytes this process has read from storage (`/proc/self/io` read_bytes).
+/// Returns `None` on platforms that do not expose this counter.
 pub fn self_read_bytes() -> Option<u64> {
-    let s = fs::read_to_string("/proc/self/io").ok()?;
-    s.lines().find_map(|l| l.strip_prefix("read_bytes:").and_then(|v| v.trim().parse().ok()))
+    #[cfg(target_os = "linux")]
+    {
+        let s = fs::read_to_string("/proc/self/io").ok()?;
+        return s.lines().find_map(|l| l.strip_prefix("read_bytes:").and_then(|v| v.trim().parse().ok()));
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 pub fn gettid() -> i32 {
-    // SAFETY: gettid never fails.
-    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+    // SAFETY: gettid never fails on Linux; pthread_self is always valid on macOS.
+    #[cfg(target_os = "linux")]
+    return unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::pthread_self() as i32 };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return 0;
 }
 
 /// I/O scheduling class for the calling thread. Only honoured by the BFQ scheduler
@@ -237,39 +301,55 @@ pub enum IoPriority {
 }
 
 pub fn set_thread_io_priority(p: IoPriority) -> io::Result<()> {
-    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
-    const CLASS_SHIFT: u32 = 13;
-    let value: libc::c_int = match p {
-        IoPriority::Normal => (2 << CLASS_SHIFT) | 4,
-        IoPriority::Low => (2 << CLASS_SHIFT) | 7,
-        IoPriority::Idle => 3 << CLASS_SHIFT,
-    };
-    // SAFETY: ioprio_set on the calling thread.
-    let r = unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, gettid(), value) };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const CLASS_SHIFT: u32 = 13;
+        let value: libc::c_int = match p {
+            IoPriority::Normal => (2 << CLASS_SHIFT) | 4,
+            IoPriority::Low => (2 << CLASS_SHIFT) | 7,
+            IoPriority::Idle => 3 << CLASS_SHIFT,
+        };
+        // SAFETY: ioprio_set on the calling thread.
+        let r = unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, gettid(), value) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
+    // macOS and other platforms: no equivalent syscall; ignore silently.
+    let _ = p;
     Ok(())
 }
 
 /// Lower the CPU priority of the calling thread (nice applies per thread on Linux).
 pub fn set_thread_nice(nice: i32) -> io::Result<()> {
-    // SAFETY: setpriority on our own thread id.
-    let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, gettid() as libc::id_t, nice) };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: setpriority on our own thread id.
+        let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, gettid() as libc::id_t, nice) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
     }
+    // macOS: nice() applies to the whole process; skip per-thread adjustment.
+    let _ = nice;
     Ok(())
 }
 
 /// Mark the calling thread as batch work: the scheduler favours interactive tasks over it.
 pub fn set_thread_sched_batch() -> io::Result<()> {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: valid policy and parameter for the calling thread.
-    let r = unsafe { libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: valid policy and parameter for the calling thread.
+        let r = unsafe { libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
     }
+    // macOS: no SCHED_BATCH equivalent; skip silently.
     Ok(())
 }
 
@@ -284,16 +364,30 @@ pub struct DirectFile {
 pub const DIRECT_ALIGN: usize = 4096;
 
 impl DirectFile {
-    /// Open with O_DIRECT, falling back to buffered reads (dropped from the page cache
-    /// after each read) when the filesystem refuses direct I/O.
+    /// Open for reads that bypass the page cache.
+    ///
+    /// On Linux, uses `O_DIRECT`. On macOS, opens the file normally and then
+    /// calls `fcntl(F_NOCACHE)` to disable the page cache for this descriptor,
+    /// which is the closest macOS equivalent. Falls back to buffered reads when
+    /// the filesystem refuses direct I/O.
     pub fn open(path: &Path, try_direct: bool) -> io::Result<DirectFile> {
         if try_direct {
+            #[cfg(target_os = "linux")]
             if let Ok(file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
                 let df = DirectFile { file, direct: true, path: path.to_path_buf() };
                 // Probe: some filesystems accept the flag but fail every read.
                 let mut probe = crate::aligned::AlignedBuf::new(DIRECT_ALIGN, DIRECT_ALIGN);
                 if df.pread_raw(probe.as_mut_slice(), 0).is_ok() {
                     return Ok(df);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(file) = fs::File::open(path) {
+                // F_NOCACHE tells the kernel not to cache data for this fd.
+                // SAFETY: standard fnctl call on a valid fd.
+                let r = unsafe { libc::fcntl(AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1) };
+                if r == 0 {
+                    return Ok(DirectFile { file, direct: true, path: path.to_path_buf() });
                 }
             }
         }
@@ -340,6 +434,7 @@ impl DirectFile {
         let n = self.pread_raw(buf, offset)?;
         if !self.direct {
             // Keep the page cache for other programs: drop what we just read.
+            #[cfg(target_os = "linux")]
             // SAFETY: plain advisory call on our fd.
             unsafe {
                 libc::posix_fadvise(
@@ -349,6 +444,7 @@ impl DirectFile {
                     libc::POSIX_FADV_DONTNEED,
                 );
             }
+            // macOS: F_NOCACHE on the fd already prevents caching; no fadvise needed.
         }
         Ok(n)
     }
