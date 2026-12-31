@@ -979,6 +979,7 @@ impl Engine {
         }
         let cache = cache.as_deref();
         let prefetch = opts.prefetch && cache.is_some();
+        #[derive(Clone, Copy)]
         struct Row {
             item: usize,
             pos: usize,
@@ -990,8 +991,36 @@ impl Engine {
                 rows.push(Row { item: i, pos: it.seq.pos + j, tok: tk });
             }
         }
-        let t = rows.len();
+        let mut t = rows.len();
         let d = cfg.n_embd;
+        // The rows the items want logits (or hidden states) for, in item order.
+        let mut out_rows = Vec::new();
+        {
+            let mut acc = 0;
+            for it in items.iter() {
+                let start = acc;
+                acc += it.tokens.len();
+                match it.logits {
+                    Logits::None => {}
+                    Logits::Last => out_rows.push((acc - 1, false)),
+                    Logits::All => out_rows.extend((start..acc).map(|r| (r, false))),
+                    Logits::Hidden => out_rows.extend((start..acc).map(|r| (r, true))),
+                }
+            }
+        }
+        // Layers that read another layer's KV and keep none (Gemma 4 E2B/E4B's last 20) change
+        // nothing later rows depend on, so from the first of them on only the rows that give
+        // output go through (llama.cpp does the same). Dense layers only.
+        let prune_at = (0..cfg.n_layer).find(|&l| !cfg.has_kv(l)).filter(|&p| {
+            p > 0
+                && (p..cfg.n_layer).all(|l| {
+                    !cfg.has_kv(l) && !cfg.is_recurrent(l) && matches!(w.layers[l].ffn, Ffn::Dense { .. })
+                })
+                && out_rows.len() < t
+                && std::env::var_os("TUBALI_NO_PRUNE").is_none()
+        });
+        // the original row of each row still in the batch
+        let mut orig: Vec<usize> = (0..t).collect();
         let eps = cfg.rms_eps;
         let rscale = if cfg.residual_scale != 0.0 { cfg.residual_scale } else { 1.0 };
         let threads = pool.active();
@@ -1033,13 +1062,15 @@ impl Engine {
         // Attention work: per sequence and KV head, blocks of rows with their GQA heads (one
         // list per head layout; Gemma 4's layers differ).
         let mut task_lists: Vec<((usize, usize, usize, usize), Vec<(usize, usize, Vec<QVec>)>)> = Vec::new();
-        let tasks_for = |nh: usize, nkv: usize, hd: usize, hdv: usize| -> Vec<(usize, usize, Vec<QVec>)> {
+        let tasks_for = |rows: &[Row], nh: usize, nkv: usize, hd: usize, hdv: usize| -> Vec<(usize, usize, Vec<QVec>)> {
             const ROWS: usize = 8;
             let (group, nq, natt) = (nh / nkv, nh * hd, nh * hdv);
             let mut atasks = Vec::new();
             let mut r0 = 0;
-            for (i, it) in items.iter().enumerate() {
-                let len = it.tokens.len();
+            // rows of one item are next to each other
+            while r0 < rows.len() {
+                let i = rows[r0].item;
+                let len = rows[r0..].iter().take_while(|r| r.item == i).count();
                 for kvh in 0..nkv {
                     let mut b = 0;
                     while b < len {
@@ -1066,13 +1097,46 @@ impl Engine {
         for l in 0..cfg.n_layer {
             let key = (cfg.heads_of(l), cfg.kv_heads_of(l), cfg.hd_of(l), cfg.hdv_of(l));
             if !cfg.is_recurrent(l) && !task_lists.iter().any(|(k, _)| *k == key) {
-                task_lists.push((key, tasks_for(key.0, key.1, key.2, key.3)));
+                task_lists.push((key, tasks_for(&rows, key.0, key.1, key.2, key.3)));
             }
         }
 
         lap!(0);
 
         for l in 0..cfg.n_layer {
+            if prune_at == Some(l) {
+                let keep: Vec<usize> = {
+                    let mut k: Vec<usize> = out_rows.iter().map(|&(r, _)| r).collect();
+                    k.sort_unstable();
+                    k.dedup();
+                    k
+                };
+                if keep.is_empty() {
+                    break;
+                }
+                // move the kept rows to the front; each goes to a lower or equal place
+                let (nl, n) = (cfg.n_layer, cfg.n_embd_per_layer);
+                for (i, &r) in keep.iter().enumerate() {
+                    s.x.copy_within(r * d..(r + 1) * d, i * d);
+                    if w.per_layer_inputs.is_some() {
+                        s.pl.copy_within(r * nl * n..(r + 1) * nl * n, i * nl * n);
+                    }
+                }
+                let t2 = keep.len();
+                for ti in 0..ropes.len() {
+                    for (i, &r) in keep.iter().enumerate() {
+                        let (from, to) = ((ti * t + r) * max_half, (ti * t2 + i) * max_half);
+                        s.cos.copy_within(from..from + max_half, to);
+                        s.sin.copy_within(from..from + max_half, to);
+                    }
+                }
+                rows = keep.iter().map(|&r| rows[r]).collect();
+                orig = keep;
+                t = t2;
+                for (key, list) in task_lists.iter_mut() {
+                    *list = tasks_for(&rows, key.0, key.1, key.2, key.3);
+                }
+            }
             let lw = &w.layers[l];
             // ---------------- attention (or the recurrent mixer)
             norm_rows(pool, &s.x, &mut s.xn, &mut s.inv, &lw.attn_norm, eps, t, d);
@@ -1572,18 +1636,9 @@ impl Engine {
         }
 
         // Logits (or hidden states) for the rows the items asked for, in item order
-        let mut out_rows = Vec::new();
         let mut hidden = Vec::new();
-        let mut acc = 0;
-        for it in items.iter() {
-            let start = acc;
-            acc += it.tokens.len();
-            match it.logits {
-                Logits::None => {}
-                Logits::Last => out_rows.push((acc - 1, false)),
-                Logits::All => out_rows.extend((start..acc).map(|r| (r, false))),
-                Logits::Hidden => out_rows.extend((start..acc).map(|r| (r, true))),
-            }
+        for (r, _) in out_rows.iter_mut() {
+            *r = orig.binary_search(r).expect("output row kept");
         }
         if out_rows.is_empty() {
             return Ok(Vec::new());

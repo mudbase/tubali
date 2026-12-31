@@ -526,13 +526,31 @@ unsafe fn band2<const T: u8>(
         for (t, v) in sc.iter_mut().enumerate() {
             *v = _mm256_load_si256(meta.add(META2 * t + 64 + 32 * s) as *const __m256i);
         }
-        for k in 0..per {
-            let kg = per * s + k;
-            let codes = _mm256_load_si256(qa.add(32 * kg) as *const __m256i);
-            for t in 0..RB2 {
-                let wv = _mm256_set1_epi32(rd32(wq.add(256 * t + 4 * kg)) as i32);
-                s1[t] = _mm256_add_epi32(s1[t], _mm256_madd_epi16(sc[t], _mm256_maddubs_epi16(wv, codes)));
+        // Add maddubs results as 16-bit lanes for as many groups of 4 values as cannot
+        // overflow, then scale them once: with activations in -128..127 a pair is at most
+        // 2 * 128 * (15 | 31 | 63) = 3840 | 7936 | 16128, so 8 | 4 | 2 of them fit in 32767.
+        // The integer sums are the same, so the results are the same bits.
+        let run = match T {
+            0 => 8,
+            1 => 4,
+            _ => 2,
+        }
+        .min(per);
+        let mut k0 = 0;
+        while k0 < per {
+            let mut p16 = [_mm256_setzero_si256(); RB2];
+            for k in k0..k0 + run {
+                let kg = per * s + k;
+                let codes = _mm256_load_si256(qa.add(32 * kg) as *const __m256i);
+                for t in 0..RB2 {
+                    let wv = _mm256_set1_epi32(rd32(wq.add(256 * t + 4 * kg)) as i32);
+                    p16[t] = _mm256_add_epi16(p16[t], _mm256_maddubs_epi16(wv, codes));
+                }
             }
+            for t in 0..RB2 {
+                s1[t] = _mm256_add_epi32(s1[t], _mm256_madd_epi16(sc[t], p16[t]));
+            }
+            k0 += run;
         }
     }
     for t in 0..RB2 {

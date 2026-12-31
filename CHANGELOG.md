@@ -5,6 +5,10 @@
 New
 - Licence files for the paid editions: a new crate, `tubali-license`, checks Ed25519-signed `tubali.lic` files on the server itself, with no call home. `tubali license status`, `install` and `machine-id`; `[license] file` in the server config, reported in one line when `tubali serve` starts; activation tokens from the licence API checked offline. A missing or expired licence never stops the engine. The file format is the licence shop's (docs/licence.md), and its public test vector is a test here
 
+Faster
+- Gemma 4 E2B and E4B read prompts about 3 times faster. Their last 20 layers read keys and values from earlier layers and store none, so a token whose output nobody asked for cannot change anything after that point; from the first such layer on, only the rows that give output go through (llama.cpp does the same). Logits are bit for bit the same. On 2 vCPUs, a 512-token prompt went from about 37 to 115-170 tokens/s, against llama.cpp's 65-129 on the same machine. `TUBALI_NO_PRUNE=1` turns it off
+- Q4_K, Q5_K and Q6_K prompt kernels on AVX2 (CPUs without AVX-512, such as AMD Zen 3 and most desktops): byte products are added as 16-bit numbers for as many steps as cannot overflow before they are scaled, one instruction fewer per step. Q4_K 67 to 85, Q5_K 68 to 84 and Q6_K 62 to 71 GMAC/s per core. The integer sums do not change, so neither do the results
+
 ## 0.2.2 (26 December 2026)
 
 New
