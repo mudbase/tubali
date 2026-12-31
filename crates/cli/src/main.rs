@@ -162,6 +162,13 @@ enum Cmd {
         #[arg(default_value = "customer")]
         tenant: String,
     },
+    /// List or remove models downloaded from Hugging Face.
+    Models {
+        /// Remove a cached model (owner/repo or owner/repo:QUANT).
+        /// Without a quantization suffix, every file for the repository is removed.
+        #[arg(long, value_name = "REPO[:QUANT]")]
+        remove: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,6 +211,78 @@ fn license_cmd(action: LicenseCmd) -> Result<(), String> {
             println!("installed {}\n{}", to.display(), l.summary());
         }
         LicenseCmd::MachineId => println!("{}", tubali_license::machine_id()),
+    }
+    Ok(())
+}
+
+fn models_cmd(remove: Option<String>) -> Result<(), String> {
+    let cache = hf::cache_dir()?;
+    let hf_root = cache.join("hf");
+
+    match remove {
+        None => {
+            // List all cached models.
+            if !hf_root.exists() {
+                println!("No models cached yet (cache: {})", hf_root.display());
+                return Ok(());
+            }
+            let entries = hf::list_cached(&hf_root);
+            if entries.is_empty() {
+                println!("No models cached yet (cache: {})", hf_root.display());
+                return Ok(());
+            }
+            let mut total: u64 = 0;
+            let col_repo = entries.iter().map(|(r, _)| r.len()).max().unwrap_or(10).max(10);
+            println!("{:<col_repo$}  {:>10}  {}", "REPOSITORY", "SIZE", "FILES");
+            for (repo, files) in &entries {
+                let size: u64 = files.iter().map(|(_, s)| s).sum();
+                total += size;
+                let count = files.len();
+                println!("{:<col_repo$}  {:>10}  {}", repo, fmt_bytes(size), count);
+                for (path, file_size) in files {
+                    println!("  {:<col_repo$}  {:>10}", path, fmt_bytes(*file_size));
+                }
+            }
+            println!("\nTotal: {}", fmt_bytes(total));
+        }
+        Some(spec) => {
+            // Parse owner/repo or owner/repo:QUANT.
+            let (repo, quant) = match spec.rsplit_once(':') {
+                Some((r, q)) if !q.is_empty() && !q.contains('/') => (r, Some(q)),
+                _ => (spec.as_str(), None),
+            };
+            if repo.split('/').count() != 2 {
+                return Err(format!("expected owner/repo or owner/repo:QUANT, got '{spec}'"));
+            }
+            let repo_dir = hf_root.join(repo);
+            if !repo_dir.exists() {
+                return Err(format!("no cached model for '{repo}'"));
+            }
+            // Build the list of files to remove.
+            let all_files = hf::local_files_in(&repo_dir, &repo_dir);
+            let to_remove: Vec<_> = match quant {
+                None => all_files,
+                Some(q) => all_files.into_iter().filter(|(p, _)| hf::has_quant_name(p, q)).collect(),
+            };
+            if to_remove.is_empty() {
+                return Err(format!("no cached files for '{spec}'"));
+            }
+            let total: u64 = to_remove.iter().map(|(_, s)| s).sum();
+            for (rel, _) in &to_remove {
+                let path = repo_dir.join(rel);
+                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                println!("removed {}", path.display());
+            }
+            // Remove the repo directory if it is now empty.
+            if std::fs::read_dir(&repo_dir).is_ok_and(|mut d| d.next().is_none()) {
+                let _ = std::fs::remove_dir(&repo_dir);
+                // Also try the owner directory.
+                if let Some(owner_dir) = repo_dir.parent() {
+                    let _ = std::fs::remove_dir(owner_dir);
+                }
+            }
+            println!("freed {}", fmt_bytes(total));
+        }
     }
     Ok(())
 }
@@ -461,7 +540,7 @@ fn resolve_models(cmd: &mut Cmd) -> Result<(), String> {
                 fix(d)?;
             }
         }
-        Cmd::Keygen { .. } | Cmd::License { .. } => {}
+        Cmd::Keygen { .. } | Cmd::License { .. } | Cmd::Models { .. } => {}
     }
     Ok(())
 }
@@ -495,6 +574,7 @@ fn run(mut cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::License { action } => license_cmd(action)?,
+        Cmd::Models { remove } => models_cmd(remove)?,
         Cmd::Keygen { tenant } => {
             let (key, digest) = tubali_serve::new_key();
             println!("API key (give this to the customer; it is not stored anywhere):\n  {key}\n");
