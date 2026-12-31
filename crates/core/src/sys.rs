@@ -51,9 +51,19 @@ pub fn mem_info() -> Option<MemInfo> {
         return Some(m);
     }
     #[cfg(target_os = "macos")]
-    // SAFETY: standard Mach host_statistics64 call.
+    // SAFETY: sysctlbyname and host_statistics64 are safe to call with these arguments.
     unsafe {
         use std::mem;
+        // Read total physical memory from hw.memsize.
+        let mut total: u64 = 0;
+        let mut total_len = mem::size_of::<u64>();
+        libc::sysctlbyname(
+            b"hw.memsize\0".as_ptr() as *const libc::c_char,
+            &mut total as *mut _ as *mut libc::c_void,
+            &mut total_len,
+            std::ptr::null_mut(),
+            0,
+        );
         let mut info: libc::vm_statistics64_data_t = mem::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
         if libc::host_statistics64(
@@ -67,10 +77,14 @@ pub fn mem_info() -> Option<MemInfo> {
             let free = info.free_count as u64 * page;
             let inactive = info.inactive_count as u64 * page;
             return Some(MemInfo {
+                total,
                 available: free + inactive,
                 free,
                 ..Default::default()
             });
+        }
+        if total > 0 {
+            return Some(MemInfo { total, ..Default::default() });
         }
     }
     None
