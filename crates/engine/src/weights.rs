@@ -33,7 +33,8 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Buffer::Map { ptr, len } = self {
-            // SAFETY: mapped by `map_file` with this length.
+            // SAFETY: mapped by `map_file` with this length. Map is only created on unix.
+            #[cfg(unix)]
             unsafe {
                 libc::munmap(*ptr as *mut libc::c_void, *len);
             }
