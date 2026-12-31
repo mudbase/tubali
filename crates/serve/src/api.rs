@@ -1371,11 +1371,26 @@ async fn delete_tenant(State(st): State<Arc<AppState>>, headers: HeaderMap, Path
     }
 }
 
-async fn new_tenant_key(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn new_tenant_key(State(st): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     if let Err(r) = admin(&st, &headers) {
         return r;
     }
     let reg = st.registry.clone();
+    // {"digest": "sha256:..."} adds a key made elsewhere (a failover pair shares keys); no body makes a new one.
+    if !body.iter().all(|b| b.is_ascii_whitespace()) {
+        let v: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", None, "body must be JSON"),
+        };
+        let Some(digest) = v.get("digest").and_then(|d| d.as_str()).map(str::to_string) else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request_error", None, "send {\"digest\": \"sha256:...\"} or no body");
+        };
+        return match tokio::task::spawn_blocking(move || reg.add_digest(&id, &digest)).await {
+            Ok(Ok(d)) => (StatusCode::CREATED, Json(json!({ "digest": d }))).into_response(),
+            Ok(Err(e)) => tenant_error(e),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", None, "key import failed"),
+        };
+    }
     match tokio::task::spawn_blocking(move || reg.add_key(&id)).await {
         Ok(Ok((key, digest))) => (StatusCode::CREATED, Json(json!({ "key": key, "digest": digest }))).into_response(),
         Ok(Err(e)) => tenant_error(e),

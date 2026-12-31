@@ -736,6 +736,32 @@ impl Registry {
         Ok((key, digest))
     }
 
+    /// Adds a key that was made elsewhere, by its digest: the console uses this to give the same
+    /// key to both servers of a failover pair. The plain key is never sent.
+    pub fn add_digest(&self, id: &str, digest: &str) -> Result<String, String> {
+        let d = parse_digest(digest)?;
+        let spec = format!("sha256:{}", hex(&d));
+        {
+            let mut inner = self.inner.write().unwrap();
+            let t = inner.by_id.get(id).cloned().ok_or_else(|| format!("no tenant '{id}'"))?;
+            if !t.dynamic {
+                return Err(format!("tenant '{id}' comes from the config file; add keys there"));
+            }
+            if let Some(owner) = inner.by_key.get(&d) {
+                if owner.id() == id {
+                    return Ok(spec);
+                }
+                return Err("that key belongs to another tenant".into());
+            }
+            let mut c = t.config();
+            c.keys.push(spec.clone());
+            t.set_config(c);
+            inner.by_key.insert(d, t);
+        }
+        self.save()?;
+        Ok(spec)
+    }
+
     pub fn revoke_key(&self, id: &str, digest: &str) -> Result<(), String> {
         let d = parse_digest(digest)?;
         {

@@ -56,7 +56,7 @@ All with the admin key:
 | `PUT /admin/tenants/{id}` | Create the tenant, or change the fields sent: `name`, `weight`, `max_concurrent`, `max_queue`, `tokens_per_minute`, `monthly_tokens`, `max_tokens` (an optional limit set to `null` is removed) |
 | `GET /admin/tenants`, `GET /admin/tenants/{id}` | Settings, key digests and usage |
 | `DELETE /admin/tenants/{id}` | Remove it; requests already running finish |
-| `POST /admin/tenants/{id}/keys` | A key the customer can use directly, without your backend; returned once |
+| `POST /admin/tenants/{id}/keys` | A key the customer can use directly, without your backend; returned once. With a body `{"digest": "sha256:..."}` it adds a key made elsewhere instead (for two servers sharing keys) |
 | `DELETE /admin/tenants/{id}/keys/{digest}` | Revoke that key |
 
 Call `PUT` when a customer turns AI on or changes plan, and `DELETE` when they leave. Changes are saved to `tenants_file` at once and survive restarts. Tenants written in the config file's `[[tenant]]` entries can't be changed through the API.
