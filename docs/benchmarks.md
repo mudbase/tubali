@@ -96,6 +96,20 @@ That morning, before the rewrite, the same table read (prompt at batch 256): Qwe
 
 llama.cpp uses AMX on this machine too (its "AMX" weight buffers, repacked at load time). Tubali's prompts now use AMX for every format in these files: Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q4_K, Q5_K and Q6_K (see docs/architecture.md, "K-quants on AMX"). On one core a 12,288 x 1,536 Q4_K matrix times 512 tokens runs at 340 to 390 billion multiply-adds a second (250 before the rewrite) and Q6_K at about 320 (123 with VNNI); two cores reach 590 to 670 (`cargo run --release -p tubali-core --example gbench`). Gemma 4 E2B's prompts are the closest race: level with llama.cpp at batch 512 in the best runs, at 0.9 of its speed at the default batch of 256, and 0.8 when the host is busy. On one thread, run in turns later the same day, Tubali read them at 119 tok/s (batch 256) and 122 (batch 512) against llama.cpp's 124, and generated 5.4 tok/s against 4.4. Taken apart on one core, Tubali's Q4_K tile kernel spends about 12 ms of a 12,288 x 1,536 x 512 product in the tile unit and 9 ms in the float steps that follow each block, and the two barely overlap: that is the next thing to fix. Its feed-forward layers are 8 times as wide as the model (12,288 against 1,536) and take about 60% of Tubali's time; a profile of llama.cpp on the same prompt puts its Q4_K tile kernel at about 440 billion multiply-adds a second per core, against Tubali's 340, which is where the rest of the gap is. Tubali's default is 256 prompt tokens per pass and llama.cpp's 512; the larger pass suits Gemma and Qwen3.5, the smaller one Phi-4-mini and Qwen3 0.6B.
 
+## Gemma 4 E2B after 31 December
+
+Gemma 4 E2B's last 20 of 35 layers read keys and values from earlier layers and store none. A token whose output nobody asked for cannot change anything after the first of them, so from there on Tubali runs only the rows that give output (llama.cpp does the same, see `prune_shared` in its `src/models/gemma4.cpp`). Those 20 layers have the 12,288-wide feed-forward blocks, about 70% of the model's work per token. Logits are the same bit for bit; `TUBALI_NO_PRUNE=1` turns it off.
+
+Two cores of an Intel Xeon with AVX-512 VNNI and no AMX (a different VM from the table above), llama.cpp built from source for that CPU (`GGML_NATIVE=ON`), `tubali bench --prompt-len 512 --batch 256` and `--prompt-len 8 --gen 128` against `llama-bench -p 512 -n 128 -r 1`, three rounds in turns, tokens per second:
+
+| round | prompt: Tubali | llama.cpp | generation: Tubali | llama.cpp |
+|---|---|---|---|---|
+| 1 | 234.5 | 154.9 | 8.83 | 7.97 |
+| 2 | 237.4 | 157.0 | 8.87 | 7.61 |
+| 3 | 233.0 | 154.7 | 8.72 | 7.86 |
+
+Both engines built for AVX2 only (`TUBALI_NO_AVX512=1`; llama.cpp with `GGML_NATIVE=OFF GGML_AVX2=ON`), 512-token prompts, three rounds while the host was busy: Tubali 169.5, 114.9 and 115.9 against llama.cpp's 129.1, 126.2 and 64.8. Before the change Tubali read 34 to 39. The same day, Tubali's AVX2 K-quant prompt kernels began adding byte products as 16-bit numbers for as many steps as cannot overflow before scaling them: on one core, 12,288 x 1,536 times 256 tokens, Q4_K went from 67 to 85 billion multiply-adds a second, Q5_K from 68 to 84 and Q6_K from 62 to 71, with the same results.
+
 ## Prompts
 
 Granite 3.1 1B-A400M Q4_K_M in memory, 2 threads, random tokens, measured one after the other on the same machine (26 December 2026): `tubali bench MODEL --prompt-len N --gen 64 --runs 4 --mode ram --batch 512` against `llama-bench -p 64,512 -n 64 -r 3`, with repacking on (llama.cpp's default) and off.
