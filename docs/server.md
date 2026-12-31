@@ -129,3 +129,50 @@ Each finished request appends one line:
 ```
 
 `finish_reason` is `stop`, `length`, `cancelled` or `error`. `compute_ms` and `disk_read_bytes` are the request's share of each step it took part in. At start the server re-reads the log to restore each customer's monthly token count. `GET /admin/usage/log` serves the same records over HTTP: keep the `next` offset it returns and pass it back as `after`, and each record arrives exactly once.
+
+## Running as a systemd service
+
+`deploy/tubali.service` is a ready-made unit for Ubuntu 22.04 and later (and any recent Debian, Fedora or Arch Linux with systemd).
+
+**Install**
+
+```sh
+# 1. Copy the binary.
+sudo cp tubali /usr/local/bin/tubali
+
+# 2. Create a dedicated user with no login shell.
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin tubali
+
+# 3. Create the config and runtime directories.
+sudo mkdir -p /etc/tubali /var/lib/tubali /var/log/tubali
+sudo chown tubali:tubali /var/lib/tubali /var/log/tubali
+
+# 4. Put your config file in place.
+sudo cp server.toml /etc/tubali/config.toml
+
+# 5. Install and start the unit.
+sudo cp deploy/tubali.service /etc/systemd/system/tubali.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tubali
+```
+
+**Check the server is up**
+
+```sh
+systemctl status tubali
+journalctl -u tubali -f
+```
+
+**Memory limit**
+
+The unit sets `MemoryMax=15G`. Adjust this to match the `budget` you put in `config.toml`, adding about 200 MB for the process's own overhead. For example, with `budget = "12G"` set `MemoryMax=13G`. The kernel enforces this ceiling on top of Tubali's own limit, so the process is stopped rather than the whole box swapping.
+
+**Upgrading**
+
+Replace the binary and reload:
+
+```sh
+sudo systemctl stop tubali
+sudo cp tubali-new /usr/local/bin/tubali
+sudo systemctl start tubali
+```
