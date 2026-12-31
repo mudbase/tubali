@@ -1,0 +1,51 @@
+[Unit]
+Description=Tubali LLM server
+Documentation=https://github.com/mudbase/tubali
+After=network.target local-fs.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=tubali
+Group=tubali
+
+# Config file at the standard location; create it before starting the service.
+ExecStart=/usr/local/bin/tubali serve --config /etc/tubali/config.toml
+
+# Restart on any non-zero exit.
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Hard memory ceiling, a little above the budget set in config.toml so the kernel
+# enforces it too. Adjust to match your budget (budget + ~200 MB overhead).
+# Example: budget = "14G" => MemoryMax = "15G"
+MemoryMax=15G
+
+# Lock the memory limit in place so it cannot be raised at runtime.
+MemorySwapMax=0
+
+# Keep the process from gaining new privileges.
+NoNewPrivileges=true
+
+# Harden the filesystem view.
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tubali /var/log/tubali
+
+# Expose /etc/tubali so the binary can read its config and licence files.
+ReadOnlyPaths=/etc/tubali
+
+# Network access is needed; drop everything else.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+PrivateDevices=true
+PrivateTmp=true
+
+# Allow direct I/O (O_DIRECT) for the expert cache reads.
+AmbientCapabilities=
+
+# File descriptor and process limits.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
