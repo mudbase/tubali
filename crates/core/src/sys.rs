@@ -241,19 +241,13 @@ pub fn self_rss() -> Rss {
         }
     }
     #[cfg(target_os = "macos")]
-    // SAFETY: standard Mach task_info call.
+    // SAFETY: getrusage is always safe to call with RUSAGE_SELF.
     unsafe {
         use std::mem;
-        let mut info: libc::task_basic_info_data_t = mem::zeroed();
-        let mut count = libc::TASK_BASIC_INFO_COUNT;
-        if libc::task_info(
-            libc::mach_task_self(),
-            libc::TASK_BASIC_INFO,
-            &mut info as *mut _ as libc::task_info_t,
-            &mut count,
-        ) == libc::KERN_SUCCESS
-        {
-            r.rss = info.resident_size as u64;
+        let mut usage: libc::rusage = mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+            // On macOS ru_maxrss is in bytes (peak RSS). No per-category breakdown is available.
+            r.rss = usage.ru_maxrss as u64;
         }
     }
     r
