@@ -298,9 +298,27 @@ impl RowTable {
                 if i >= *rows {
                     return Err(Error::Format("row outside the table".into()));
                 }
-                use std::os::unix::fs::FileExt;
                 buf.resize(*row_bytes, 0);
-                file.read_exact_at(buf, offset + (i * row_bytes) as u64)?;
+                let file_offset = offset + (i * row_bytes) as u64;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_exact_at(buf, file_offset)?;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    let mut done = 0;
+                    while done < buf.len() {
+                        match file.seek_read(&mut buf[done..], file_offset + done as u64) {
+                            Ok(0) => return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"))),
+                            Ok(n) => done += n,
+                            Err(e) => return Err(Error::Io(e)),
+                        }
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                return Err(Error::Format("positioned file reads not supported on this platform".into()));
             }
         }
         Ok(())
@@ -408,13 +426,26 @@ pub fn expert_bytes(g: &Gguf) -> u64 {
 fn map_file(path: &std::path::Path) -> Result<Buffer> {
     let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len() as usize;
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: read-only shared mapping of a regular file.
-    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
-    if p == libc::MAP_FAILED {
-        return Err(Error::Io(std::io::Error::last_os_error()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: read-only shared mapping of a regular file.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        return Ok(Buffer::Map { ptr: p as *mut u8, len });
     }
-    Ok(Buffer::Map { ptr: p as *mut u8, len })
+    // Windows: load the whole file into an aligned heap buffer instead of mmap.
+    // A proper CreateFileMapping implementation is a future improvement.
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+        let mut buf = AlignedBuf::new(len, 64);
+        let mut f = f;
+        f.read_exact(buf.as_mut_slice())?;
+        return Ok(Buffer::Heap(buf));
+    }
 }
 
 struct Loader<'a> {

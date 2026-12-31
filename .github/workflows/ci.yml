@@ -31,6 +31,18 @@ jobs:
       - run: cargo test --release -p tubali-core -p tubali-engine
         env:
           TUBALI_NO_DOTPROD: "1"
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/ggml-org/llama.cpp "$env:RUNNER_TEMP/llama.cpp"
+          git -C "$env:RUNNER_TEMP/llama.cpp" sparse-checkout set models
+      - run: cargo test --release --workspace
+        env:
+          TUBALI_VOCAB_DIR: ${{ runner.temp }}/llama.cpp/models
+          TUBALI_TEMPLATE_DIR: ${{ runner.temp }}/llama.cpp/models/templates
   sdk:
     runs-on: ubuntu-latest
     defaults:
