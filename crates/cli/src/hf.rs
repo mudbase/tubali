@@ -195,7 +195,7 @@ pub fn list_cached(hf_root: &Path) -> Vec<(String, Vec<(String, u64)>)> {
             }
         }
     }
-    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
     out
 }
 
