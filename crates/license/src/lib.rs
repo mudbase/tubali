@@ -32,7 +32,9 @@ pub const END_SIG: &str = "-----END TUBALI SIGNATURE-----";
 /// `npm run keys:generate` prints each one as a Rust constant to paste here; the matching private
 /// key lives only in the shop's server secrets. A key id is never reused, and the public test key
 /// (`kid` "test") never goes in this list.
-pub const KEYS: &[(&str, [u8; 32])] = &[];
+pub const KEY_K2027A: (&str, [u8; 32]) = ("k2027a", [0x0c, 0xbe, 0x92, 0xde, 0xf6, 0xf9, 0x93, 0xb0, 0xe7, 0x63, 0xd3, 0x4a, 0x0c, 0x90, 0xd6, 0x66, 0x7e, 0xf2, 0x43, 0xf2, 0xf0, 0x24, 0xd5, 0xe4, 0x12, 0x63, 0x01, 0x14, 0x55, 0x48, 0x65, 0x00]);
+
+pub const KEYS: &[(&str, [u8; 32])] = &[KEY_K2027A];
 
 /// Editions a licence can name.
 pub const EDITIONS: &[&str] = &["pilot", "pro", "business", "enterprise"];
