@@ -61,14 +61,21 @@ impl Drop for AlignedBuf {
 
 /// A private anonymous mapping. Pages are only committed when touched, and
 /// [`AnonMap::release`] returns a range's physical memory to the OS at once.
+///
+/// On non-unix platforms (Windows), this falls back to a plain heap allocation.
+/// The `release` and `advise_huge` calls become no-ops in that case.
+#[cfg(unix)]
 pub struct AnonMap {
     ptr: NonNull<u8>,
     len: usize,
 }
 
+#[cfg(unix)]
 unsafe impl Send for AnonMap {}
+#[cfg(unix)]
 unsafe impl Sync for AnonMap {}
 
+#[cfg(unix)]
 impl AnonMap {
     pub fn new(len: usize) -> std::io::Result<AnonMap> {
         let len = len.max(1);
@@ -113,15 +120,16 @@ impl AnonMap {
             }
         }
     }
-    /// Ask for transparent huge pages on the whole mapping (best effort).
+    /// Ask for transparent huge pages on the whole mapping (best effort, Linux only).
     pub fn advise_huge(&self) {
-        // SAFETY: inside our own mapping.
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::madvise(self.ptr.as_ptr() as *mut libc::c_void, self.len, libc::MADV_HUGEPAGE);
         }
     }
 }
 
+#[cfg(unix)]
 impl Drop for AnonMap {
     fn drop(&mut self) {
         // SAFETY: mapped in `new` with this length.
@@ -129,6 +137,40 @@ impl Drop for AnonMap {
             libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
         }
     }
+}
+
+/// Windows fallback: `AnonMap` backed by a heap allocation. `release` and `advise_huge` are no-ops.
+#[cfg(not(unix))]
+pub struct AnonMap {
+    buf: AlignedBuf,
+    len: usize,
+}
+
+#[cfg(not(unix))]
+unsafe impl Send for AnonMap {}
+#[cfg(not(unix))]
+unsafe impl Sync for AnonMap {}
+
+#[cfg(not(unix))]
+impl AnonMap {
+    pub fn new(len: usize) -> std::io::Result<AnonMap> {
+        let len = len.max(1);
+        let buf = AlignedBuf::new(len, crate::sys::page_size());
+        Ok(AnonMap { buf, len })
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.buf.as_ptr() as *mut u8
+    }
+    /// No-op on Windows: heap memory cannot be returned to the OS page by page.
+    pub fn release(&self, _off: usize, _len: usize) {}
+    /// No-op on Windows: transparent huge pages are a Linux kernel feature.
+    pub fn advise_huge(&self) {}
 }
 
 /// A zeroed f32 buffer aligned to 64 bytes (a cache line), used as a slice. Matrix products
