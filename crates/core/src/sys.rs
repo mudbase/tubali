@@ -481,9 +481,14 @@ mod tests {
 
     #[test]
     fn meminfo_and_rss() {
-        let m = mem_info().unwrap();
-        assert!(m.total > 0 && m.available <= m.total);
+        // mem_info and self_rss are only implemented on Linux; on other platforms they
+        // return None / zero, which is the documented behaviour. Skip the assertions
+        // when the platform does not expose these counters.
+        if let Some(m) = mem_info() {
+            assert!(m.total > 0 && m.available <= m.total);
+        }
         let r = self_rss();
+        #[cfg(target_os = "linux")]
         assert!(r.rss > 0);
     }
 
