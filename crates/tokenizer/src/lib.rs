@@ -791,8 +791,11 @@ mod tests {
             return (0, 0);
         }
         let tok = from_file(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let inp = std::fs::read_to_string(dir.join(format!("ggml-vocab-{name}.gguf.inp"))).unwrap();
-        let outp = std::fs::read_to_string(dir.join(format!("ggml-vocab-{name}.gguf.out"))).unwrap();
+        // Normalize line endings so the split pattern works on Windows (CRLF) and Unix (LF).
+        let inp_raw = std::fs::read_to_string(dir.join(format!("ggml-vocab-{name}.gguf.inp"))).unwrap();
+        let inp = inp_raw.replace("\r\n", "\n");
+        let outp_raw = std::fs::read_to_string(dir.join(format!("ggml-vocab-{name}.gguf.out"))).unwrap();
+        let outp = outp_raw.replace("\r\n", "\n");
         let mut cases: Vec<&str> = inp.split("\n__ggml_vocab_test__\n").collect();
         if cases.last() == Some(&"") {
             cases.pop();
