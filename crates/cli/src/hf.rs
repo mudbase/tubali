@@ -124,7 +124,7 @@ fn fetch(r: &HfRef) -> Result<PathBuf, String> {
     Ok(dir.join(&chosen[0].0))
 }
 
-fn cache_dir() -> Result<PathBuf, String> {
+pub fn cache_dir() -> Result<PathBuf, String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     if let Some(d) = var("TUBALI_CACHE") {
         return Ok(PathBuf::from(d));
@@ -165,6 +165,46 @@ fn list(r: &HfRef) -> Result<Vec<(String, u64)>, String> {
 }
 
 /// GGUF files an earlier run downloaded into `dir`, as paths relative to `root`.
+/// Public for use by the `tubali models` subcommand.
+pub fn local_files_in(root: &Path, dir: &Path) -> Vec<(String, u64)> {
+    local_files(root, dir)
+}
+
+/// All cached repositories under `hf_root`, each with their files.
+/// Returns `Vec<(repo, Vec<(relative_path, size)>)>`, sorted by repo name.
+pub fn list_cached(hf_root: &Path) -> Vec<(String, Vec<(String, u64)>)> {
+    let mut out: Vec<(String, Vec<(String, u64)>)> = vec![];
+    // Walk owner dirs.
+    let Ok(owners) = std::fs::read_dir(hf_root) else { return out };
+    for owner_entry in owners.flatten() {
+        let owner_path = owner_entry.path();
+        if !owner_path.is_dir() {
+            continue;
+        }
+        let Ok(repos) = std::fs::read_dir(&owner_path) else { continue };
+        for repo_entry in repos.flatten() {
+            let repo_path = repo_entry.path();
+            if !repo_path.is_dir() {
+                continue;
+            }
+            let Some(owner) = owner_path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(repo) = repo_path.file_name().and_then(|n| n.to_str()) else { continue };
+            let files = local_files(&repo_path, &repo_path);
+            if !files.is_empty() {
+                out.push((format!("{owner}/{repo}"), files));
+            }
+        }
+    }
+    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out
+}
+
+/// Whether the file's name contains quantization `q` as a whole token.
+/// Public alias of `has_quant` for use by the `tubali models` subcommand.
+pub fn has_quant_name(path: &str, q: &str) -> bool {
+    has_quant(path, q)
+}
+
 fn local_files(root: &Path, dir: &Path) -> Vec<(String, u64)> {
     let mut out = vec![];
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
@@ -439,5 +479,45 @@ mod tests {
         assert!(pick(Some("Q2_K")).unwrap_err().contains("M-Q8_0.gguf"));
         assert_eq!(shard("a/M-Q4_0-00002-of-00002.gguf"), Some((2, 2)));
         assert_eq!(shard("M-Q4_0.gguf"), None);
+    }
+
+    #[test]
+    fn list_cached_on_temp_dir() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("tubali-test-cache-{}", std::process::id()));
+        // Build a fake cache tree:
+        //   <tmp>/hf/Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf  (10 bytes)
+        //   <tmp>/hf/Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q8_0.gguf     (20 bytes)
+        //   <tmp>/hf/bartowski/gemma-GGUF/gemma-Q4_K_M.gguf     (5 bytes)
+        let hf = tmp.join("hf");
+        let q3 = hf.join("Qwen").join("Qwen3-4B-GGUF");
+        let bart = hf.join("bartowski").join("gemma-GGUF");
+        fs::create_dir_all(&q3).unwrap();
+        fs::create_dir_all(&bart).unwrap();
+        fs::write(q3.join("Qwen3-4B-Q4_K_M.gguf"), vec![0u8; 10]).unwrap();
+        fs::write(q3.join("Qwen3-4B-Q8_0.gguf"), vec![0u8; 20]).unwrap();
+        fs::write(bart.join("gemma-Q4_K_M.gguf"), vec![0u8; 5]).unwrap();
+
+        let entries = list_cached(&hf);
+        // Should find both repos.
+        assert_eq!(entries.len(), 2, "expected 2 repos, got {entries:?}");
+        // Sorted by repo name: bartowski/... before Qwen/...
+        assert_eq!(entries[0].0, "bartowski/gemma-GGUF");
+        assert_eq!(entries[0].1.len(), 1);
+        assert_eq!(entries[0].1[0].1, 5);
+        assert_eq!(entries[1].0, "Qwen/Qwen3-4B-GGUF");
+        assert_eq!(entries[1].1.len(), 2);
+        let total: u64 = entries[1].1.iter().map(|(_, s)| s).sum();
+        assert_eq!(total, 30);
+
+        // has_quant_name should identify the right files.
+        assert!(has_quant_name("Qwen3-4B-Q4_K_M.gguf", "Q4_K_M"));
+        assert!(!has_quant_name("Qwen3-4B-Q4_K_M.gguf", "Q8_0"));
+
+        // local_files_in should return all GGUFs in the repo dir.
+        let files = local_files_in(&q3, &q3);
+        assert_eq!(files.len(), 2);
+
+        fs::remove_dir_all(&tmp).ok();
     }
 }
