@@ -50,6 +50,7 @@ Lines starting with `#` are for people: they are not signed and never read. The 
 | `issued`, `starts`, `expires` | ISO 8601 UTC | Paid features are on from `starts` to `expires` |
 | `grace_days` | number | Days after `expires` before paid features switch off (pilots: 0) |
 | `offline` | bool | `true`: the server never calls the licence API |
+| `updates_until` | ISO 8601 UTC, optional | Last release date the licence covers, for licences that never expire but renew support and updates yearly (Enterprise). A build released after this date switches the paid features off; earlier builds keep working. Absent: every release is covered. Release builds read their own date from `TUBALI_RELEASE_DATE` at build time; development builds have none and are always covered |
 
 Online licences also hold an activation token from `/v1/activate` or the daily `/v1/check`, signed with the same keys and valid for 14 days, so a server keeps its paid features through an outage of the licence API.
 

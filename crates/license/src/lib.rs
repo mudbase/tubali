@@ -69,7 +69,16 @@ pub struct Payload {
     /// True for sites with no internet: the server never calls the licence API.
     #[serde(default)]
     pub offline: bool,
+    /// Last release date this licence covers (a plain `YYYY-MM-DD` or ISO 8601), for licences that do not expire
+    /// but pay yearly for support and updates. A build released after this date switches the paid features off;
+    /// builds released on or before it keep working for good. Absent means every release is covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates_until: Option<String>,
 }
+
+/// Release date of this build (`YYYY-MM-DD`), set by the release script through `TUBALI_RELEASE_DATE`.
+/// Development builds have none, and are always covered.
+const RELEASE_DATE: Option<&str> = option_env!("TUBALI_RELEASE_DATE");
 
 /// Where a valid licence stands at a given moment. Day counts round down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +103,17 @@ impl Licence {
     /// True while paid features should be on (active or in grace). Online licences also need a
     /// valid activation token (see [`verify_activation`]).
     pub fn in_force(&self) -> bool {
-        matches!(self.state, State::Active { .. } | State::Grace { .. })
+        matches!(self.state, State::Active { .. } | State::Grace { .. }) && self.covers_release(RELEASE_DATE)
+    }
+
+    /// True if a build released on `release` (`YYYY-MM-DD`) is inside this licence's support and updates period.
+    /// No `updates_until` means every release is covered; so is a build with no release date.
+    pub fn covers_release(&self, release: Option<&str>) -> bool {
+        let (Some(until), Some(release)) = (self.payload.updates_until.as_deref(), release) else { return true };
+        match (parse_time(until), parse_time(release)) {
+            (Some(until), Some(release)) => release <= until + DAY - 1,
+            _ => true,
+        }
     }
 
     /// True if the licence is in force and lists `feature`.
@@ -113,7 +132,11 @@ impl Licence {
             State::Grace { days_left } => format!("expired {exp}, paid features stay on for {days_left} more days"),
             State::Expired { days_ago } => format!("expired {days_ago} days ago; paid features are off, the engine keeps serving"),
         };
-        format!("{} licence {} for {}, {servers}: {state}", p.edition, p.id, p.org)
+        let updates = match p.updates_until.as_deref() {
+            Some(u) => format!(", updates until {}", u.get(..10).unwrap_or(u)),
+            None => String::new(),
+        };
+        format!("{} licence {} for {}, {servers}: {state}{updates}", p.edition, p.id, p.org)
     }
 }
 
@@ -441,12 +464,49 @@ zRZwhLZtXShvP4ZbgWmdAw==
             starts: "2027-01-01T00:00:00.000Z".into(),
             expires: "2027-01-31T00:00:00.000Z".into(),
             grace_days: 0,
+            updates_until: None,
             offline: true,
         };
         let file = sign(&p, &secret).replace('\n', "\r\n");
         let l = verify_with(&file, &[("k1", public.as_str())], t("2027-01-31T12:00:00Z")).unwrap();
         assert_eq!(l.payload, p);
         assert_eq!(l.state, State::Expired { days_ago: 0 });
+    }
+
+    #[test]
+    fn updates_until_covers_releases_up_to_that_day() {
+        let secret = [7u8; 32];
+        let public = B64.encode(SigningKey::from_bytes(&secret).verifying_key().to_bytes());
+        let mut p = Payload {
+            v: 1,
+            id: "lic_000000000000000000000002".into(),
+            kid: "k1".into(),
+            org: "Acme".into(),
+            edition: "enterprise".into(),
+            servers: 0,
+            features: vec!["console".into()],
+            issued: "2027-01-01T00:00:00.000Z".into(),
+            starts: "2027-01-01T00:00:00.000Z".into(),
+            expires: "2126-01-01T00:00:00.000Z".into(),
+            grace_days: 0,
+            updates_until: Some("2028-01-01".into()),
+            offline: true,
+        };
+        let file = sign(&p, &secret);
+        let l = verify_with(&file, &[("k1", public.as_str())], t("2030-06-01")).unwrap();
+        // The licence never lapses; only builds released after the support period are left out.
+        assert!(matches!(l.state, State::Active { .. }));
+        assert!(l.covers_release(Some("2027-06-01")));
+        assert!(l.covers_release(Some("2028-01-01")));
+        assert!(!l.covers_release(Some("2028-01-02")));
+        assert!(l.covers_release(None));
+        assert!(l.summary().contains("updates until 2028-01-01"));
+        // Without the field every release is covered, and the signed bytes do not mention it.
+        p.updates_until = None;
+        assert!(!String::from_utf8(serde_json::to_vec(&p).unwrap()).unwrap().contains("updates_until"));
+        let file = sign(&p, &secret);
+        let l = verify_with(&file, &[("k1", public.as_str())], t("2030-06-01")).unwrap();
+        assert!(l.covers_release(Some("2099-01-01")));
     }
 
     #[test]
