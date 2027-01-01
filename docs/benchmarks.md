@@ -161,6 +161,17 @@ The text is identical with guessing on and off for every prompt, through `tubali
 
 The gain is small on a mixture-of-experts model because every token in a step brings its own 8 experts, so checking guesses reads more weights than generating one token. Before weights were prefetched, generation waited longer on memory and the same guesses gave +17% on the rewrite and +21% on JSON.
 
+### With a draft model
+
+Qwen3 4B Q4_K_M with Qwen3 0.6B Q8_0 as the draft model (`--model-draft`), in memory, 2 threads, greedy, 96 tokens of one explanatory answer, two runs of each taken in turn on 1 January 2027 (this VM's speed moves with its host's load, so read the gain as a range, not a point):
+
+| | generation (tokens/s) | model steps for 96 tokens | draft tokens kept |
+|---|---|---|---|
+| no draft model (guessing from earlier text only) | 7.17, 6.91 | 93 | 2 of 3 |
+| with the draft model | 7.83, 7.61 | 70 | 25 of 29 |
+
+That is about +9%. The draft model is right 83 to 86% of the time and saves a quarter of the steps, but on two cores the 0.6B model's own steps cost about what those saved steps do. The output text is identical with and without the draft model (checked byte for byte on this prompt).
+
 ## Correctness
 
 `tools/check_matrix.sh` runs the small test models made with `tools/make_model.py` and llama.cpp's quantizer through both engines: 15 architectures (Llama, Mixtral, Qwen2, Qwen3, Qwen2-MoE, Qwen3-MoE, Qwen3.5, Qwen3.5-MoE, OLMoE, Granite MoE, Gemma 3, Gemma 4 (dense, MoE, and with per-layer embeddings and shared KV), Phi-3, gpt-oss, Muse Glimmer) in F32, Q2_K, Q3_K_M, Q4_0, Q4_K_M, Q5_K_M, Q6_K and Q8_0, the newer three also in IQ4_NL, IQ4_XS and (gpt-oss) MXFP4, and Llama and Qwen3 in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S and IQ3_M (quantized with an importance matrix from `llama-imatrix`):
